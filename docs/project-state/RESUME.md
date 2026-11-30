@@ -37,7 +37,7 @@ evidence_level: mixed
   - **不给 Tk 测试加 skip 消掉 `tk.tcl` 偶发 error**
   - **不把句级时间戳改成精确值**（保持 `ts_source="estimated"`）
 - **Acceptance check**:
-  - 本地全量测试：`cd /d/File/01_Vibe_Coding/14-WeChat_live && .venv-trim/Scripts/python.exe -m pytest -q` → **591 passed**
+  - 本地全量测试：`cd /d/File/01_Vibe_Coding/14-WeChat_live && .venv-trim/Scripts/python.exe -m pytest -q` → **632 passed**
   - 令牌三向探针（真实 NAS）：空令牌→`在线，但令牌没通过 · 令牌为空`/`verified=False`；错令牌→`…与服务端不一致`/`False`；正确令牌→`在线 · 令牌有效 · ffmpeg=有`/`True`
   - 推送链路：带真实令牌 `POST /api/probe` → **200**（修复前必然 401）
   - 版本一致性：包 `0.5.0` == 标题栏 `v0.5.0` == RESUME `v0.5.0`
@@ -63,6 +63,16 @@ evidence_level: mixed
 - [verified] **运行中的 GUI 确认为 v0.5.0**：进程 PID `25768` @ `08:20:10`，日志 `启动 微信直播录音转写 v0.5.0 · 源码指纹 4b20f7 · PID 25768`
 - [verified] **测试零污染**：跑 `tests/test_gui_fetch.py` 前后生产日志行数均为 `206`（原会写入 107 条假「启动」）
 - [verified] **新测试有效性反证**：`git stash` 回退修复后 6 个 NAS 用例 6/6 失败，恢复后 6/6 通过
+- [verified] **NAS 容器已重建并按三层验收**（2026-11-30 15:12）：
+  容器内 `version=0.5.0`、`is_punct_only`/`check_segments`/`stats_out`/`seconds_per_line` 全在；
+  真实产物重跑后 `meta.quality={segments:1106, trad_residual:0, hallucination_residual:0,
+  punct_only:1, ok:False}` + `meta.text.fix={retry_count:3, elapsed_seconds:332.3,
+  seconds_per_line:0.3005}` 双双落盘
+- [verified] **自检盲区已修复并端到端实测**：重建后重跑 postprocess，
+  日志如实输出 `[15:32:23] 产物自检异常：纯标点句 1 句` / `[punct_only] '.'`，
+  `ok` 由 True 变 False —— 检测器从"给假绿灯"变成"能抓真缺陷"
+- [verified] **纠错慢 9 倍的归因**：`20261130_080446_327420` 是 `retry_count=3`
+  导致 `seconds_per_line=0.3005`，不是网关整体慢
 - [verified] **运行日志巡检（11-28~11-30，7 场 / 11.5 小时）**：
   健康面全部达标 —— ASR `rtf` **0.028-0.034**、繁体残留 **0**、幻觉 **0**、
   密度 4.48-5.91 字/秒、`tail_gap` ≤6.2s、磁盘清理已释放 599.7MB/失败 0
@@ -93,7 +103,31 @@ evidence_level: mixed
   但**服务端自检这一路仍然是断的**，需重建镜像后再验
 - [inferred] `txTime` 剩余有效期显示与 Clash 断网态橙色告警条的真实点击验证 — 仅自动化单测覆盖（**连续两轮遗留**）
 
-## 最高优先待办（下一轮第一件事）
+## 已完成：DEBT-011 容器重建（2026-11-30 15:12）
+
+**✅ 已关闭**，三层验收全绿：
+
+| 层 | 验收结果 |
+|---|---|
+| ① 宿主机文件 | 5 个服务端文件 MD5 与本地逐一一致 |
+| ② 容器内代码 | `version=0.5.0`、`_is_punct_only`、`check_segments`、`stats_out`、`seconds_per_line` 全在 |
+| ③ 真实产物 | 重跑 postprocess 后 `meta.quality` + `meta.text` 双双出现，内容层首次可判定 |
+
+**动手前的两道保险**（值得沿用）：
+1. **先确认 `active_count=0`**，避免打断录制/转写
+2. **先验证 NAS 现有代码版本**（与 git `043429f` 逐字节比对一致），
+   确认没有 NAS 侧未入库的独立改动，才敢覆盖同步
+
+**顺带归因了上一轮的谜**：`20261130_080446_327420` 纠错慢 9 倍的原因是
+`retry_count=3`（`elapsed_seconds=332.3` / `seconds_per_line=0.3005`），
+**不是网关整体慢**。
+
+**同步范围**：`__init__` / `config` / `userconfig` / `nas_runner` / `sensevoice` / `artifacts`
+共 6 个文件。`gui*.py` / `audio_capture.py` **不同步**（桌面端专用，NAS 无 GUI/声卡）。
+
+---
+
+## 历史记录：DEBT-011 原始描述（保留备查）
 
 **🔴 DEBT-011：重建 `wxlive-nas` 容器镜像**（连续两轮未处理）
 

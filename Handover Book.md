@@ -86,11 +86,20 @@
   密度 4.48-5.91 字/秒；`tail_gap` ≤6.2s；磁盘清理策略正常（已释放 599.7MB，失败 0）；
   **GUI 进程存活 2 天后源码指纹仍与代码一致**（11-28 首提的指纹机制第一次实战生效）。
 
+- **[S-20261130 下午] DEBT-011 已关闭 + 自检盲区修复**（King 提供 NAS sudo 账密后执行）：
+  - NAS 容器重建，三层验收全绿；容器内 `version=0.5.0`，5 个服务端文件 MD5 与本地一致
+  - 真实产物验证：`meta.quality` 与 `meta.text` 双双出现，**内容层首次可判定**
+  - **归因了上一轮的谜**：`20261130_080446_327420` 慢 9 倍的原因是 `retry_count=3`
+    （`seconds_per_line=0.3005`、`elapsed_seconds=332.3`），**不是网关整体慢**
+  - **发现并修复自检盲区**（`c56477c`）：`check_segments` 只查繁体/幻觉，
+    不查纯标点 → 重跑后 `ok=True` 却仍有一个孤立 `.`。
+    补 `punct_only` 判据后，端到端实测日志如实报出
+    `[punct_only] '.'` 且 `ok=False`。**自检从"给假绿灯"变成"能抓真缺陷"**。
+  - 全量 **632 passed**（618 → 632）
+
 **🧱 Active Blockers（当前阻塞）**
 
-- **🔴 DEBT-011（连续两轮未处理，最高优先）**：NAS 容器镜像未重建，
-  `meta.quality` 自检数据全缺。11-30 三场日志里质量相关行数仍为 **0**。
-  需 `docker compose up -d --build`，`restart` 无效。**卡在没有 NAS sudo 密码。**
+- ~~DEBT-011（容器未重建）~~ → **已关闭**（2026-11-30 15:12，三层验收通过）
 - **🔴 DEBT-012（本轮新登记）**：`stream_ended_404` 会在主播仍在讲时断流。
   7 场里 4 场，断流前一刻 RMS 0.0175-0.1029（有声音）。
   已录部分不丢（`tail_gap` 0.5-6.2s），损失的是断流之后。策略待评估。
@@ -231,7 +240,7 @@
     **证据级别：用户口头确认**，手机端为独立项目不在本仓库，本机无法复现验证。
     风险描述保留 —— 「微信大版本升级即失效」是结构性约束，不会因本次验收消失。
 
-- **[DEBT-011]** NAS 容器镜像未重建，导致 `meta.quality` 自检数据缺失 | Introduced: S-20261128-0824 | Status: **`Open`（高优先，需下一轮首件事）**
+- **[DEBT-011]** NAS 容器镜像未重建，导致 `meta.quality` 自检数据缺失 | Introduced: S-20261128-0824 | Status: **`Closed`（2026-11-30 15:12 修复并三层验收）** ✅
   - 📍 Location: NAS `wxlive-nas` 容器镜像（`/vol1/1000/docker/wxlive-nas/docker/docker-compose.yml`）
   - ⚡ Impact: **High**。`nas_runner.py:1505` 的 `doc["meta"]["quality"] = q.to_meta()`
     自 `49cecb6`（2026-11-26 12:28）就在代码里，但容器未重建 → 该行从未执行。
@@ -248,6 +257,23 @@
     **`docker restart` 无效** —— 容器是 `COPY` 代码进镜像的，不是挂载。
     验收三层：①宿主机文件 MD5 与本地一致 ②容器内 `import wxlive.artifacts` 成功
     ③跑一场短录，产物 `meta` 含 `quality` 键且日志出现 `summary()` 行。
+  - ✅ **关闭证据（2026-11-30，King 提供 NAS sudo 账密后执行）**：
+    - **先确认无活跃任务**（`active_count=0`）才动手，避免打断录制/转写
+    - **先验证 NAS 代码版本**：NAS 的 `nas_runner.py` 与 git `043429f` **逐字节一致**
+      → 确认没有本地缺失的独立改动，可安全同步（这一步避免了覆盖掉 NAS 侧未入库的修补）
+    - 同步 5 个服务端文件（`__init__` / `config` / `userconfig` / `nas_runner` / `sensevoice`
+      + 后续 `artifacts`），逐个校验 MD5 一致；`gui.py` / `gui_fetch.py` / `audio_capture.py`
+      **不同步**（桌面端专用，NAS 无 GUI、无 pyaudiowpatch）
+    - `docker compose up -d --build` ×3（分批同步，每批验证后才继续）
+    - **三层验收全绿**：
+      ① 宿主机 MD5 全部与本地一致
+      ② 容器内 `version=0.5.0`、`_is_punct_only`、`check_segments`、
+         `stats_out`、`seconds_per_line` 全部存在
+      ③ **真实产物验证**：重跑 `20261130_080446_327420` 的 postprocess 后，
+         `meta.quality` 与 `meta.text` 双双出现，内容层从「未取到数据」变为可判定
+    - 顺带拿到上一轮查不到的归因数据：`meta.text.fix` 显示
+      `retry_count=3`、`elapsed_seconds=332.3`、`seconds_per_line=0.3005`
+      → **慢的原因是重试 3 次，不是网关整体慢**
 
 - **[DEBT-012]** `stream_ended_404` 在主播仍在讲时断流 | Introduced: S-20261130-1500 | Status: **`Open`（中优先）**
   - 📍 Location: `wxlive/nas_runner.py`（拉流与重连策略）、`wxlive/liveurl.py`（地址解析，仅本机有）
