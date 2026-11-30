@@ -1328,7 +1328,11 @@ class NasJobRunner:
             f"ASR 完成：{len(sess.segments)} 句，耗时 {asr_elapsed:.1f}s（RTF={rtf:.2f}）",
         )
 
-        changed, llm_status = self._run_llm_postprocess(job_id, sess, title)
+        # text_stats 与 repostprocess 路径保持一致：把纠错/摘要统计（含耗时、
+        # 秒/句、重试次数、失败批）写进 meta.text，供事后归因。
+        text_stats: dict[str, Any] = {}
+        changed, llm_status = self._run_llm_postprocess(
+            job_id, sess, title, stats_out=text_stats)
 
         # engine.stats 是**进程级累计**（单例复用），直接写进每场 meta 会得到
         # "audio_seconds=22502.3" 这种不属于本场的数字。这里只取后端静态字段，
@@ -1357,6 +1361,9 @@ class NasJobRunner:
                 "tail_gap_seconds": round(gap, 1),
                 "transcript_complete": bool(sess.segments) and gap < 120,
                 "llm_status": llm_status,
+                # 纠错/摘要的详细统计：批次数、重试次数、失败批、耗时、秒/句。
+                # 改之前这一段完全缺失，导致"纠错慢 9 倍"无法归因（2026-11-30）。
+                "text": text_stats,
             }
         )
         if getattr(sess, "_digest_text", ""):
@@ -1392,7 +1399,23 @@ class NasJobRunner:
         self._update_job(job_id, status="completed", progress_pct=100.0)
         self._append_log(job_id, f"全部完成：{sess.md_path.name}（{len(doc['segments'])} 句）")
 
-    def _run_llm_postprocess(self, job_id: str, sess: Session, title: str) -> tuple[int, str]:
+    def _run_llm_postprocess(self, job_id: str, sess: Session, title: str,
+                             stats_out: dict[str, Any] | None = None) -> tuple[int, str]:
+        """执行 LLM 纠错 + 要点整理，返回 (纠错处数, llm_status)。
+
+        `stats_out`（2026-11-30 新增）：把纠错/摘要的详细统计带出去，由调用方
+        写进产物 `meta.text`。
+
+        ## 为什么必须带出去
+
+        改之前 `fix_stats` 收完就地丢弃 —— 产物 `meta` 里**只有 `llm_status` 一个字段**，
+        看不到批次数、重试次数、失败批、耗时。后果很实际：2026-11-30 那场
+        `20261130_080446_327420`（1106 句）纠错耗时 **12.1 分钟**，
+        而 2492 句那场只用 3.2 秒/百句 → 单句慢 9 倍，
+        **但产物里没有任何字段能证明它重试过**，只能靠日志时间戳猜。
+
+        GUI 路径（`gui.py` 的 `text_meta`）一直写了这一段，NAS 路径漏了。
+        """
         with self._lock:
             enable_llm = self._settings.enable_llm
             endpoint = self._settings.llm_endpoint.strip()
@@ -1420,6 +1443,9 @@ class NasJobRunner:
         lines = [s["text"] for s in sess.segments]
         changed = 0
         fix_stats: dict[str, Any] = {}
+        # 计时：单句耗时异常（本轮实测慢 9 倍）时，光有 retry_count 不够，
+        # 还要能区分「网关慢」和「自己重试多」。两者都要落盘。
+        _t_fix0 = time.time()
         try:
             fixed = postprocess.fix_errors(
                 lines,
@@ -1438,9 +1464,25 @@ class NasJobRunner:
             self._append_log(job_id, f"LLM 纠错 {changed} 处")
         except Exception as e:  # noqa: BLE001
             self._append_log(job_id, f"LLM 纠错失败（保留原文）：{str(e)[:120]}")
+            if stats_out is not None:
+                stats_out["fix"] = dict(fix_stats, elapsed_seconds=round(time.time() - _t_fix0, 1),
+                                        error=str(e)[:200])
             return 0, f"failed: {str(e)[:120]}"
 
+        fix_elapsed = round(time.time() - _t_fix0, 1)
+        # 单句耗时是判断「是不是有问题」最快的一眼判据：
+        # 实测健康值 0.064-0.076 s/句；出现 0.22 / 0.66 就是异常。
+        per_line = round(fix_elapsed / len(lines), 4) if lines else 0.0
+        if stats_out is not None:
+            stats_out["fix"] = dict(
+                fix_stats,
+                elapsed_seconds=fix_elapsed,
+                seconds_per_line=per_line,
+                changed=changed,
+            )
+
         digest_stats: dict[str, Any] = {}
+        _t_dg0 = time.time()
         try:
             digest = postprocess.build_digest(
                 sess.segments,
@@ -1452,6 +1494,9 @@ class NasJobRunner:
                 out_stats=digest_stats,
             )
             sess._digest_text = digest  # type: ignore[attr-defined]
+            if stats_out is not None:
+                stats_out["digest"] = dict(digest_stats,
+                                           elapsed_seconds=round(time.time() - _t_dg0, 1))
             if digest_stats.get("ok"):
                 self._append_log(job_id, "AI 要点整理完成")
                 return changed, "ok"
@@ -1460,6 +1505,10 @@ class NasJobRunner:
             return changed, f"partial: {err}"
         except Exception as e:  # noqa: BLE001
             self._append_log(job_id, f"AI 要点失败：{str(e)[:120]}")
+            if stats_out is not None:
+                stats_out["digest"] = dict(digest_stats,
+                                           elapsed_seconds=round(time.time() - _t_dg0, 1),
+                                           error=str(e)[:200])
             return changed, f"partial: {str(e)[:120]}"
 
     def repostprocess_job(self, job_id: str) -> dict[str, Any]:
@@ -1493,11 +1542,18 @@ class NasJobRunner:
                 self._digest_text = ""
 
         tmp = _TempSess(segments)
-        changed, llm_status = self._run_llm_postprocess(job_id, tmp, job.get("title") or json_p.stem)  # type: ignore[arg-type]
+        # text_stats 必须落盘：改之前 fix_stats 收完就地丢弃，产物 meta 里
+        # 只有 llm_status 一个字段 —— 2026-11-30 那场纠错慢 9 倍却无法归因。
+        text_stats: dict[str, Any] = {}
+        changed, llm_status = self._run_llm_postprocess(
+            job_id, tmp, job.get("title") or json_p.stem,  # type: ignore[arg-type]
+            stats_out=text_stats,
+        )
 
         doc["segments"] = tmp.segments
         doc["full_text"] = "".join(s["text"] for s in tmp.segments)
         doc.setdefault("meta", {})["llm_status"] = llm_status
+        doc["meta"]["text"] = text_stats
         # 产物自检：行数守恒 / 失败批 0 / 三份产物齐全，产物仍可能是坏的。
         # 2026-11-26 复盘发现某场终稿 574 句繁体、另两场幻觉句混进正文，
         # 旧验收一条都查不出来。纯本地计算，毫秒级，只报告不改写。

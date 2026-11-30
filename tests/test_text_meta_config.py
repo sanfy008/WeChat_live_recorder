@@ -260,3 +260,89 @@ def test_flat_session_layout_unchanged(tmp_path):
     assert s.stem_dir == tmp_path
     assert s.json_path.parent == tmp_path
     assert s.json_path.name.startswith(s.started_at.strftime("%Y%m%d_%H%M%S"))
+
+
+# ---------------- 5. NAS 路径也必须写 meta.text ----------------
+#
+# 2026-11-30 查出来的缺口：本文件开头声明的契约是
+# 「fix_errors / build_digest 的统计能落进 meta.text」，
+# 但上面只测了 Session.close() 这一层。
+# ** NAS 的 _run_llm_postprocess 收了 fix_stats 之后就地丢弃**，
+# 产物 meta 里只有 llm_status 一个字段。
+#
+# 后果很实际：2026-11-30 那场 20261130_080446_327420（1106 句）
+# 纠错耗时 12.1 分钟，而 2492 句那场只用 3.2 分钟 → 单句慢 9 倍，
+# 但产物里没有任何字段能证明它重试过，只能靠日志时间戳猜。
+
+
+def test_nas_llm_postprocess_returns_stats(tmp_path, monkeypatch):
+    """`_run_llm_postprocess` 必须通过 stats_out 带出 fix/digest 统计。"""
+    from wxlive import nas_runner as NR
+
+    runner = NR.NasJobRunner(data_dir=tmp_path)
+
+    # 让 LLM 开关真正打开，否则会走 skipped 分支
+    runner._settings.enable_llm = True
+    runner._settings.llm_endpoint = "http://127.0.0.1:1/v1/chat/completions"
+    runner._settings.llm_api_key = "k"
+    runner._settings.llm_model = postprocess.DEFAULT_MODEL
+
+    # 桩：fix_errors 改写一行，digest 成功
+    def fake_fix(lines, **kw):
+        out = kw.get("out_stats")
+        if out is not None:
+            out.update({"batches": 2, "retry_count": 1, "failed_batches": []})
+        return [("已修正-" + ln) for ln in lines]
+
+    def fake_digest(segs, **kw):
+        out = kw.get("out_stats")
+        if out is not None:
+            out.update({"ok": True, "seconds": 3.0})
+        return "# 要点"
+
+    monkeypatch.setattr(postprocess, "fix_errors", fake_fix)
+    monkeypatch.setattr(postprocess, "build_digest", fake_digest)
+
+    class _Sess:
+        segments = [{"start": 0.0, "end": 1.0, "text": "原文一句"}]
+        _digest_text = ""
+
+    stats: dict = {}
+    changed, status = runner._run_llm_postprocess("j1", _Sess(), "标题", stats_out=stats)
+
+    assert status == "ok"
+    assert changed == 1
+    # 关键断言：统计真的带出来了，而且含可归因的字段
+    assert "fix" in stats, f"fix 统计丢失，实际: {stats}"
+    assert stats["fix"]["retry_count"] == 1
+    assert stats["fix"]["batches"] == 2
+    assert "elapsed_seconds" in stats["fix"], "缺少耗时，无法判断是否异常慢"
+    assert "seconds_per_line" in stats["fix"], "缺少单句耗时（判断异常最快的一眼判据）"
+    assert "digest" in stats
+    assert stats["digest"]["ok"] is True
+
+
+def test_nas_llm_postprocess_stats_survive_failure(tmp_path, monkeypatch):
+    """纠错抛异常时也要留下统计，否则失败原因同样查不到。"""
+    from wxlive import nas_runner as NR
+
+    runner = NR.NasJobRunner(data_dir=tmp_path)
+    runner._settings.enable_llm = True
+    runner._settings.llm_endpoint = "http://127.0.0.1:1/v1/chat/completions"
+    runner._settings.llm_api_key = "k"
+
+    def boom(lines, **kw):
+        raise RuntimeError("网关超时")
+
+    monkeypatch.setattr(postprocess, "fix_errors", boom)
+
+    class _Sess:
+        segments = [{"start": 0.0, "end": 1.0, "text": "一句"}]
+        _digest_text = ""
+
+    stats: dict = {}
+    changed, status = runner._run_llm_postprocess("j1", _Sess(), "标题", stats_out=stats)
+
+    assert status.startswith("failed")
+    assert "fix" in stats, "失败路径也必须留统计"
+    assert "网关超时" in stats["fix"].get("error", "")
