@@ -57,6 +57,19 @@
   单一真相源，标题栏改为 `v0.5.0 · <源码指纹>`，指纹可在「改了代码没重启」时一眼识别旧窗口。
   全量 **581 passed**（`21858e6`、`a0a8d31`、`05127e2`）
 
+- **[S-20261130] 运行日志巡检（11-28~11-30）修掉两个真实缺陷**：
+  ①**纯标点垃圾句**（`8a05d4e`）—— 跨 9 场产物 6 场命中，共 24 处；
+  最典型是主播翻资料的 63 秒停顿被切成 9 个 `.`（每个 0.03-0.07 秒）。
+  根因：`sensevoice.py` 只过滤空字符串，纯标点能穿过。
+  **关键设计**：按「除标点外无实义字符」判定而非按长度 —— 实测极短句里
+  `没放。/好吧？/第二。` 都是真实内容，按长度会误删。
+  ②**纠错统计未落盘**（`f1a3644`）—— `nas_runner._run_llm_postprocess`
+  收了 `fix_stats` 却就地丢弃，产物 `meta` 只有 `llm_status`。
+  后果很实际：`20261130_080446_327420`（1106 句）纠错 **0.657 秒/句**，
+  而健康值 0.064-0.076 —— **慢 9 倍却无任何字段可归因**。
+  已补 `meta.text`（含 `elapsed_seconds` / `seconds_per_line` / `retry_count` / 失败批）。
+  全量 **618 passed**（591 → 618）。
+
 **🚧 Work In Progress（进行中）**
 
 - **[S-20261128] v0.5.0 已交付并可用**：NAS 令牌可见/可存、体检能鉴别令牌对错、版本号收口单一真相源 + 标题栏源码指纹。全量 **591 passed**。
@@ -68,10 +81,19 @@
   `scripts/audit_nas_job.py`（结构层/内容层两段验收，10 个单测）。
 - **手机端优化验收完成**（King 于 08:30 告知），DEBT-009 → `User-verified`。
 
+- **[S-20261130] 巡检确认的健康面（不是"没查"，是查过没问题）**：
+  ASR `rtf` 全任务稳定 0.028-0.034；6 场繁体残留 **0**、幻觉 **0**；
+  密度 4.48-5.91 字/秒；`tail_gap` ≤6.2s；磁盘清理策略正常（已释放 599.7MB，失败 0）；
+  **GUI 进程存活 2 天后源码指纹仍与代码一致**（11-28 首提的指纹机制第一次实战生效）。
+
 **🧱 Active Blockers（当前阻塞）**
 
-- **🔴 DEBT-011（本轮新发现，高优先）**：NAS 容器镜像未重建，`meta.quality` 自检数据全缺。
-  需 `docker compose up -d --build`，`restart` 无效。
+- **🔴 DEBT-011（连续两轮未处理，最高优先）**：NAS 容器镜像未重建，
+  `meta.quality` 自检数据全缺。11-30 三场日志里质量相关行数仍为 **0**。
+  需 `docker compose up -d --build`，`restart` 无效。**卡在没有 NAS sudo 密码。**
+- **🔴 DEBT-012（本轮新登记）**：`stream_ended_404` 会在主播仍在讲时断流。
+  7 场里 4 场，断流前一刻 RMS 0.0175-0.1029（有声音）。
+  已录部分不丢（`tail_gap` 0.5-6.2s），损失的是断流之后。策略待评估。
 - 其余待观察项见 A3：DEBT-004（`tk.tcl` 偶发）、DEBT-005（还差 1-2 场长播确认）、
   DEBT-007（字段精简）、DEBT-008（GUI `_run_live`）。
 - ~~DEBT-009（手机端）~~ → 已验收，关闭。~~DEBT-010（`git push`）~~ → 已推送，关闭。
@@ -88,8 +110,21 @@
    > ②`docker exec wxlive-nas python -c 'import wxlive.artifacts; print(hasattr(wxlive.artifacts,\"check_segments\"))'` 返回 True；
    > ③推一场短录（或对已有任务点『重新后处理』），确认产物 json 的 `meta` 里有 `quality` 键，
    > 且任务日志出现 `check_segments` 的 summary 行。"
-2. **再收集 1-2 场真实长播（1h+）确认 DEBT-005 不是偶然**
-   > "当前只有 `20261128_073432_00dbef`（2h38m）一个样本，`transcript_complete=True` / `tail_gap=1.5s`。N=1 不足以定论。下一场长播结束用 `python scripts/audit_nas_job.py --job <id>` 取数，对比 `tail_gap_seconds` 与 `rtf`，两场都正常即可关闭 DEBT-005。"
+2. **DEBT-005 可以关掉了 —— 已有 4 场长播样本**
+   > "`20261128_073432_00dbef`(2h38m) / `20261130_073717_05911b`(3h35m) /
+   > `20261130_080115_0133cb`(2h29m) / `20261128_080948_0e9faa`(2h3m) ——
+   > 四场全部 `transcript_complete=True`、`tail_gap` ≤6.2s、`llm_status=ok`。
+   > 1h+ 场景下收尾截断已不再复现，可关闭该债。"
+3. **查 `20261130_080446_327420` 纠错慢 9 倍的原因**
+   > "该场 1106 句纠错耗时 12.1 分钟（0.657 秒/句），健康值是 0.064-0.076。
+   > 需先完成第 1 项（重建容器让 `meta.text` 生效），再对该任务调
+   > `POST /api/jobs/<id>/postprocess` 复现，看 `meta.text.fix.retry_count`
+   > 与 `failed_batches` —— 若重试多则是网关抖动，若重试少则是网关整体慢。"
+4. **评估 DEBT-012（404 提前断流）**
+   > "7 场里 4 场以 `stream_ended_404` 结束，而断流前一刻 RMS 仍有 0.0175-0.1029
+   > （主播在讲）。先查 `nas_runner` 的 ffmpeg 重连参数，再决定是否加
+   > 「断流时重新解析地址」；最低成本的改动是先把 `stop_reason_text`
+   > 改成「主播可能仍在播，建议回微信确认」。"
 3. **字段精简（DEBT-007，已分析未实施，连续两轮遗留）**
    > "删掉 segments 里的 `speaker`（实测 0/1048 非空）和逐句 `ts_source`（提到 meta 记一次）；`raw_text` 改为非空才写；json 写出从 `indent=2` 改 `separators`。改完必须验证句子一条不少——现在有了 1980 句的真实长播产物作基准，比之前的 1048 句样本更有说服力。"
 4. **`txTime` 剩余有效期 + Clash 断网橙色告警条真机实测**（连续两轮遗留）
@@ -121,6 +156,17 @@
 - **[S-20261128 新增] 前端硬编码版本号必然过期。** 标题栏 `1.0` 从首次提交
   起 12 天没动过，同期包版本已到 0.4。**判据：版本号只允许一处定义**，
   并加测试断言"标题栏版本 == 包版本"+"源码里不存在硬编码版本字面量"。
+- **[S-20261130 新增] 「只过滤空字符串」不够。** `if not text: continue` 看着规范，
+  但纯标点/纯空白能穿过。**凡有"丢弃无效输出"的意图，判据要写"是否含实义字符"。**
+  配套硬规则：**写"丢弃器"时第一件事是列出「绝不能丢的样本」并写成测试**
+  —— 本轮实测极短句里 `没放。/好吧？/第二。` 都是真实内容，按长度过滤会误删。
+- **[S-20261130 新增] 契约必须覆盖所有执行路径。** `meta.text` 的契约写在
+  `test_text_meta_config.py` 开头，GUI 遵守、NAS 没遵守，而测试只覆盖
+  `Session.close()` 一层。**同一语义有多条写入路径时，每条都要单独断言。**
+- **[S-20261130 新增] 跨场次比性能要先归一化。** 纠错 12.1 分 vs 3.2 分看着差 4 倍，
+  换成「秒/句」是 0.657 vs 0.076 —— **差 9 倍**，异常立刻显形。
+- **[S-20261130 新增] 断流原因要看断流前一刻的状态。** `stop_reason=stream_ended_404`
+  不区分「正常下播」和「提前失效」。判据是断流前最后一条静音监测的 RMS。**光看终止码会误判。**
 
 **🏗️ 技术债务台账**
 
@@ -202,6 +248,20 @@
     **`docker restart` 无效** —— 容器是 `COPY` 代码进镜像的，不是挂载。
     验收三层：①宿主机文件 MD5 与本地一致 ②容器内 `import wxlive.artifacts` 成功
     ③跑一场短录，产物 `meta` 含 `quality` 键且日志出现 `summary()` 行。
+
+- **[DEBT-012]** `stream_ended_404` 在主播仍在讲时断流 | Introduced: S-20261130-1500 | Status: **`Open`（中优先）**
+  - 📍 Location: `wxlive/nas_runner.py`（拉流与重连策略）、`wxlive/liveurl.py`（地址解析，仅本机有）
+  - ⚡ Impact: Medium。7 场里 **4 场**以 404 结束。已录部分不丢
+    （`tail_gap` 0.5-6.2s，`transcript_complete` True），
+    损失的是**断流之后那段没录到**。
+  - 🔍 判据（区分「正常下播」与「提前失效」）：看断流前最后一条静音监测的 RMS。
+    实测 `20261130_080115_0133cb` RMS 0.1029、`20261128_073432_00dbef` RMS 0.08925
+    —— **有声音 = 主播还在讲**，不是正常收工。光看 `stop_reason` 会误判。
+  - 💡 Suggested Fix（三个方向，未定）：
+    1. 提高重连次数 / 拉长重连时间窗（当前策略待查，日志里有 2 条重连记录但 404 是终态）
+    2. 断流时**自动重新解析直播地址**（本机 GUI 有 `liveurl` 能力，NAS 端没有）
+    3. 至少改 `stop_reason_text`：从笼统的"地址失效"改成
+       「主播可能仍在播，建议回微信确认」—— 当前提示会让人以为直播结束了
 
 - **[DEBT-010]** 公网只读免密暴露面与本地 9 个提交未推送远端 | Introduced: S-20261127-1430 | Status: `Open`
   - 📍 Location: NAS `.env` (`WXLIVE_READ_AUTH=false`) / 本地 `main` 分支
@@ -478,11 +538,80 @@
 
 ### B4. 🏗️ Technical Debt Register
 
-见 Zone A3 的台账（DEBT-001 ~ DEBT-010）。此处不重复，保持单一事实来源。
+见 Zone A3 的台账（DEBT-001 ~ DEBT-012）。此处不重复，保持单一事实来源。
 
 ---
 
 ## Zone C — Session Archive（冻结区，新快照在最上方）
+
+---
+
+### 📸 Session Snapshot: S-20261130-1500 | v0.5.0 | 2026-11-30 15:00
+
+**Session Summary**: King 要求「看一下这两天运行 log，看还有没有明显 bug」。先确认数据源 ——
+本地 `gui_20261129/1130.log` **都不存在**，`gui_20261128.log` 里 08:15-08:19 那段是
+单元测试假数据（11-28 那次"测试污染日志"修复前遗留），真实活动**全在 NAS**：
+11-28 有 4 场、11-30 有 3 场（合计 7.5 小时 / 5331 句）。
+
+巡检三路（结构/内容/性能）后修掉两个真实缺陷：
+①**纯标点垃圾句**——9 场里 6 场命中共 24 处，最典型是主播翻资料的 63 秒停顿
+被切成 9 个 `.`（每个 0.03-0.07 秒）。根因是 `sensevoice.py` 只过滤空字符串。
+修法**按「除标点外无实义字符」而非按长度**——实测 `没放。/好吧？/第二。` 都是真实内容。
+②**纠错统计未落盘**——`nas_runner._run_llm_postprocess` 收了 `fix_stats` 却丢弃，
+导致 `20261130_080446_327420` 纠错 0.657 秒/句（健康值 0.064-0.076，**慢 9 倍**）时
+无任何字段可归因。已补 `meta.text` 含耗时与秒/句。
+
+另登记 DEBT-012（404 提前断流）。**DEBT-011 仍未修**（连续两轮，卡在 sudo 密码）。
+
+**Delta from Previous Save (增量变化)**
+
+- 📁 New files:
+  - `docs/daily__pipeline_reviews/2026-11-30.md`（本轮日复盘）
+- ✏️ Modified files:
+  - `wxlive/sensevoice.py`：新增 `_PUNCT_ONLY_RE` + `_is_punct_only()`，在输出处过滤
+  - `wxlive/nas_runner.py`：`_run_llm_postprocess` 增 `stats_out` 参数，
+    补 `elapsed_seconds` / `seconds_per_line`；两处调用点写 `meta.text`
+  - `tests/test_sensevoice.py`：+25 用例（12 个负向验证）
+  - `tests/test_text_meta_config.py`：+2 用例（NAS 路径 stats + 失败路径）
+
+**Decisions Made**
+
+- **[DEC-020] 垃圾句过滤按「实义字符」判定，禁止按长度**
+  | Session: S-20261130-1500 | 2026-11-30
+  - ❌ Problem: 静音片段被模型吐成孤立标点。最直觉的修法是"过短的句子丢掉"。
+  - ✅ Decision: 用正则判「除标点/空白外无实义字符」。
+    **依据**：实测极短句（≤3 字）里 `没放。/好吧？/第二。/不行。/请问。` 全是真实内容，
+    按长度会静默删除真实转写。
+  - 🔒 Constraint: 必须做负向验证 —— 列出「绝不能丢的样本」并写成测试。
+  - 📌 Evidence: `wxlive/sensevoice.py#_is_punct_only`、`tests/test_sensevoice.py`
+
+- **[DEC-021] NAS 后处理统计必须落盘 `meta.text`**
+  | Session: S-20261130-1500 | 2026-11-30
+  - ❌ Problem: `fix_stats` 收下即丢，产物只有 `llm_status`，性能异常无法归因。
+  - ✅ Decision: `_run_llm_postprocess(stats_out=...)` 带出统计，
+    含 `elapsed_seconds` / `seconds_per_line` / `retry_count` / `failed_batches`，
+    **失败路径也写**。两条调用路径（首次转写 + repostprocess）都覆盖。
+  - 📌 Evidence: `wxlive/nas_runner.py`、`tests/test_text_meta_config.py`
+
+**Verification Evidence**
+
+- 全量 `pytest -q`：**618 passed**（基线 591 → +25 标点用例 +2 meta 用例）
+- 反证 ①：过滤改成 `if False` → `test_transcribe_drops_punct_only_segments` 失败，
+  报 `仍有纯标点句: ['。', '好，我们开始。', '？']`
+- 反证 ②：`stats_out = None` 模拟修复前 → 两个 meta 用例均失败，报 `fix 统计丢失，实际: {}`
+- 回扫验证：用修好的判定器扫 6 场历史产物，精确命中 24 个垃圾句，正常短句**零误删**
+- 测试零污染：跑完全量后 `output/logs/` **无 11-29/11-30 新文件**
+- 健康面实测：`rtf` 0.028-0.034、繁体 0、幻觉 0、密度 4.48-5.91、`tail_gap` ≤6.2s
+- GUI 指纹机制首次实战：进程存活 2 天，标题栏 `4b20f7` 与代码算出来的一致 → 确认非旧代码
+
+**Open Items Carried Forward**
+
+- 🔴 DEBT-011 重建 NAS 容器镜像（连续两轮，卡 sudo 密码）
+- 查 `20261130_080446_327420` 纠错慢 9 倍（依赖上一项）
+- 评估 DEBT-012（404 提前断流）
+- DEBT-005 可关闭（已有 4 场 1h+ 长播全部正常）
+- `txTime` / Clash 告警条真机实测（连续三轮）
+- DEBT-007 字段精简（连续三轮）
 
 ---
 

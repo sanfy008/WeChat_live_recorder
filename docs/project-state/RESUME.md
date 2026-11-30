@@ -1,6 +1,6 @@
 ---
-updated: 2026-11-28T08:30:00+08:00
-session: S-20261128-0824
+updated: 2026-11-30T15:00:00+08:00
+session: S-20261130-1500
 project_version: v0.5.0
 status: active
 evidence_level: mixed
@@ -12,8 +12,20 @@ evidence_level: mixed
 
 ## Current Contract
 
-- **Goal**: 巩固「PC 抓流/解密直推 + 手机端公网直推 + NAS 无人值守录制/转写/摘要」全链路；本轮聚焦**PC 端 GUI 的可用性与可辨识性** —— 让令牌看得见、存得住、体检能鉴别真伪，并让「跑的是哪一版」一眼可辨。
-- **Scope（本轮已完成，v0.5.0）**:
+- **Goal**: 巩固「PC 抓流/解密直推 + 手机端公网直推 + NAS 无人值守录制/转写/摘要」全链路；
+  上一轮聚焦 GUI 可用性与可辨识性（v0.5.0），**本轮转为运行日志巡检与产物质量治理**。
+- **Scope（本轮 S-20261130-1500 已完成）**:
+  - **纯标点垃圾句过滤（`8a05d4e`）**：静音片段被 SenseVoice 吐成孤立标点，
+    跨 9 场产物 6 场命中、共 24 处。新增 `_is_punct_only()`，
+    **按「除标点外无实义字符」判定而非按长度** —— 实测极短句里
+    `没放。/好吧？/第二。` 全是真实内容，按长度会误删。+25 用例（12 负向）
+  - **纠错/摘要统计落盘（`f1a3644`）**：`nas_runner._run_llm_postprocess`
+    收了 `fix_stats` 却丢弃，产物 `meta` 只有 `llm_status`。
+    已补 `meta.text`（`elapsed_seconds` / `seconds_per_line` / `retry_count` /
+    `failed_batches`），两条调用路径都覆盖，失败路径也写。+2 用例
+  - **巡检确认健康面**：`rtf` 0.028-0.034、繁体 0、幻觉 0、密度 4.48-5.91、
+    `tail_gap` ≤6.2s、磁盘清理正常（释放 599.7MB / 失败 0）
+- **Scope（上一轮 S-20261128-0824，v0.5.0）**:
   - **NAS 令牌可用性修复（`21858e6`）**：令牌框 `width` 12→44 并加「显示」开关（NAS 令牌 43 位）；新增 `NasConfig(base_url/token)` 接入 `SAVEABLE` 白名单，失焦/回车落盘、启动回填（环境变量 `WXLIVE_TOKEN` 仍可临时覆盖）；修掉「保存设置整体覆盖写会抹掉令牌」的静默丢失；「体检」由单打免令牌 `/api/health` 改为 `health` + 空 body `POST /api/probe` 两步探针（`401`=令牌问题、`422`=通过）；401 弹窗改为可执行三步指引
   - **版本号治理（`a0a8d31`）**：`wxlive.__version__` 收口为唯一真相源，删除 `gui.py` 硬编码 `APP_VER = "1.0"`；标题栏改为 `v0.5.0 · <源码指纹>`；新增 `build_stamp()`（对 `wxlive/*.py` mtime+size 取 6 位哈希，识别"改了代码没重启"）；启动写日志留痕；新增 `tests/test_version.py`
   - **测试污染治理（`05127e2`）**：fixture 隔离 `wxlive.gui.OUTPUT_DIR`（注意必须改 gui 模块名，改 config 无效），避免每跑一次 pytest 就往生产日志写假「启动」记录
@@ -51,6 +63,17 @@ evidence_level: mixed
 - [verified] **运行中的 GUI 确认为 v0.5.0**：进程 PID `25768` @ `08:20:10`，日志 `启动 微信直播录音转写 v0.5.0 · 源码指纹 4b20f7 · PID 25768`
 - [verified] **测试零污染**：跑 `tests/test_gui_fetch.py` 前后生产日志行数均为 `206`（原会写入 107 条假「启动」）
 - [verified] **新测试有效性反证**：`git stash` 回退修复后 6 个 NAS 用例 6/6 失败，恢复后 6/6 通过
+- [verified] **运行日志巡检（11-28~11-30，7 场 / 11.5 小时）**：
+  健康面全部达标 —— ASR `rtf` **0.028-0.034**、繁体残留 **0**、幻觉 **0**、
+  密度 4.48-5.91 字/秒、`tail_gap` ≤6.2s、磁盘清理已释放 599.7MB/失败 0
+- [verified] **纯标点垃圾句修复有效**：用修好的判定器回扫 6 场历史产物，
+  精确命中 24 个垃圾句（如 63 秒停顿切出的 9 个 `.`），**正常短句零误删**
+- [verified] **反证测试有效性**：过滤改 `if False` → 用例报
+  `仍有纯标点句: ['。', '好，我们开始。', '？']`；
+  `stats_out = None` 模拟修复前 → 报 `fix 统计丢失，实际: {}`
+- [verified] **测试零污染**：全量跑完 `output/logs/` 无 11-29/11-30 新文件
+- [verified] **GUI 源码指纹机制首次实战**：进程存活 2 天后标题栏 `4b20f7`
+  与当前代码算出的一致，一眼确认跑的不是旧代码
 - [verified] **2.6 小时真实长播全链路跑通**（`20261128_073432_00dbef`《让孩子爱上学习》）：
   录制 158.5 分钟 / 290.3 MB / 16 kHz → ASR 266.4s（RTF **0.028**）→ 纠错 349/1980 句（17.6%）→ 摘要约 4 分钟。
   `transcript_complete=True`、`tail_gap_seconds=1.5s`、`llm_status=ok`、`error` 空。
@@ -72,7 +95,12 @@ evidence_level: mixed
 
 ## 最高优先待办（下一轮第一件事）
 
-**🔴 DEBT-011：重建 `wxlive-nas` 容器镜像**
+**🔴 DEBT-011：重建 `wxlive-nas` 容器镜像**（连续两轮未处理）
+
+> 11-30 复核：三场任务的日志里质量自检相关行数仍为 **0**，
+> 产物 `meta` 仍无 `quality` 字段 → **该债至今未动**。
+> 同一批任务也没有 `meta.text`（本轮 `f1a3644` 才补），
+> 所以那两场纠错慢 9 倍的样本同样查不出原因。
 
 ```
 cd /vol1/1000/docker/wxlive-nas/docker && sudo docker compose up -d --build
@@ -96,6 +124,10 @@ cd /vol1/1000/docker/wxlive-nas/docker && sudo docker compose up -d --build
 - **验证鉴权不得用免鉴权端点**（FAIL-014）：`/api/health` 刻意放开令牌，拿它当体检 = 令牌错也显示"在线"。必须打需要鉴权的端点（如空 body `POST /api/probe`）。**绿灯必须与失败同层。**
 - **新增配置段要检查整体覆盖写会不会抹掉它**（FAIL-015）：`save_user_config` 是覆盖写，`_collect_settings` 漏带 `nas` 段就会在点「保存设置」时静默清零令牌。
 - **给运行中产物加写副作用前，先确认测试 fixture 已隔离对应目录**（FAIL-016）：启动日志曾每跑一次 pytest 就往生产日志写一条假「启动」，一轮全量 107 条。判据：跑测试前后比对目标文件行数。
+- **「只过滤空字符串」是过滤器的常见漏网**（FAIL-017）：`if not text: continue` 挡不住纯标点/纯空白。凡有"丢弃无效输出"的意图，判据要写「是否含实义字符」。**且过滤逻辑必须做负向验证** —— 本轮实测极短句里 `没放。/好吧？/第二。` 都是真实内容，按长度过滤会静默删掉真实转写。
+- **同一个语义有多条写入路径时，每条都要单独断言**（FAIL-018）：`meta.text` 的契约写在 `test_text_meta_config.py` 开头，GUI 遵守、NAS 没遵守，而测试只覆盖 `Session.close()` 一层，缺口潜伏到 10 个任务产出之后才被发现。
+- **跨场次比性能必须先归一化**（FAIL-019）：纠错 12.1 分 vs 3.2 分看着差 4 倍，换成「秒/句」是 0.657 vs 0.076，**差 9 倍**才叫异常。总耗时会被句数掩盖。
+- **判 `stop_reason` 要看断流前一刻的状态**（FAIL-020）：`stream_ended_404` 不区分「正常下播」与「提前失效」。判据是断流前最后一条静音监测的 RMS —— 有声音说明主播还在讲。光看终止码会把提前失效误判成正常收工。
 - **`.dockerignore` 放错位置会静默失效**：compose 的 `build.context` 是 `..`（仓库根），必须保留在仓库根 `.dockerignore`。
 - **本机 curl 访问局域网 NAS 必须加 `--noproxy '*'`**，否则会被 `HTTP_PROXY=10808` 拦截。
 - **NAS `docker compose` 必须在 `/vol1/1000/docker/wxlive-nas/docker/` 目录执行**（非交互 SSH 使用管理员 `wong` 授权提权）。
