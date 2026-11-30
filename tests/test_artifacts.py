@@ -164,3 +164,48 @@ def test_handles_degenerate_input(bad) -> None:
     """缺字段 / 空列表不能抛异常 —— 它在收尾路径上，抛了就丢产物。"""
     rep = check_segments(bad or [])
     assert rep.segments == len(bad or [])
+
+
+# ---------- 纯标点句自检（2026-11-30 新增）----------
+#
+# 加这一段的原因很直接：当天重跑 `20261130_080446_327420` 后
+# `quality.ok=True`，可产物里**仍有一个孤立的 `.`** ——
+# 因为旧的自检只看繁体/幻觉，压根不看纯标点。
+#
+# **自检的价值在于「发现既有缺陷」，不是「确认新代码没问题」。**
+# 判据不覆盖某一类垃圾，它就会给出 ok=True 的假安心。
+
+
+@pytest.mark.parametrize("text", [".", "。", "？", "...", " ，"])
+def test_punct_only_detected(text):
+    """纯标点句必须被计入 punct_only 且拉低 ok。"""
+    rep = check_segments([{"text": text}])
+    assert rep.punct_only == 1, f"{text!r} 没被识别为纯标点"
+    assert rep.ok is False
+
+
+@pytest.mark.parametrize("text", ["没放。", "好吧？", "第二。", "不行。", "请问。", "ok", "1"])
+def test_real_short_utterance_not_flagged(text):
+    """**负向验证**：真实短回答不能被误报成垃圾。
+
+    实测极短句里这些全是真实内容，按长度判会误删/误报。
+    """
+    rep = check_segments([{"text": text}])
+    assert rep.punct_only == 0, f"{text!r} 被误报为纯标点"
+    assert rep.ok is True
+
+
+def test_punct_only_in_to_meta():
+    """`punct_only` 必须写进 meta，才能跨场次比对。"""
+    rep = check_segments([{"text": "。"}, {"text": "正常一句"}])
+    m = rep.to_meta()
+    assert m["punct_only"] == 1
+    assert m["ok"] is False
+    assert m["segments"] == 2
+
+
+def test_clean_segments_still_ok():
+    """干净产物不受影响（防止加了新判据就什么都报）。"""
+    rep = check_segments([{"text": "这是一句正常的话。"}, {"text": "再来一句"}])
+    assert rep.ok is True
+    assert rep.punct_only == 0

@@ -158,6 +158,7 @@ def main(argv: list[str] | None = None) -> int:
 
     trad = quality.get("trad_residual")
     hall = quality.get("hallucination_residual")
+    punct = quality.get("punct_only")   # 2026-11-30 新增判据
     qok = quality.get("ok")
 
     crows = []
@@ -167,6 +168,8 @@ def main(argv: list[str] | None = None) -> int:
                       f"残留繁体字数={trad}（应为 0）"))
     crows.append(line("hallucination_residual", (hall == 0) if hall is not None else None,
                       f"幻觉残留={hall}（应为 0）"))
+    crows.append(line("punct_only", (punct == 0) if punct is not None else None,
+                      f"纯标点句={punct}（应为 0）"))
     crows.append(line("transcript_complete", comp if comp is not None else None,
                       f"transcript_complete={comp}"))
 
@@ -200,7 +203,11 @@ def main(argv: list[str] | None = None) -> int:
                      bool(j.get("json_path")), sc > 0,
                      normal_stop, llm != "partial", not err])
     content_known = bool(quality)
-    content_ok = (qok is True and trad == 0 and hall == 0) if content_known else None
+    # punct_only 也要计入：2026-11-30 实测发现只看 ok 会漏 ——
+    # 那次 ok=True 但产物里仍有孤立句号，因为自检当时没查这一项。
+    _punct_ok = (punct in (0, None))
+    content_ok = (qok is True and trad == 0 and hall == 0 and _punct_ok) \
+        if content_known else None
     print(f"  结构层: {'通过' if struct_ok else '未通过'}")
     print(f"  内容层: {'通过' if content_ok else ('未通过' if content_ok is False else '未取到数据')}")
     if not content_known:

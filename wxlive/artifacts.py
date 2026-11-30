@@ -50,6 +50,24 @@ _LEAK_PAT = re.compile(
 )
 
 
+# 纯标点/纯空白句的判定（2026-11-30 新增）。
+#
+# ## 为什么自检要查这一项
+#
+# `sensevoice.` 已经会丢弃纯标点句，但那只覆盖**新转写**。
+# 加这段的当天实测就撞到了盲区：`20261130_080446_327420` 重跑后
+# `quality.ok=True`，可产物里**仍有一个孤立的 `.`** —— 因为那句是旧代码转出来的，
+# 而自检压根不看这一项。
+#
+# **自检的价值在于「发现既有缺陷」，不是「确认新代码没问题」。**
+# 只要判据不覆盖某一类垃圾，它就会给出 `ok=True` 的假安心。
+_PUNCT_ONLY_RE = re.compile(
+    r"^[\s\.\,\!\?\-\u3002\uff0c\uff01\uff1f\uff0e\u2026\uff1b\uff1a\u3001"
+    r"\u201c\u201d\u2018\u2019\u300c\u300d\u300e\u300f\uff08\uff09"
+    r"\u3010\u3011\u300a\u300b\"'()\[\]~]+$"
+)
+
+
 @dataclass
 class QualityReport:
     """一次产物体检的结果。全部为计数，0 表示通过。"""
@@ -61,20 +79,25 @@ class QualityReport:
     hallucination_residual: int = 0
     # 空文本句子数（转写出来但内容为空，通常是切分 bug）
     empty_text: int = 0
+    # 只有标点、没有实义字符的句子数（静音片段被模型吐成孤立标点）
+    punct_only: int = 0
     samples: dict[str, list[str]] = field(default_factory=dict)
 
     @property
     def ok(self) -> bool:
-        return not (self.trad_residual or self.hallucination_residual)
+        return not (self.trad_residual or self.hallucination_residual
+                    or self.punct_only)
 
     def summary(self) -> str:
         if self.ok:
-            return f"产物自检通过（{self.segments} 句，无繁简/幻觉残留）"
+            return f"产物自检通过（{self.segments} 句，无繁简/幻觉/标点残留）"
         parts = []
         if self.trad_residual:
             parts.append(f"繁简残留 {self.trad_residual} 句")
         if self.hallucination_residual:
             parts.append(f"幻觉残留 {self.hallucination_residual} 句")
+        if self.punct_only:
+            parts.append(f"纯标点句 {self.punct_only} 句")
         return "产物自检异常：" + "；".join(parts)
 
     def to_meta(self) -> dict:
@@ -83,6 +106,7 @@ class QualityReport:
             "segments": self.segments,
             "trad_residual": self.trad_residual,
             "hallucination_residual": self.hallucination_residual,
+            "punct_only": self.punct_only,
             "ok": self.ok,
         }
         if self.empty_text:
@@ -117,6 +141,17 @@ def is_leaked(text: str) -> bool:
     return bool(text and _LEAK_PAT.search(text))
 
 
+def is_punct_only(text: str) -> bool:
+    """这句是不是只有标点/空白、没有任何实义字符。
+
+    **不能按长度判**：实测极短句里 `没放。` / `好吧？` / `第二。` 都是真实内容，
+    按长度会误判成垃圾。判据只看「有没有实义字符」。
+    """
+    if not text or not text.strip():
+        return True
+    return bool(_PUNCT_ONLY_RE.match(text))
+
+
 def check_segments(segments: list[dict], max_samples: int = 5) -> QualityReport:
     """体检一段转写结果。只读，不修改入参。
 
@@ -125,6 +160,7 @@ def check_segments(segments: list[dict], max_samples: int = 5) -> QualityReport:
     rep = QualityReport(segments=len(segments))
     trad_ex: list[str] = []
     leak_ex: list[str] = []
+    punct_ex: list[str] = []
 
     for seg in segments or []:
         text = (seg.get("text") or "").strip()
@@ -139,9 +175,17 @@ def check_segments(segments: list[dict], max_samples: int = 5) -> QualityReport:
             rep.hallucination_residual += 1
             if len(leak_ex) < max_samples:
                 leak_ex.append(text)
+        # 纯标点句：静音片段被模型吐成孤立标点（新转写已过滤，
+        # 但旧产物/其他引擎仍可能产出，自检必须能看见）
+        if is_punct_only(text):
+            rep.punct_only += 1
+            if len(punct_ex) < max_samples:
+                punct_ex.append(repr(text))
 
     if trad_ex:
         rep.samples["trad_residual"] = trad_ex
     if leak_ex:
         rep.samples["hallucination_residual"] = leak_ex
+    if punct_ex:
+        rep.samples["punct_only"] = punct_ex
     return rep
