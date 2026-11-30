@@ -327,6 +327,23 @@ def test_fastapi_upload_transcribe_download_and_repostprocess(tmp_path: Path, mo
             tr = client.get(f"/api/jobs/{job_id}/transcript").json()
             assert "省实" in tr["md_text"]  # SS 暗语展开验证
 
+            # ---- meta.quality 必须在「首次转写」路径就写入 ----
+            #
+            # 2026-11-30 实测发现的缺口：`check_segments` 原本只在
+            # `repostprocess_job` 里调用，首次转写路径没调。
+            # 后果是每场真实录制都缺 meta.quality，只有手动重跑 postprocess
+            # 才补上 —— 当时还误以为是容器没重建。
+            #
+            # 和 meta.text 是同一个模式（功能只实现了一条路径），
+            # 所以这里对两条路径都要断言。
+            art = client.get(f"/api/jobs/{job_id}/download/json").json()
+            meta = art.get("meta") or {}
+            assert "quality" in meta, f"首次转写路径缺 meta.quality，实际 keys={sorted(meta)}"
+            q = meta["quality"]
+            assert q.get("segments") == 2
+            assert "punct_only" in q, "quality 缺 punct_only 字段"
+            assert "text" in meta, "首次转写路径缺 meta.text"
+
             dl = client.get(f"/api/jobs/{job_id}/download/md")
             assert dl.status_code == 200
             assert "微信直播逐字稿" in dl.text

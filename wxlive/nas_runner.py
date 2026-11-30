@@ -1352,6 +1352,18 @@ class NasJobRunner:
             "rtf": rtf,
         })
 
+        # 产物自检：必须在**首次转写**路径也跑一遍。
+        #
+        # 2026-11-30 实测发现的缺口：`check_segments` 原本只在
+        # `repostprocess_job` 里调用，首次转写路径完全没调。
+        # 后果是**每场真实录制都缺 `meta.quality`**，只有手动重跑
+        # postprocess 才补上 —— 这正是 DEBT-011 修好后仍然看不到
+        # quality 的真正原因（当时误以为是容器问题）。
+        #
+        # 和 `meta.text` 是同一个模式：功能实现了一条路径，另一条漏了。
+        # 所以两条路径的 extra_meta 必须保持同构。
+        q = artifacts.check_segments(sess.segments)
+
         doc = sess.close(
             extra_meta={
                 "engine": "nas_runner",
@@ -1364,8 +1376,15 @@ class NasJobRunner:
                 # 纠错/摘要的详细统计：批次数、重试次数、失败批、耗时、秒/句。
                 # 改之前这一段完全缺失，导致"纠错慢 9 倍"无法归因（2026-11-30）。
                 "text": text_stats,
+                # 产物自检结果（繁简/幻觉/纯标点）。与 repostprocess 路径同构。
+                "quality": q.to_meta(),
             }
         )
+        self._append_log(job_id, q.summary())
+        for _kind, _samples in q.samples.items():
+            for _s in _samples:
+                self._append_log(job_id, f"  [{_kind}] {_s[:60]}")
+
         if getattr(sess, "_digest_text", ""):
             sess.md_path.write_text(
                 sess.md_path.read_text(encoding="utf-8")
