@@ -28,6 +28,40 @@ _SENTENCE_END_CHARS = set("。！？!?；;\n")
 _CLOSING_PUNCT = set("”’」』）】》\"')")
 _SPECIAL_TAG_RE = re.compile(r"<\|[^|]+\|>")
 
+# 纯标点/纯空白句的判定。
+#
+# ## 为什么需要它
+#
+# VAD 会把「主播停顿（翻资料、喝水、看弹幕）」切出一个极短片段，
+# SenseVoice 对这类几乎无语音的输入会吐出一个孤立标点（`.` / `。` / `？`）。
+# 实测（2026-11-30，9 场真实产物）：6 场命中，共 24 处，
+# 典型是一段 63 秒停顿里连续产出 9 个 `.`，每个时长仅 0.03-0.07 秒。
+#
+# 危害不在字符数（总共 0.71 秒），而在于：
+#   1. 这些行会被送进 LLM 纠错，白白占用上下文、干扰批处理；
+#   2. 逐字稿里出现孤立的标点行；
+#   3. 字数密度/句数等统计被污染。
+#
+# ## 为什么不能按「长度」过滤
+#
+# 实测极短句（≤3 字）里**混有大量合法内容**：
+# `没放。` `好吧？` `第二。` `不行。` `请问。` —— 都是真实的短回答。
+# 按长度过滤会误删真实内容。所以判据必须是「**除标点外没有任何实义字符**」。
+#
+# 判据里只放「标点与空白」，不放任何字母/数字/汉字 —— 只要有一个实义字符就保留。
+_PUNCT_ONLY_RE = re.compile(
+    r"^[\s\.\,\!\?\-\u3002\uff0c\uff01\uff1f\uff0e\u2026\uff1b\uff1a\u3001"
+    r"\u201c\u201d\u2018\u2019\u300c\u300d\u300e\u300f\uff08\uff09"
+    r"\u3010\u3011\u300a\u300b\"'()\[\]~]+$"
+)
+
+
+def _is_punct_only(text: str) -> bool:
+    """只有标点/空白 → True。空字符串也返回 True（同样不该产出句子）。"""
+    if not text or not text.strip():
+        return True
+    return bool(_PUNCT_ONLY_RE.match(text))
+
 
 def resolve_model_files(model_repo_or_dir: str = DEFAULT_SENSEVOICE_REPO) -> tuple[Path, Path]:
     """解析 SenseVoice INT8 模型文件 (model.int8.onnx, tokens.txt)。
@@ -224,6 +258,11 @@ class SenseVoiceTranscriber:
             if self.correct_after:
                 text = lexicon.correct_text(text)
             if not text:
+                continue
+            # 过滤纯标点句：静音片段被 VAD 切出来后，模型会吐孤立标点。
+            # 判据必须放在最终文本上（上面几步都可能改写文本），
+            # 且只挡「除标点外无实义字符」的情况，不按长度挡 —— 见模块顶部说明。
+            if _is_punct_only(text):
                 continue
             out.append(
                 {

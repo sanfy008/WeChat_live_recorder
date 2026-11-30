@@ -240,3 +240,64 @@ def test_auto_transcribe_summary_formats_sensevoice():
 
     cfg_w = Config(asr=AsrConfig(engine="local", local_backend="whisper", model_size="small"))
     assert "faster-whisper/small" in ats.format_asr_summary(cfg_w)
+
+
+# ---------- 4. 纯标点句过滤（2026-11-30 真实产物发现的缺陷）----------
+#
+# 背景：VAD 会把主播停顿（翻资料/喝水/看弹幕）切成极短片段，
+# SenseVoice 对几乎无语音的输入会吐孤立标点。
+# 实测 9 场真实产物中 6 场命中，共 24 处；典型是 63 秒停顿里连续 9 个 `.`，
+# 每个时长仅 0.03-0.07 秒。
+
+
+@pytest.mark.parametrize("text", [".", "。", "？", "!", "...", " ，", "、"])
+def test_is_punct_only_rejects_pure_punctuation(text):
+    """纯标点必须被判为「无内容」。"""
+    assert sensevoice._is_punct_only(text) is True
+
+
+@pytest.mark.parametrize("text", ["", "   ", "\n\t"])
+def test_is_punct_only_rejects_blank(text):
+    """空白也算无内容（与空字符串同等对待）。"""
+    assert sensevoice._is_punct_only(text) is True
+
+
+@pytest.mark.parametrize("text", [
+    "没放。", "好吧？", "第二。", "不行。", "请问。", "好。", "啊。", "你。",
+    "ok", "A", "1", "三", "。。好。。",
+])
+def test_is_punct_only_keeps_real_short_utterances(text):
+    """**负向验证（最关键）**：极短但含实义字符的句子绝不能误删。
+
+    实测极短句（≤3 字）里混有大量合法内容 —— 按长度过滤会误删真实回答。
+    这正是「检测器要先验负向」那条规则：写出一个「什么都报」的检测器等于没有。
+    """
+    assert sensevoice._is_punct_only(text) is False
+
+
+def test_transcribe_drops_punct_only_segments(monkeypatch):
+    """端到端：纯标点句不能进入 segments，正常句必须保留。"""
+    # 模型吐出：一个孤立句号 + 一句正常话 + 一个孤立问号
+    def handler(audio, call):
+        return _FakeResult("。好，我们开始。？")
+
+    sv = _make_fake_sv(handler, correct_after=False)
+    # 直接调用 transcribe（不走 VAD 分块），音频长度足够短
+    out = sv.transcribe(np.zeros(16000, dtype=np.float32), 16000)
+
+    texts = [s["text"] for s in out]
+    assert texts, "正常句被误删了"
+    assert all(not sensevoice._is_punct_only(t) for t in texts), f"仍有纯标点句: {texts}"
+    assert any("开始" in t for t in texts), f"正常内容缺失: {texts}"
+
+
+def test_transcribe_keeps_short_real_answer(monkeypatch):
+    """负向验证：真实短回答（`对吧？`）不能被当成垃圾删掉。"""
+    def handler(audio, call):
+        return _FakeResult("对吧？")
+
+    sv = _make_fake_sv(handler, correct_after=False)
+    out = sv.transcribe(np.zeros(16000, dtype=np.float32), 16000)
+
+    assert len(out) == 1, f"「对吧？」被误删了，实际: {out}"
+    assert out[0]["text"] == "对吧？"
