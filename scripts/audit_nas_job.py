@@ -46,6 +46,22 @@ DEFAULT_BASE = "http://192.168.68.49:8910"
 # 依据：VAD 尾部静音、末句对齐误差；超过 30 秒基本可判为真丢内容。
 TAIL_GAP_TOLERANCE = 30.0
 
+# 纯标点过滤上线的分界点（`8a05d4e`，2026-11-30 14:58 本地提交，
+# NAS 容器于 15:25 重建后才真正生效）。
+# 在此之前转写出的产物，出现纯标点句属于**历史遗留**；
+# 在此之后还出现，才是**新缺陷**。
+# 用任务 ID 里的日期时间做判据（格式 `YYYYMMDD_HHMMSS_xxxxxx`），
+# 不依赖机器时钟，也不用改历史数据。
+PUNCT_FIX_AFTER = "20261130_152500"
+
+
+def _job_dt(job_id: str) -> str:
+    """从任务 ID 取出 `YYYYMMDD_HHMMSS` 前缀；取不到返回空串。"""
+    parts = (job_id or "").split("_")
+    if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
+        return f"{parts[0]}_{parts[1]}"
+    return ""
+
 
 def _opener():
     return urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -168,8 +184,21 @@ def main(argv: list[str] | None = None) -> int:
                       f"残留繁体字数={trad}（应为 0）"))
     crows.append(line("hallucination_residual", (hall == 0) if hall is not None else None,
                       f"幻觉残留={hall}（应为 0）"))
-    crows.append(line("punct_only", (punct == 0) if punct is not None else None,
-                      f"纯标点句={punct}（应为 0）"))
+    # 纯标点句要区分「历史遗留」和「新缺陷」：
+    # 过滤上线前转写的产物有它是正常的（当时没这功能），删掉反而丢证据。
+    # 上线后还有，才是真问题。判据用任务 ID 的时间前缀，不改历史数据。
+    after_fix = _job_dt(args.job) >= PUNCT_FIX_AFTER
+    if punct is None:
+        crows.append(line("punct_only", None, "纯标点句=未取到"))
+    elif punct == 0:
+        crows.append(line("punct_only", True, "纯标点句=0"))
+    elif after_fix:
+        crows.append(line("punct_only", False,
+                          f"纯标点句={punct} ← **过滤已上线仍出现，是新缺陷**"))
+    else:
+        crows.append(line("punct_only", None,
+                          f"纯标点句={punct}（任务早于过滤上线 {PUNCT_FIX_AFTER}，"
+                          f"属历史遗留，保留原样）"))
     crows.append(line("transcript_complete", comp if comp is not None else None,
                       f"transcript_complete={comp}"))
 
@@ -203,9 +232,9 @@ def main(argv: list[str] | None = None) -> int:
                      bool(j.get("json_path")), sc > 0,
                      normal_stop, llm != "partial", not err])
     content_known = bool(quality)
-    # punct_only 也要计入：2026-11-30 实测发现只看 ok 会漏 ——
-    # 那次 ok=True 但产物里仍有孤立句号，因为自检当时没查这一项。
-    _punct_ok = (punct in (0, None))
+    # punct_only 也要计入，但历史遗留不算失败：
+    # 过滤上线前的产物有纯标点句是当时的正常结果，不能拿新判据去否定它。
+    _punct_ok = (punct in (0, None)) or not after_fix
     content_ok = (qok is True and trad == 0 and hall == 0 and _punct_ok) \
         if content_known else None
     print(f"  结构层: {'通过' if struct_ok else '未通过'}")

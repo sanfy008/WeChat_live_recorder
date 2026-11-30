@@ -150,3 +150,62 @@ def test_job_not_found_returns_2(monkeypatch):
     """任务不存在时退出码 2（区别于"跑通了但不合格"的 1）。"""
     monkeypatch.setattr(A, "fetch_job", lambda op, base, jid: None)
     assert A.main(["--job", "nope", "--base", "http://127.0.0.1:1"]) == 2
+
+
+# ---------- 纯标点句的「历史遗留 vs 新缺陷」判定（2026-11-30）----------
+#
+# 背景：`sensevoice` 从 8a05d4e 起会丢弃纯标点句，NAS 容器 15:25 才重建生效。
+# 这之前转写出的产物有纯标点句是**当时没这功能**，属历史事实，
+# 删掉反而丢证据 —— 所以不能拿新判据去否定旧产物。
+#
+# 判据用任务 ID 的时间前缀，不依赖机器时钟、不改历史数据。
+
+def test_job_dt_parses_timestamp():
+    assert A._job_dt("20261130_153153_c8ea7d") == "20261130_153153"
+    assert A._job_dt("20261130_080446_327420") == "20261130_080446"
+    assert A._job_dt("bad-id") == ""
+    assert A._job_dt("") == ""
+
+
+def test_punct_only_before_fix_is_historical(monkeypatch, capsys):
+    """过滤上线前的任务：有纯标点句算历史遗留，不能判成新缺陷。"""
+    monkeypatch.setattr(A, "fetch_job", lambda op, b, j: _job(
+        id="20261130_080446_327420", sentence_count=1106))
+    monkeypatch.setattr(A, "fetch_artifact_meta", lambda op, b, j: {
+        "quality": {"ok": False, "trad_residual": 0,
+                    "hallucination_residual": 0, "punct_only": 1},
+        "transcript_complete": True,
+    })
+    A.main(["--job", "20261130_080446_327420", "--base", "http://127.0.0.1:1"])
+    out = capsys.readouterr().out
+    assert "历史遗留" in out
+    assert "新缺陷" not in out
+
+
+def test_punct_only_after_fix_is_new_defect(monkeypatch, capsys):
+    """过滤上线后的任务：再出现纯标点句必须判成新缺陷。"""
+    monkeypatch.setattr(A, "fetch_job", lambda op, b, j: _job(
+        id="20261130_160000_aaaaaa", sentence_count=500))
+    monkeypatch.setattr(A, "fetch_artifact_meta", lambda op, b, j: {
+        "quality": {"ok": False, "trad_residual": 0,
+                    "hallucination_residual": 0, "punct_only": 2},
+        "transcript_complete": True,
+    })
+    A.main(["--job", "20261130_160000_aaaaaa", "--base", "http://127.0.0.1:1"])
+    out = capsys.readouterr().out
+    assert "新缺陷" in out
+    assert "内容层: 未通过" in out
+
+
+def test_clean_punct_after_fix_passes(monkeypatch, capsys):
+    """过滤上线后 punct_only=0 → 内容层通过（防止新判据把正常产物判死）。"""
+    monkeypatch.setattr(A, "fetch_job", lambda op, b, j: _job(
+        id="20261130_160000_bbbbbb", sentence_count=500))
+    monkeypatch.setattr(A, "fetch_artifact_meta", lambda op, b, j: {
+        "quality": {"ok": True, "trad_residual": 0,
+                    "hallucination_residual": 0, "punct_only": 0},
+        "transcript_complete": True,
+    })
+    A.main(["--job", "20261130_160000_bbbbbb", "--base", "http://127.0.0.1:1"])
+    out = capsys.readouterr().out
+    assert "内容层: 通过" in out
