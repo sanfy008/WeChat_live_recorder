@@ -37,7 +37,7 @@ evidence_level: mixed
   - **不给 Tk 测试加 skip 消掉 `tk.tcl` 偶发 error**
   - **不把句级时间戳改成精确值**（保持 `ts_source="estimated"`）
 - **Acceptance check**:
-  - 本地全量测试：`cd /d/File/01_Vibe_Coding/14-WeChat_live && .venv-trim/Scripts/python.exe -m pytest -q` → **632 passed**
+  - 本地全量测试：`cd /d/File/01_Vibe_Coding/14-WeChat_live && .venv-trim/Scripts/python.exe -m pytest -q` → **636 passed**
   - 令牌三向探针（真实 NAS）：空令牌→`在线，但令牌没通过 · 令牌为空`/`verified=False`；错令牌→`…与服务端不一致`/`False`；正确令牌→`在线 · 令牌有效 · ffmpeg=有`/`True`
   - 推送链路：带真实令牌 `POST /api/probe` → **200**（修复前必然 401）
   - 版本一致性：包 `0.5.0` == 标题栏 `v0.5.0` == RESUME `v0.5.0`
@@ -68,6 +68,12 @@ evidence_level: mixed
   真实产物重跑后 `meta.quality={segments:1106, trad_residual:0, hallucination_residual:0,
   punct_only:1, ok:False}` + `meta.text.fix={retry_count:3, elapsed_seconds:332.3,
   seconds_per_line:0.3005}` 双双落盘
+- [verified] **首次转写路径的自检已补上并真机验证**（`e961d9f`）：
+  上传 3 秒合成音频走完整首次转写链路，日志输出
+  `产物自检通过（1 句，无繁简/幻觉/标点残留）`，
+  `meta.quality={"segments":1,"trad_residual":0,"hallucination_residual":0,
+  "punct_only":0,"ok":true}`，`meta.text` 同时存在。
+  → **三条路径全部就位**：ASR 过滤 → 首次转写自检 → repostprocess 自检
 - [verified] **自检盲区已修复并端到端实测**：重建后重跑 postprocess，
   日志如实输出 `[15:32:23] 产物自检异常：纯标点句 1 句` / `[punct_only] '.'`，
   `ok` 由 True 变 False —— 检测器从"给假绿灯"变成"能抓真缺陷"
@@ -159,7 +165,11 @@ cd /vol1/1000/docker/wxlive-nas/docker && sudo docker compose up -d --build
 - **新增配置段要检查整体覆盖写会不会抹掉它**（FAIL-015）：`save_user_config` 是覆盖写，`_collect_settings` 漏带 `nas` 段就会在点「保存设置」时静默清零令牌。
 - **给运行中产物加写副作用前，先确认测试 fixture 已隔离对应目录**（FAIL-016）：启动日志曾每跑一次 pytest 就往生产日志写一条假「启动」，一轮全量 107 条。判据：跑测试前后比对目标文件行数。
 - **「只过滤空字符串」是过滤器的常见漏网**（FAIL-017）：`if not text: continue` 挡不住纯标点/纯空白。凡有"丢弃无效输出"的意图，判据要写「是否含实义字符」。**且过滤逻辑必须做负向验证** —— 本轮实测极短句里 `没放。/好吧？/第二。` 都是真实内容，按长度过滤会静默删掉真实转写。
-- **同一个语义有多条写入路径时，每条都要单独断言**（FAIL-018）：`meta.text` 的契约写在 `test_text_meta_config.py` 开头，GUI 遵守、NAS 没遵守，而测试只覆盖 `Session.close()` 一层，缺口潜伏到 10 个任务产出之后才被发现。
+- **同一个语义有多条写入路径时，每条都要单独断言**（FAIL-018）：当天被验证了**两次** ——
+  ①`meta.text`：GUI 写了、NAS 没写；②`meta.quality`：`repostprocess_job` 写了、**首次转写没写**。
+  后者更隐蔽：对那个任务跑过 repostprocess 就能看到 quality，
+  于是误以为"已修好"，而**每场真实直播其实一直在缺**。
+  判据：改完一条路径，必须问「还有哪条路径会产出同一个字段」。
 - **跨场次比性能必须先归一化**（FAIL-019）：纠错 12.1 分 vs 3.2 分看着差 4 倍，换成「秒/句」是 0.657 vs 0.076，**差 9 倍**才叫异常。总耗时会被句数掩盖。
 - **判 `stop_reason` 要看断流前一刻的状态**（FAIL-020）：`stream_ended_404` 不区分「正常下播」与「提前失效」。判据是断流前最后一条静音监测的 RMS —— 有声音说明主播还在讲。光看终止码会把提前失效误判成正常收工。
 - **`.dockerignore` 放错位置会静默失效**：compose 的 `build.context` 是 `..`（仓库根），必须保留在仓库根 `.dockerignore`。
