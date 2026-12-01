@@ -27,3 +27,10 @@ tests/eval/
 tests/fixtures/*.wav
 tests/fixtures/*.mp3
 tools/
+
+# 排查过程产生的临时快照（不要入库）
+.jobs*.json
+.j2.json
+.rt_*.json
+.retitle.json
+.titles_after.txt
