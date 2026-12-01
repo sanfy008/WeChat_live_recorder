@@ -1697,7 +1697,26 @@ class NasJobRunner:
                 if new and new != seg["text"]:
                     seg["raw_text"] = seg["text"]
                     seg["text"] = new
-            self._append_log(job_id, f"LLM 纠错 {changed} 处")
+            # ---- 全批失败时不能说「0 处」----
+            #
+            # 2026-12-01 实测任务 `20261201_210433_aadcef`：
+            # 33 批全部 429，`changed=0`，日志只写「LLM 纠错 0 处」——
+            # 读起来像「这场本来就没错」，实际是**一次都没纠成**。
+            # 和 §1.15「降级不报错」同一个形状：失败伪装成了"没有需要"。
+            _fb = fix_stats.get("failed_batches") or []
+            _bt = fix_stats.get("batches") or 0
+            if _fb and len(_fb) >= _bt:
+                self._append_log(
+                    job_id,
+                    f"LLM 纠错**全部失败**（{len(_fb)}/{_bt} 批）—— "
+                    f"逐字稿保留 ASR 原文，未做任何纠错")
+            elif _fb:
+                self._append_log(
+                    job_id,
+                    f"LLM 纠错 {changed} 处；**{len(_fb)}/{_bt} 批失败**，"
+                    f"对应句子保留 ASR 原文")
+            else:
+                self._append_log(job_id, f"LLM 纠错 {changed} 处")
         except Exception as e:  # noqa: BLE001
             self._append_log(job_id, f"LLM 纠错失败（保留原文）：{str(e)[:120]}")
             if stats_out is not None:

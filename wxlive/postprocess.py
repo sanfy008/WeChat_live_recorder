@@ -151,6 +151,33 @@ def _complete_multi(messages: list[dict], *, model: str, endpoint: str,
     return text, meta
 
 
+def _is_rate_limited(exc: BaseException) -> bool:
+    """判断异常是不是限流（429 / quota exhausted）。
+
+    ## 为什么必须单独识别
+
+    2026-12-01 实测任务 `20261201_210433_aadcef`（98 分钟 / 1292 句）：
+    `meta.text.fix` 显示 `batches=33, retry_count=66, failed_batches=[1..33],
+    changed=0, elapsed_seconds=34.9`。
+
+    **34.9 秒内打了 66 次重试** —— 12 并发 × 每批 2 次重试，
+    而 `FIX_RETRY_DELAYS=(1.0, 4.0)` 完全不区分错误类型。
+    限流窗口内密集重试只会把配额撞得更死：33 批全挂，
+    1292 句一句都没纠，而 `quality.ok` 照样 True（续 §1.8 的老问题）。
+
+    限流和「网络抖一下」是两种完全不同的错误，退避策略必须不同。
+
+    判据用**异常文本**而不是只看 `exc.code`：`urllib.error.HTTPError` 有 code，
+    但网关也可能把 429 包在普通 Exception 里抛出来（实测两种都出现过）。
+    """
+    text = str(exc).lower()
+    if "429" in text or "too many requests" in text:
+        return True
+    if "quota" in text or "rate limit" in text or "rate_limit" in text:
+        return True
+    return getattr(exc, "code", None) == 429
+
+
 def fix_errors(lines: list[str], model: str = DEFAULT_MODEL,
                endpoint: str = DEFAULT_ENDPOINT, api_key: str = "magpie-alma",
                vocabulary: str = "", batch_size: int = 40,
@@ -210,6 +237,8 @@ def fix_errors(lines: list[str], model: str = DEFAULT_MODEL,
         last_err = ""
         retries = 0
         max_tokens = FIX_MAX_TOKENS
+        # 429 的退避单独算：见 `_is_rate_limited` 的说明。
+        rate_limit_hits = 0
         for attempt in range(len(delays) + 1):
             if attempt:
                 retries += 1
@@ -247,6 +276,17 @@ def fix_errors(lines: list[str], model: str = DEFAULT_MODEL,
                 last_err = f"行数不匹配（{len(fixed)}≠{len(batch)}）"
             except Exception as e:  # noqa: BLE001
                 last_err = str(e)[:120]
+                # ---- 限流要退避，不能按固定 1s/4s 猛冲 ----
+                #
+                # 2026-12-01 实测（任务 `20261201_210433_aadcef`，1292 句）：
+                # 12 并发 × 2 次重试，在 **34.9 秒**内打完 66 次重试，
+                # 33 个批次全部 429 → `changed=0`，1292 句一句没纠。
+                # 限流窗口内密集重试只会把配额撞得更死。
+                if _is_rate_limited(e):
+                    rate_limit_hits += 1
+                    # 指数退避：2s → 4s → 8s（上限 30s）
+                    backoff = min(30.0, 2.0 * (2 ** (rate_limit_hits - 1)))
+                    time.sleep(backoff)
 
         print(f"[post] 纠错批次 {bi+1} 重试 {len(delays)} 次后仍失败"
               f"（{last_err}），保留原文")
