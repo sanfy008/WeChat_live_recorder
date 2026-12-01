@@ -2044,6 +2044,12 @@ class NasJobRunner:
             channel = parsed["channel"]
             topic = parsed["topic"]
 
+            # 占位名（`orig_2079009824565503324_orig` / `直播_20260801_080219`）
+            # 不是内容，补个日期只会得到「2026-11-23 orig_2079..._orig」——
+            # 看起来像整理过，实际仍然不可读。
+            # 这类只能靠 LLM 从内容重新命名；没有 LLM 就保持原样。
+            placeholder = is_placeholder_title(topic)
+
             # 有逐字稿且启用了 LLM → 用内容重新提炼（比裸标题准）
             if llm_on and item["md_path"]:
                 src = ""
@@ -2063,7 +2069,14 @@ class NasJobRunner:
                     if parts.get("topic"):
                         topic = parts["topic"]
                         channel = parts.get("channel") or channel
-                    row["reason"] = "LLM 重新提炼"
+                        row["reason"] = "LLM 重新提炼"
+            # 占位名 + 没能用 LLM 提炼出主题 → 不改。
+            # 给 `orig_2079..._orig` 加个日期只会得到一条"看起来整理过、
+            # 实际仍然不可读"的标题，比不动更糟。
+            if placeholder and not row["reason"]:
+                row["reason"] = "占位名且无法用 LLM 提炼，保持原样"
+                out.append(row)
+                continue
             if not row["reason"]:
                 row["reason"] = "补日期（沿用原标题）"
 

@@ -1534,3 +1534,35 @@ def test_retitle_uses_created_at_not_now(tmp_path: Path):
         assert rows[0]["after"].startswith("2026-11-27 ")
     finally:
         runner.shutdown()
+
+
+def test_retitle_skips_placeholder_without_llm(tmp_path: Path):
+    """占位名 + 没有 LLM → 保持原样。
+
+    给 `orig_2079009824565503324_orig` 补个日期只会得到
+    「2026-11-23 orig_2079..._orig」—— 看起来整理过，实际仍然不可读，
+    比不动更糟。这类只能靠 LLM 从内容重命名。
+    """
+    runner = _mk_runner(tmp_path)
+    try:
+        _add_job(runner, "j1", "orig_2079009824565503324_orig",
+                 created_at=time.mktime((2026, 11, 23, 14, 10, 13, 0, 0, -1)))
+        rows = runner.retitle_jobs(["j1"], dry_run=True, use_llm=False)
+        assert rows[0]["action"] == "skip"
+        assert "占位名" in rows[0]["reason"]
+        assert rows[0]["after"] == "orig_2079009824565503324_orig"
+    finally:
+        runner.shutdown()
+
+
+def test_retitle_keeps_channel_from_legacy_title(tmp_path: Path):
+    """历史标题「频道 - 主题」→ 频道要保留，不能整体塞进主题。"""
+    runner = _mk_runner(tmp_path)
+    try:
+        _add_job(runner, "j1", "TIME北京时间新媒体 - 刘庆朝：如何抓住反弹机会？",
+                 created_at=time.mktime((2026, 11, 30, 19, 8, 4, 0, 0, -1)))
+        rows = runner.retitle_jobs(["j1"], dry_run=True, use_llm=False)
+        assert rows[0]["after"] == \
+            "2026-11-30 TIME北京时间新媒体 - 刘庆朝：如何抓住反弹机会？"
+    finally:
+        runner.shutdown()
