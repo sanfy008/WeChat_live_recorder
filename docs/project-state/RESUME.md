@@ -1,6 +1,6 @@
 ---
-updated: 2026-12-01T18:00:00+08:00
-session: S-20261201-1745
+updated: 2026-12-01T21:45:00+08:00
+session: S-20261201-night
 project_version: v0.5.0
 status: active
 evidence_level: mixed
@@ -12,6 +12,22 @@ evidence_level: mixed
 
 ## Current Contract
 
+- **本轮（S-20261201-night，全量 646 → 719 passed）**：King 让「对最近的运行 log 过一遍」，
+  随后补充两点需求并要「全力推进」。不照文档念，直接查 NAS 上 29 个真实任务的日志与产物，
+  发现 6 条（5 条 P0），全部修掉并做判别力验证（`223574a`）：
+  ① **心跳日志永不输出** —— 心跳挂在静音检测的 `elif` 上，有声音时 `if verdict.checked`
+  恒真 → 死代码。实机：任务 `20261201_210433_aadcef` 录到 2506 秒，`logs` 只有 3 条。
+  ② **断流判据被真实数据推翻** —— 9 场 404 里 8 场末句是明确下播道别，旧 RMS 判据
+  在全部 9 场成立 → 8 场正常收工被建议重录。改 `classify_stream_end()` 按末句判三态；
+  `user_stop`（King 主动停止）不参与判断。
+  ③ **`failed_batches` 无人消费** —— `3da839` 的 `[28,31]` 全绿，12 句修正被丢弃。
+  过程中发现审计的 `content_ok` 是硬编码布尔式，新判据不进这行等于没加（FAIL-024）。
+  ④ **摘要自检看不到截断** —— 改三态 `hard`/`soft`/不判（`3da839` 摘要其实完整）。
+  ⑤ **容器跑的不是 main** —— `digestcheck.py`/`mdview.py` 只在 `middle-slug` 工作树里
+  （MD5 已核对一致）。已移植进 main，md 重排接到**两条**写入路径（FAIL-027）。
+  ⑥ **`auto_title` 从未生效** —— 29 个任务 `auto_named` 全为 `None`。新增 `wxlive/titling.py`，
+  格式 `2026-12-01 老胡侃升学 - 热门民办盘点`，日期取 `created_at`；人工改名自动加锁，
+  批量修整默认 `dry_run`。
 - **Goal**: 巩固「PC 抓流/解密直推 + 手机端公网直推 + NAS 无人值守录制/转写/摘要」全链路；
   **本轮（S-20261201）聚焦判据本身的质量** —— 月度复盘时发现两个「我的验收在给假绿灯」，
   修判据比加功能优先。
@@ -194,11 +210,13 @@ cd /vol1/1000/docker/wxlive-nas/docker && sudo docker compose up -d --build
 
 ## One Next Action
 
-- **action**: 合并 worktree `middle-slug` 的逐字稿/AI 总结拆分（分支 `continue-optimization-fix-nas-ui-bugs`）。该分支已完成且**全量 654 passed**，含 `wxlive/mdview.py`、`wxlive/digestcheck.py`、前端双页签 + 嵌套列表渲染 + TOC，但 **303 行改动 + 4 个新文件仍未提交**。
-- **blocker**: `boring-slug` 与 `middle-slug` 自身都有在飞的 `server.py` 改动。**先确认哪条线优先**，再提交合并 —— 不要强推撞车。
-- **completion check**: `git status` 干净、`main` 与 `origin/main` 同步；NAS 网页上同一场任务能分「AI 要点 / 逐字稿」两个页签查看，且 AI 要点排在最前不用下滑。
+- **action**: 部署 `223574a` 到 NAS —— 容器当前仍跑旧镜像（缺心跳修复、缺末句判据、缺标题功能）。等 `20261201_210433_aadcef` 录完（`active_count=0`）后重建。
+- **blocker**: 有任务正在录制（21:04 起，已 42 分钟），重建会打断它。**必须等 `GET /api/health` 的 `active_count` 归零**。
+- **completion check**: 三层验收 —— ①`GET /api/health` 200 且 `job_count` 不减少；②`docker exec wxlive-nas grep -c classify_stream_end /app/wxlive/nas_runner.py` ≥ 1；③容器内 `python -c "from wxlive.nas_runner import classify_stream_end as f; assert f('我们今天直播就到这里，再见')=='farewell'"` 退出码 0。另确认 `/app/wxlive/` 里不再有 `.bak-1130*` 文件。
 
 ## Read First
 
-- `Handover Book.md`（Zone A 仪表板 + B3 FAIL-020~022 + Zone C `S-20261201-1745`）
-- `docs/daily__pipeline_reviews/2026-12-01.md`（本轮完整复盘 + 上次事项追踪）
+- `Handover Book.md`（Zone A 仪表板 + B3 FAIL-020~027 + Zone C `S-20261201-night`）
+- `docs/daily__pipeline_reviews/2026-12-01-night.md`（本轮完整复盘：6 条发现 + 判别力验证）
+- `docs/optimization-plan-2026-12-01-night.md`（本轮计划书与文件所有权矩阵）
+- `docs/daily__pipeline_reviews/2026-12-01.md`（上一轮复盘 + 上次事项追踪）

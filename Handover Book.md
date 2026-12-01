@@ -115,17 +115,44 @@
 **🧱 Active Blockers（当前阻塞）**
 
 - ~~DEBT-011（容器未重建）~~ → **已关闭**（2026-11-30 15:12，三层验收通过）
-- **🟡 DEBT-012（已降级为观察项）**：`stream_ended_404` 会在主播仍在讲时断流。
-  7 场里 4 场，断流前一刻 RMS 0.0175-0.1029（有声音）。
+- **🟡 DEBT-012（观察项，判据已修正）**：`stream_ended_404` 会在主播仍在讲时断流。
   已录部分不丢（`tail_gap` 0.5-6.2s），损失的是断流之后。
-  **[S-20261201] 已做低成本处置**：新增 `annotate_stream_loss()`，
-  断流收尾时若测到过声音就补一句「主播可能还在播 —— 建议回微信确认」。
-  **没做自动重连**：404 是「下播」还是「地址失效」服务端不可知，
-  贸然重连可能对已下播场次反复重试。先让人能判断，再决定要不要自动化。
-  下一步：等下一场 404 收工看新文案是否准确。
+  **[S-20261201-night] 判据被真实数据推翻并重做**：早先的 `2b5f1fa` 用
+  「RMS > 阈值 → 主播可能还在播」，但把 9 场 404 的**末句**逐条打出来看，
+  **8 场是明确的下播道别**（「再见」「不见不散」「就讲到这里」），只有 1 场
+  真的半句截断。主播说话时当然有声音，所以旧判据在全部 9 场都成立
+  → 会给 8 场正常收工的场次都补「建议重新解析地址续录」，**比不说更糟**。
+  现改为 `classify_stream_end()` 按**末句内容**判三态（`farewell` /
+  `truncated` / `unknown`），真正的判断在转写完成后由
+  `_recheck_stream_end()` 补做（录制收尾时还没有逐字稿）。
+  **没做自动重连**：404 是「下播」还是「地址失效」服务端不可知。
 - 其余待观察项见 A3：DEBT-004（`tk.tcl` 偶发）、DEBT-005（还差 1-2 场长播确认）、
   DEBT-007（字段精简）、DEBT-008（GUI `_run_live`）。
 - ~~DEBT-009（手机端）~~ → 已验收，关闭。~~DEBT-010（`git push`）~~ → 已推送，关闭。
+
+- **[S-20261201-night] 运行日志审计 → 5 个 P0 + 标题自动修整**（`223574a`，644 → **719 passed**）：
+  King 21:07 让「对最近的运行 log 过一遍」。不照文档念，直接查 29 个真实任务的
+  日志与产物，发现 6 条（全部有实机证据）：
+  ①**心跳日志永不输出** —— 心跳挂在静音检测的 `elif` 上，而有声音时 `if verdict.checked`
+  恒真 → 死代码。任务 `20261201_210433_aadcef` 录到 2506 秒，`logs` 只有 3 条。
+  修：提到循环层（放在 `if size > 44` 之外，ffmpeg 卡住时最需要它），独立计时器。
+  ②**断流提示大面积误报** —— 见上面 DEBT-012 条目。
+  ③**`failed_batches` 无人消费** —— `3da839` 的 `[28,31]`，quality/digest_quality/审计
+  全绿；批次 28 里 12 句词表扩写修正被整批丢弃。并入 `QualityReport` 与审计脚本。
+  过程中发现审计的 `content_ok` 是硬编码布尔式，新判据不进这一行就等于没加
+  （「❌ 打了，结论还是通过」）—— **判据与汇总必须同源**。
+  ④**摘要自检看不到截断信号** —— `digest_quality` 完全不读 `meta.text.digest.truncated`。
+  但直接判失败也不对：`3da839` 摘要其实五章节齐全、11705 字自然收尾。改为三态
+  `hard`（截断+章节缺失）/ `soft`（截断但齐全，疑似误报）/ 不判。
+  ⑤**容器跑的不是 main** —— 容器有 `digestcheck.py`/`mdview.py`，`git ls-tree main`
+  无此二文件（MD5 与 `middle-slug` 一致）。已移植进 main，md 重排接到**两条**写入路径
+  （上一轮是「首次转写缺 quality」，这一轮是「repostprocess 缺 md 重排」—— 同一个坑第二次）。
+  ⑥**`auto_title` 是死代码** —— 29 个任务 `auto_named` 全为 `None`。根因是
+  `is_placeholder_title()` 只认 `orig_xxx`，真实标题（「粤知升初」）都被判成"已经是好名字"。
+  新增 `wxlive/titling.py`，判据改成「有没有日期」，格式
+  `2026-12-01 老胡侃升学 - 热门民办盘点`；日期取自 `created_at` 而非当前时间。
+  三条保护：`title_locked`（人工改名不被覆盖）/ `source_name`（留底）/ `dry_run`（批量默认不落盘）。
+  新接口 `POST /api/jobs/{id}/title-lock`、`POST /api/jobs/retitle`。
 
 - **[S-20261201] 判据缺陷修复 + DEBT-012 低成本处置**（月度复盘时发现的两个假绿灯）：
   ①**审计脚本对截断摘要给绿灯**（`1d3e78b`）—— `audit_nas_job.py` 判 `llm_status`
@@ -142,42 +169,53 @@
 
 **🗂️ Latest Daily Review（最近一份日复盘）**
 
+- `docs/daily__pipeline_reviews/2026-12-01-night.md`（S-20261201-night，运行日志审计 + 5 个 P0 + 标题修整）
 - `docs/daily__pipeline_reviews/2026-12-01.md`（S-20261201-1745）
+- 本轮计划书：`docs/optimization-plan-2026-12-01-night.md`
 
 **🚀 Next Prompt Recommendations（下一轮建议 Prompt）**
 
 > 上一版这里有 4 项已完成（DEBT-011 重建、慢 9 倍归因、DEBT-005 长播样本、DEBT-012 文案），
 > 编号还重复了两个 3/4。S-20261201 已清理，只留真正待办的。
 
-1. **🔴 合并逐字稿 / AI 总结拆分（worktree `middle-slug`，已完成未提交）**
-   > "`C:/Users/Administrator/alma/worktrees/14-wechat-live/middle-slug` 分支
-   > `continue-optimization-fix-nas-ui-bugs` 已完成：新增 `wxlive/mdview.py`（拆分+重排）、
-   > `wxlive/digestcheck.py`（总结质量自检）、前端 AI 要点/逐字稿双页签 + 嵌套列表渲染 + TOC。
-   > 全量 **654 passed**（比 main 多 18 条）。**303 行改动 + 4 个新文件仍未提交。**
-   > 阻塞：`boring-slug` 与 `middle-slug` 自身都有在飞的 `server.py` 改动，需先确认哪条线优先
-   > 再提交合并，别强推撞车。"
-2. **🔴 合并 `5b250ab`（中文标题 400 / 录制中详情 500 / PortAudio 并发闪退）**
+1. **🔴 NAS 部署本轮改动（等录制结束）**
+   > "`223574a` 只在本地。容器当前仍跑旧镜像（缺心跳修复、缺末句判据、缺标题功能）。
+   > 等 `20261201_210433_aadcef` 录完（`active_count=0`）后重建：
+   > `ssh nas "cd /vol1/1000/docker/wxlive-nas && printf '%s\\n' '<pwd>' | sudo -S -p '' docker compose -f docker/docker-compose.yml up -d --build"`
+   > 三层验收：health 200 → `docker exec grep -c classify_stream_end /app/wxlive/nas_runner.py` ≥1
+   > → 容器内 `python -c` 实跑 `classify_stream_end('...再见')=='farewell'`。
+   > **注意**：新镜像应同时消除 9 个 `.bak-1130*` 文件（`.dockerignore` 已加 `*.bak-*`）。"
+2. **🔴 历史 29 个任务批量修整标题（先 dry-run 给 King 看）**
+   > "`POST /api/jobs/retitle` 默认 `dry_run=true`，先出对照表确认再 `--apply`。
+   > 会跳过 `title_locked` 与已带日期的。注意 `source_name` 只留第一次的值 ——
+   > 反复覆盖后原始名就找不回来了。"
+3. **🟡 GUI：标题锁定与 AI 重命名按钮**（接口已就绪，前端未接）
+   > "`POST /api/jobs/{id}/title-lock` 与已有的 `/auto-title` 都已可用；
+   > 前端需要在标题旁显示「🔒 已锁定」并提供一键解锁。"
+4. **🔴 合并 `5b250ab`（中文标题 400 / 录制中详情 500 / PortAudio 并发闪退）**
    > "分支 `continue-optimization-fix-nas-ui-bugs` 上的 `5b250ab` 是 11-24 的提交，
    > **已核实 main 里确实没有这些修复**（`grep _path_or_none wxlive/server.py` = 0 命中）。
    > 直接 cherry-pick 会在 `test_nas_server.py` / `nas_runner.py` / `server.py` 三个文件全冲突
-   > （main 已大幅演进）。需要人工解冲突，或按同样思路在新代码上重做一遍。"
-3. **字段精简（DEBT-007，已分析未实施，连续四轮遗留）**
+   > （main 已大幅演进）。需要人工解冲突，或按同样思路在新代码上重做一遍。
+   > 注：`mdview.py` / `digestcheck.py` 已在 S-20261201-night 移植完成，剩下的才是这三个 bug。"
+5. **字段精简（DEBT-007，已分析未实施，连续五轮遗留）**
    > "删掉 segments 里的 `speaker`（实测 0/1048 非空）和逐句 `ts_source`（提到 meta 记一次）；
    > `raw_text` 改为非空才写；json 写出从 `indent=2` 改 `separators`。
    > 改完必须验证句子一条不少 —— 现在有 1980 句的真实长播产物作基准。"
-4. **`txTime` 剩余有效期 + Clash 断网橙色告警条真机实测**（连续四轮遗留）
+6. **`txTime` 剩余有效期 + Clash 断网橙色告警条真机实测**（连续五轮遗留）
    > "在正式目录启动桌面 GUI：①查看直播条目上的 `txTime` 剩余有效期显示；
    > ②退出 Clash 让 10808 断掉，确认顶部代理状态条变橙色告警且「一键还原」可用；
    > ③恢复 Clash 后告警解除。"
-5. **手机端带 `X-WXLIVE-Token` 真机推送验收**（RESUME 的 One Next Action，未执行）
+7. **手机端带 `X-WXLIVE-Token` 真机推送验收**（RESUME 的 One Next Action，未执行）
    > "手机端滑切一个直播间，带 `X-WXLIVE-Token` 推到 `http://one.20161213.xyz:16666`；
    > 验收：弹窗标题/流与实际录制一致、NAS 日志无 401/串台、
    > 结束后 `meta.transcript_complete == true`、`meta.quality.ok == true`、
    > `llm_status` 不是 `partial:` 开头。"
-6. **DEBT-012 后续观察**（已做低成本处置，等真实样本）
-   > "等下一场以 `stream_ended_404` 收工，检查 `stop_reason_text` 是否出现
-   > 「断流前一刻仍有声音（RMS x.xxxx），主播可能还在播」。
-   > 若文案准确且主播确实还在讲 → 再评估「断流时重新解析地址」是否值得做。"
+8. **DEBT-012 后续观察**（判据已改为末句内容，等真实样本）
+   > "等下一场以 `stream_ended_404` 收工，检查 `end_verdict` 是否为 `farewell`。
+   > **注意**：若这场是 King 主动停止的（`user_stop`），`end_verdict` 会是
+   > `user_stopped` —— 这类场次本来就没有下播话术，不该被当成截断。
+   > 若 `truncated` 占比真的高，再评估「断流时重新解析地址」是否值得做。"
 
 ### A3. 🔍 Quality & Gap Analysis（质量缺口）
 
@@ -676,6 +714,36 @@
   - 💡 Lesson: **新增逻辑必须有一条走真实调用路径的用例**（纯函数只证明算法对，不证明接得对）；**写完测试要做判别力验证** —— 把 bug 注回去，测试必须红。判据：测试通过 ≠ 测试有效。
   - 📌 Evidence: `tests/test_nas_server.py#test_watch_recorder_end_to_end_survives_404_stop`、注入 bug 后 FAILED / 恢复后 passed、`2b5f1fa`
 
+- **[FAIL-023] 心跳日志挂在 `elif` 上，主分支恒真 → 死代码，直播全程零日志** | Session: S-20261201-night | 2026-12-01
+  - 🔧 Approach: `_watch_recorder` 里写 `if verdict.checked: ... elif (now - last_status_log) >= 300: 打心跳`
+  - 💥 Failure Reason: 有声音时 `verdict.checked` **恒为真**，`elif` 永不可达。实机：任务 `20261201_210433_aadcef` 录到 2506 秒，`logs` 只有 3 条（全是启动时的）；11-30 那场录了 8913 秒，全程没有一条「静音监测正常」。界面看起来完全停滞，人无法判断是在正常录还是卡死 —— 是 §1.2「看起来正常」的镜像：**看起来卡死**。
+  - 💡 Lesson: **`elif` 挂在一个"常态为真"的条件后面，就是死代码**。写监控日志时先问：这个分支在主流程正常时会执行吗？另外计时器要独立 —— 共用 `last_status_log` 会被静音日志（每 30 秒刷新）挤掉，300 秒永远凑不满。心跳还必须放在 `if size > 44` **之外**：ffmpeg 卡住不写盘时恰恰最需要它。
+  - 📌 Evidence: `tests/test_nas_server.py#test_watch_recorder_emits_heartbeat_when_sound_present`（注入 `if False and ...` → 3 红 → 恢复 → 绿）、`223574a`
+
+- **[FAIL-024] 判据写在打印行里，但结论汇总没读它 → 「❌ 打了，结论还是通过」** | Session: S-20261201-night | 2026-12-01
+  - 🔧 Approach: 给审计脚本新增 `[fix.failed_batches]` 检查项并 `crows.append(line(..., False, ...))`
+  - 💥 Failure Reason: 汇总行 `content_ok = (qok is True and trad == 0 and hall == 0 and _punct_ok)` 是**硬编码几个字段**的布尔式，新判据不进这一行就等于没加。表现：明细里 ❌ 打出来了，`内容层: 通过` 照旧。测试先红（断言 `内容层: 未通过` 失败），才暴露出来。
+  - 💡 Lesson: **判据与汇总是两个地方，必须同源**。新增任何检查项后，要确认它进了最终 `ok` 的布尔式；最省事的做法是让汇总额外读一遍明细的失败集合，而不是重新列一遍字段。
+  - 📌 Evidence: `scripts/audit_nas_job.py#content_ok`、`tests/test_audit_nas_job.py#test_failed_batches_reported_as_failure`
+
+- **[FAIL-025] 判据前提被真实数据推翻：用音量判断"主播还在播"，9 场里 8 场误报** | Session: S-20261201-night | 2026-12-01
+  - 🔧 Approach: `annotate_stream_loss()` 用「断流前测到过声音（RMS > 阈值）→ 主播可能还在播，建议重新解析地址续录」
+  - 💥 Failure Reason: 把 9 场 `stream_ended_404` 的**末句**逐条打出来看，**8 场是明确的下播道别**（「再见」「不见不散」「就讲到这里」），只有 1 场真半句截断。主播说话时当然有声音 → 判据在全部 9 场成立 → 8 场正常收工会被建议去重录。**这不是「少说」，是给出错误结论。**
+  - 💡 Lesson: **判据要落在"与结论直接相关"的维度上**。音量只说明"有声音"，不说明"话有没有说完"；末句内容才说明。另外：先拿一批真实样本把每个取值打出来看分布，再决定阈值/判据 —— 只看几个案例就写规则，很容易把 8/9 的情况判反。
+  - 📌 Evidence: `wxlive/nas_runner.py#classify_stream_end`、`tests/test_nas_server.py#test_stream_loss_no_note_on_farewell_even_with_voice`、`223574a`
+
+- **[FAIL-026] 自动命名从未生效：判据是「是不是占位名」，而真实标题都不匹配** | Session: S-20261201-night | 2026-12-01
+  - 🔧 Approach: `_maybe_auto_title` 只在 `is_placeholder_title(title)` 为真时命名
+  - 💥 Failure Reason: 该函数只认 `orig_xxx_orig` / `直播_时间戳` 形态；真实标题（「粤知升初」「私家探校」）都被判成"已经是好名字"→ 直接 return。29 个任务的 `auto_named` **全为 `None`**，没有一个标题带日期。功能"存在"但从未跑过一次。
+  - 💡 Lesson: **"功能存在"要用产出物验证，不能看代码里有没有这段**。判据：这个功能跑过吗？产出里能看到它的痕迹吗（`auto_named` 字段、日志行）？另外 King 要的是「带日期」，所以判据应该是"缺日期就补"，而不是"是不是占位名"。
+  - 📌 Evidence: `wxlive/titling.py#needs_retitle`、`223574a`
+
+- **[FAIL-027] 修一条写入路径后忘了另一条（同一坑的第二次）** | Session: S-20261201-night | 2026-12-01
+  - 🔧 Approach: 把 md 重排（总结排到最前）接到首次转写路径
+  - 💥 Failure Reason: `repostprocess_job` 仍是旧的「header + body + 追加总结」写法。上一轮（S-20261201-1745）刚踩过同一个坑：`check_segments` 只接在 repostprocess、首次转写漏了。**同一个语义有两个写入点，改一个漏一个。**
+  - 💡 Lesson: **修完一条路径立刻 grep 同一字段的所有写入点**（`grep -n "compose_md\|write_text" wxlive/nas_runner.py`），不要等真机暴露。判据：新增/修改产物格式时，先列出所有 `write_text` 调用点。
+  - 📌 Evidence: `wxlive/nas_runner.py` 两处 `_mdview.compose_md`、`223574a`
+
 ### B4. 🏗️ Technical Debt Register
 
 见 Zone A3 的台账（DEBT-001 ~ DEBT-012）。此处不重复，保持单一事实来源。
@@ -734,6 +802,64 @@
 
 **测试状态**: 636 → **646 passed**（83.6s，无 warning）
 **NAS 状态**: 镜像 `sha256:0a328b3e`，三层验收全过，`job_count=28`、`active_count=0`
+
+---
+
+### 📸 Session Snapshot: S-20261201-night | v0.5.0 | 2026-12-01 21:00
+
+**Session Summary**: King 让「对最近的运行 log 过一遍」，随后补充两点需求
+（主动停止的场次没有下播话术；标题要带日期+频道+内容）并要求「全力推进」。
+不照文档念，直接查 NAS 上 29 个真实任务的日志与产物 → 6 条问题，5 条 P0。
+
+**关键判断：本轮不适合 swarm 拆路**。P0-1/2/4/5 与 P1-1 **全部落在
+`wxlive/nas_runner.py`**，多路并行写必然撞车（herdr-swarm 规则要求
+"每路绑定互不重叠的可写文件白名单"）。所以单路顺序推进 + 每步全量回归，
+没有为了"看起来并行"而拆。
+
+**Delta from Previous Save**
+
+- 📁 New files:
+  - `wxlive/titling.py`（标题构造/拆分/锁定判据）
+  - `wxlive/mdview.py`、`wxlive/digestcheck.py`（从 `middle-slug` 移植进 main）
+  - `tests/test_titling.py`、`tests/test_mdview.py`、`tests/test_digestcheck.py`
+  - `docs/daily__pipeline_reviews/2026-12-01-night.md`
+  - `docs/optimization-plan-2026-12-01-night.md`
+- ✏️ Modified files:
+  - `wxlive/nas_runner.py`：心跳提循环层 + 独立计时器；`classify_stream_end()`；
+    `_recheck_stream_end()`；`_attach_digest_quality()`；`rename_job` 加锁；
+    `retitle_jobs()`；`_maybe_auto_title` 改用日期判据；两处 md 重排
+  - `wxlive/artifacts.py`：`QualityReport.fix_failed_batches` 并入 `ok`
+  - `wxlive/digestcheck.py`：`truncation` 三态（hard/soft）
+  - `wxlive/postprocess.py`：`suggest_title_parts()` 两段式，`suggest_title` 复用它
+  - `wxlive/server.py`：`POST /api/jobs/{id}/title-lock`、`POST /api/jobs/retitle`
+  - `scripts/audit_nas_job.py`：`[fix.failed_batches]` 检查项 + 结论汇总同源
+  - `.dockerignore`：`*.bak` / `*.bak-*` / `*.orig` / `*.rej`
+- 📊 Metrics: 644 → **719 passed**（+75），2 skipped，95s
+
+**本次新增决策**
+
+- **[DEC-025] 断流归因看末句内容，不看音量**
+  | Session: S-20261201-night | 2026-12-01
+  - ❌ Problem: RMS 判据在 9 场里 8 场误报（主播说完「再见」断流时当然有声音）。
+  - ✅ Decision: `classify_stream_end()` 按末句判三态；`user_stop` 不参与判断
+    （King 明确：主动停止的场次本来就没有下播话术）。
+  - 📌 Evidence: `wxlive/nas_runner.py#classify_stream_end`、FAIL-025
+
+- **[DEC-026] 标题格式定为「日期 频道 - 主题」，日期取 `created_at`**
+  | Session: S-20261201-night | 2026-12-01
+  - ❌ Problem: `auto_title` 从未生效；标题无日期，事后无法按时间定位场次。
+  - ✅ Decision: 模型只负责识别「频道 / 主题」，日期与拼装规则留在本地
+    （`titling.build_title`）。日期取录制开始时间，不取当前时间。
+    人工改名自动加锁，批量修整默认 `dry_run`。
+  - 📌 Evidence: `wxlive/titling.py`、FAIL-026
+
+- **[DEC-027] 摘要截断分三态，不用二值**
+  | Session: S-20261201-night | 2026-12-01
+  - ❌ Problem: `digest_quality` 不看截断信号 → 真截断也绿；但直接判失败也会误伤
+    （`3da839` 摘要五章节齐全、11705 字自然收尾，只是撞了续写上限）。
+  - ✅ Decision: `hard`（截断+章节缺失，判失败）/ `soft`（截断但齐全，只提示）/
+    不判（无信号）。同 `llm_state()` 的三态思路。
+  - 📌 Evidence: `wxlive/digestcheck.py#check_digest`、DEC-022
 
 ---
 
