@@ -1566,3 +1566,95 @@ def test_retitle_keeps_channel_from_legacy_title(tmp_path: Path):
             "2026-11-30 TIME北京时间新媒体 - 刘庆朝：如何抓住反弹机会？"
     finally:
         runner.shutdown()
+
+
+# ---------- 标题锁定 / 批量修整接口 ----------
+
+def test_title_lock_endpoint(tmp_path: Path):
+    """`POST /api/jobs/{id}/title-lock` 能加锁与解锁。"""
+    runner = _mk_runner(tmp_path)
+    try:
+        runner.update_settings({"enable_llm": True, "llm_endpoint": "http://fake"})
+        _add_job(runner, "j1", "粤知升初")
+        app = create_app(runner=runner)
+        with TestClient(app) as client:
+            r = client.post("/api/jobs/j1/title-lock", json={"locked": True, "title": ""})
+            assert r.status_code == 200
+            assert r.json()["title_locked"] is True
+            assert r.json()["title"] == "粤知升初"
+
+            r2 = client.post("/api/jobs/j1/title-lock", json={"locked": False, "title": ""})
+            assert r2.status_code == 200
+            assert r2.json()["title_locked"] is False
+    finally:
+        runner.shutdown()
+
+
+def test_retitle_endpoint_defaults_to_dry_run(tmp_path: Path):
+    """批量修整接口**默认 dry_run**：批量改名不可撤销，先看对照表。"""
+    runner = _mk_runner(tmp_path)
+    try:
+        runner.update_settings({"enable_llm": True, "llm_endpoint": "http://fake"})
+        _add_job(runner, "j1", "老胡侃升学 - 热门民办盘点",
+                 created_at=time.mktime((2026, 12, 1, 8, 2, 19, 0, 0, -1)))
+        app = create_app(runner=runner)
+        with TestClient(app) as client:
+            # 不传 dry_run → 默认预览，不改数据
+            r = client.post("/api/jobs/retitle", json={"ids": ["j1"], "use_llm": False})
+            assert r.status_code == 200
+            body = r.json()
+            assert body["dry_run"] is True
+            assert body["changed"] == 1
+            assert body["rows"][0]["action"] == "would-rename"
+            # 内存里的标题没变
+            assert runner.get_job("j1")["title"] == "老胡侃升学 - 热门民办盘点"
+    finally:
+        runner.shutdown()
+
+
+def test_retitle_endpoint_apply(tmp_path: Path):
+    """显式 `dry_run=false` 才真的落盘。"""
+    runner = _mk_runner(tmp_path)
+    try:
+        runner.update_settings({"enable_llm": True, "llm_endpoint": "http://fake"})
+        _add_job(runner, "j1", "老胡侃升学 - 热门民办盘点",
+                 created_at=time.mktime((2026, 12, 1, 8, 2, 19, 0, 0, -1)))
+        app = create_app(runner=runner)
+        with TestClient(app) as client:
+            r = client.post("/api/jobs/retitle",
+                            json={"ids": ["j1"], "dry_run": False, "use_llm": False})
+            assert r.status_code == 200
+            assert r.json()["rows"][0]["action"] == "renamed"
+            assert runner.get_job("j1")["title"] == \
+                "2026-12-01 老胡侃升学 - 热门民办盘点"
+    finally:
+        runner.shutdown()
+
+
+def test_auto_title_endpoint_uses_new_format(tmp_path: Path, monkeypatch):
+    """手动 AI 重命名也走「日期 频道 - 主题」，与自动路径同构。"""
+    from wxlive import postprocess
+
+    runner = _mk_runner(tmp_path)
+    try:
+        runner.update_settings({"enable_llm": True, "llm_endpoint": "http://fake"})
+        created = time.mktime((2026, 11, 30, 19, 8, 4, 0, 0, -1))
+        job = _add_job(runner, "j1", "TIME北京时间新媒体", created_at=created)
+        # 造一份带要点的产物，让 auto_title_job 有内容可用
+        md = tmp_path / "t.md"
+        md.write_text("# AI 整理要点\n\n## 一句话概括\n"
+                      "刘庆朝讲如何抓住反弹机会，涉及仓位管理与止损纪律的具体做法。\n",
+                      encoding="utf-8")
+        job["md_path"] = str(md)
+        monkeypatch.setattr(
+            postprocess, "suggest_title_parts",
+            lambda src, **kw: {"channel": "TIME北京时间新媒体",
+                               "topic": "如何抓住反弹机会"})
+        app = create_app(runner=runner)
+        with TestClient(app) as client:
+            r = client.post("/api/jobs/j1/auto-title")
+            assert r.status_code == 200
+            assert r.json()["title"] == \
+                "2026-11-30 TIME北京时间新媒体 - 如何抓住反弹机会"
+    finally:
+        runner.shutdown()

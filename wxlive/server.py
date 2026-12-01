@@ -1330,7 +1330,9 @@ async function selectJob(id) {
 async function renderDetail(j) {
   document.getElementById('detail-empty').style.display = 'none';
   document.getElementById('detail-body').style.display = '';
-  document.getElementById('det-title').textContent = j.title;
+  // 标题 + 锁定状态。锁定后自动命名不再覆盖（人工改过的名字要保住）。
+  const lockMark = j.title_locked ? ' <span title="已锁定，自动命名不会覆盖" style="font-size:13px">🔒</span>' : '';
+  document.getElementById('det-title').innerHTML = esc(j.title) + lockMark;
   const chips = [
     `状态: ${STATUS_LABEL[j.status] || j.status}`,
     `时长: ${fmtDur(j.audio_seconds)}`,
@@ -1361,6 +1363,13 @@ async function renderDetail(j) {
   if (j.has_md) acts.push(`<a class="btn sm" href="${withToken(`/api/jobs/${encodeURIComponent(j.id)}/download/md`)}">MD</a>`);
   if (j.has_json) acts.push(`<a class="btn sm" href="${withToken(`/api/jobs/${encodeURIComponent(j.id)}/download/json`)}">JSON</a>`);
   if (j.has_audio && j.status !== 'recording') acts.push(`<a class="btn sm" href="${withToken(`/api/jobs/${encodeURIComponent(j.id)}/download/wav`)}">WAV</a>`);
+  // AI 重命名：把标题整理成「日期 频道 - 主题」。
+  // 已锁定的不给这个入口 —— 点了也不会生效，不如不给。
+  if (j.has_md && !j.title_locked) {
+    acts.push(`<button class="sm" onclick="aiRetitle('${esc(j.id)}')">AI 重命名</button>`);
+  }
+  // 锁定开关：人工改名会自动上锁，这里提供手动解锁/加锁。
+  acts.push(`<button class="sm" onclick="toggleTitleLock('${esc(j.id)}', ${j.title_locked ? 'false' : 'true'})">${j.title_locked ? '解锁标题' : '锁定标题'}</button>`);
   if (!['recording','transcribing','converting','postprocessing'].includes(j.status)) {
     acts.push(`<button class="danger sm" onclick="delJob('${esc(j.id)}')">删除</button>`);
   }
@@ -1464,6 +1473,26 @@ async function autoTitleJob(id) {
   try {
     const r = await api(`/api/jobs/${encodeURIComponent(id)}/auto-title`, {method:'POST'});
     toast(`已识别命名：${r.title}`);
+    await refreshAll();
+  } catch (e) { toast(e.message, 'err'); }
+}
+// AI 重命名：整理成「日期 频道 - 主题」
+async function aiRetitle(id) {
+  toast('正在整理标题…');
+  try {
+    const r = await api(`/api/jobs/${encodeURIComponent(id)}/auto-title`, {method:'POST'});
+    toast(`标题已更新：${r.title}`);
+    await refreshAll();
+  } catch (e) { toast(e.message, 'err'); }
+}
+// 锁定/解锁标题。锁定后自动命名不再覆盖。
+async function toggleTitleLock(id, locked) {
+  try {
+    await api(`/api/jobs/${encodeURIComponent(id)}/title-lock`, {
+      method: 'POST', headers: {'Content-Type':'application/json'},
+      body: JSON.stringify({locked: locked, title: ''})
+    });
+    toast(locked ? '标题已锁定' : '标题已解锁');
     await refreshAll();
   } catch (e) { toast(e.message, 'err'); }
 }

@@ -2132,13 +2132,25 @@ class NasJobRunner:
         if not source:
             raise ValueError("任务暂无可用的逐字稿或 AI 要点，无法自动识别名称")
 
-        suggested = postprocess.suggest_title(
+        parts = postprocess.suggest_title_parts(
             source,
             model=model,
             endpoint=endpoint,
             api_key=api_key,
             reasoning_effort=effort,
         )
+        if not parts:
+            raise RuntimeError("AI 未能提炼出有效标题，请检查 LLM 接口连通性或手动重命名")
+
+        # 手动触发也走同一套格式：日期 + 频道 + 主题。
+        # 与 `_maybe_auto_title` 保持同构 —— 两个入口产出不同格式会让人困惑。
+        cur_title = str((self.get_job(job_id) or {}).get("title") or "")
+        created = (self.get_job(job_id) or {}).get("created_at")
+        channel = parts.get("channel", "")
+        if not channel and cur_title and not is_placeholder_title(cur_title):
+            channel = titling.parse_title(cur_title).get("channel", "") or cur_title
+        suggested = titling.build_title(
+            titling.job_date(created), channel, parts.get("topic", ""))
         if not suggested:
             raise RuntimeError("AI 未能提炼出有效标题，请检查 LLM 接口连通性或手动重命名")
 
