@@ -109,6 +109,37 @@ def line(tag: str, ok: bool | None, text: str) -> str:
     return f"  {mark} [{tag}] {text}"
 
 
+def llm_state(llm: str) -> tuple[bool | None, str]:
+    """把 `llm_status` 归一成三态（通过 / 失败 / 未取到）。
+
+    **为什么不能等值比较**：`nas_runner._run_llm_postprocess` 失败时返回的是
+    `f"partial: {err}"`（见 `nas_runner.py:1524` / `1531`），带原因后缀。
+    原实现写的是 `llm != "partial"`，于是真实值
+    `"partial: 第1部分摘要续写 2 次后仍被截断"` 永远不等于字面量 `"partial"`，
+    判据恒为真 —— 摘要明明被截断，验收却打 ✅。
+
+    2026-12-01 在任务 `20261201_080110_3da839` 上实测踩到。
+    这是 FAIL-018（同一语义多种取值形态）的变体：
+    **判状态串要看前缀，不要看等值。**
+
+    三态约定：
+    - `ok`                 → True
+    - `partial[: ...]`     → False（摘要没跑完，结构层不通过）
+    - `skipped: <reason>`  → None（按配置主动跳过，不是失败，但要显示）
+    - 空串 / 未知值        → None（老产物或未来新增形态，不臆断）
+    """
+    s = (llm or "").strip()
+    if not s:
+        return None, "未执行（老产物没有该字段）"
+    if s == "ok":
+        return True, "ok"
+    if s.startswith("partial"):
+        return False, s
+    if s.startswith("skipped"):
+        return None, f"{s}（按配置跳过，非失败）"
+    return None, f"未知状态，需人工确认：{s}"
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="NAS 任务产物验收")
     ap.add_argument("--job", required=True)
@@ -160,8 +191,8 @@ def main(argv: list[str] | None = None) -> int:
         f"truncated={j.get('truncated')} / stop_reason={stop!r}"
         f"（{'正常收工' if normal_stop else '非常规收工 → 可能截断，需看 tail_gap'}）"))
     llm = j.get("llm_status") or ""
-    rows.append(line("llm_status", llm != "partial",
-                     f"llm_status={llm!r}（不应为 'partial'）"))
+    llm_ok, llm_desc = llm_state(llm)
+    rows.append(line("llm_status", llm_ok, f"llm_status={llm!r} → {llm_desc}"))
     err = j.get("error") or ""
     rows.append(line("error", not err, f"error={err!r}"))
     print("\n".join(rows))
@@ -230,7 +261,7 @@ def main(argv: list[str] | None = None) -> int:
     print("\n--- 结论 ---")
     struct_ok = all([j.get("status") == "completed", bool(j.get("md_path")),
                      bool(j.get("json_path")), sc > 0,
-                     normal_stop, llm != "partial", not err])
+                     normal_stop, llm_ok is not False, not err])
     content_known = bool(quality)
     # punct_only 也要计入，但历史遗留不算失败：
     # 过滤上线前的产物有纯标点句是当时的正常结果，不能拿新判据去否定它。

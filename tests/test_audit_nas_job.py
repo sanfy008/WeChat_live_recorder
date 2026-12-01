@@ -140,6 +140,47 @@ def test_llm_partial_fails_structure(run):
     assert "结构层: 未通过" in out
 
 
+# ---------- llm_status 的三种真实取值形态（2026-12-01）----------
+#
+# 真实产物里 `llm_status` 不是裸的 "partial"，而是带原因后缀：
+#   ok
+#   partial: 第1部分摘要续写 2 次后仍被截断     ← nas_runner.py:1524
+#   skipped: llm_disabled                      ← nas_runner.py:1449
+# 原判据 `llm != "partial"` 拿裸字面量比，永远为真 → 截断的摘要打 ✅。
+# 任务 20261201_080110_3da839 实测踩到。下面三条按**真实形态**断言。
+
+def test_llm_partial_with_reason_fails_structure(run):
+    """带原因后缀的 partial 必须判失败 —— 这是原判据漏掉的真实形态。"""
+    code, out = run(_job(
+        llm_status="partial: 第1部分摘要续写 2 次后仍被截断"))
+    assert code == 1
+    assert "结构层: 未通过" in out
+    assert "❌ [llm_status]" in out
+
+
+def test_llm_skipped_is_not_failure(run):
+    """`skipped:` 是按配置主动跳过，不算失败，但必须显式显示而不是打绿勾。"""
+    code, out = run(_job(llm_status="skipped: llm_disabled"))
+    assert code == 0
+    assert "… [llm_status]" in out
+    assert "按配置跳过" in out
+
+
+def test_llm_ok_passes(run):
+    """正常路径不能被上面的改动带坏。"""
+    code, out = run(_job(llm_status="ok"))
+    assert code == 0
+    assert "✅ [llm_status]" in out
+
+
+def test_llm_empty_is_unknown_not_pass(run):
+    """老产物没有该字段 → 未取到数据，不能打绿勾冒充通过。"""
+    code, out = run(_job(llm_status=""))
+    assert code == 0
+    assert "… [llm_status]" in out
+    assert "未执行" in out
+
+
 def test_missing_sentences_fails_structure(run):
     """句子数为 0 = 转写没产出，必须判不通过。"""
     code, out = run(_job(sentence_count=0))
