@@ -1,6 +1,6 @@
 ---
-updated: 2026-11-30T15:00:00+08:00
-session: S-20261130-1500
+updated: 2026-12-01T18:00:00+08:00
+session: S-20261201-1745
 project_version: v0.5.0
 status: active
 evidence_level: mixed
@@ -13,8 +13,22 @@ evidence_level: mixed
 ## Current Contract
 
 - **Goal**: 巩固「PC 抓流/解密直推 + 手机端公网直推 + NAS 无人值守录制/转写/摘要」全链路；
-  上一轮聚焦 GUI 可用性与可辨识性（v0.5.0），**本轮转为运行日志巡检与产物质量治理**。
-- **Scope（本轮 S-20261130-1500 已完成）**:
+  **本轮（S-20261201）聚焦判据本身的质量** —— 月度复盘时发现两个「我的验收在给假绿灯」，
+  修判据比加功能优先。
+- **Scope（本轮 S-20261201-1745，全量 636 → 646 passed）**:
+  - **审计判据 `llm_status`（`1d3e78b`）**：`audit_nas_job.py` 原写 `llm != "partial"`，
+    而真实取值是 `f"partial: {err}"` → 恒为真 → **截断的摘要一直打 ✅**。
+    新增 `llm_state()` 归一三态（`ok` / `partial:` / `skipped:` / 未知），
+    真机复验任务 `20261201_080110_3da839` 退出码 **0 → 1**。+4 用例（按真实取值形态）
+  - **DEBT-012 低成本处置（`2b5f1fa`）**：新增 `annotate_stream_loss()`，
+    断流收尾时若测到过声音就补「主播可能还在播 —— 建议回微信确认」；
+    没采到样本（`last_heard_rms==0`）则原样返回不臆断。**未做自动重连**（404 归因不可知）
+  - **过程中抓到自己一个真 bug**：调用点写了 `self.silence_rms_threshold`，
+    那是 `NasSettings` 的字段、`NasJobRunner` 上没有 → 看门狗线程吞掉 AttributeError
+    → 收尾逻辑整段不执行。补端到端用例 + 判别力验证（注回 bug → FAILED → 恢复 → passed）
+  - **NAS 三层验收**：健康 200 / 容器内 `grep -c annotate_stream_loss` = 2 / 容器内实跑函数正确。
+    镜像 `0a328b3e`，重建时 `active_count=0`
+- **Scope（上一轮 S-20261130-1500）**:
   - **纯标点垃圾句过滤（`8a05d4e`）**：静音片段被 SenseVoice 吐成孤立标点，
     跨 9 场产物 6 场命中、共 24 处。新增 `_is_punct_only()`，
     **按「除标点外无实义字符」判定而非按长度** —— 实测极短句里
@@ -172,16 +186,19 @@ cd /vol1/1000/docker/wxlive-nas/docker && sudo docker compose up -d --build
   判据：改完一条路径，必须问「还有哪条路径会产出同一个字段」。
 - **跨场次比性能必须先归一化**（FAIL-019）：纠错 12.1 分 vs 3.2 分看着差 4 倍，换成「秒/句」是 0.657 vs 0.076，**差 9 倍**才叫异常。总耗时会被句数掩盖。
 - **判 `stop_reason` 要看断流前一刻的状态**（FAIL-020）：`stream_ended_404` 不区分「正常下播」与「提前失效」。判据是断流前最后一条静音监测的 RMS —— 有声音说明主播还在讲。光看终止码会把提前失效误判成正常收工。
+- **状态串判据用前缀，禁止等值比较**（FAIL-021）：`audit_nas_job.py` 曾写 `llm != "partial"`，而真实取值是 `f"partial: {err}"`（带原因后缀）→ 恒为真 → 截断的摘要一直打 ✅。改用 `startswith` 归一成三态（`ok`/`partial:`/`skipped:`/未知）。**写判据前先 `repr` 一次真实取值看形态。**
+- **纯函数测试证明不了「接得对」**（FAIL-022）：抽纯函数能让逻辑可测，但真实调用点写错属性时（`self.silence_rms_threshold` 在 `NasSettings` 上，`NasJobRunner` 没有）pytest 只吐一条 `PytestUnhandledThreadExceptionWarning`，用例全绿。而看门狗线程会把 AttributeError 吞掉 → 收尾逻辑整段不执行 → 任务永远卡 recording。**新增逻辑必须有一条走真实调用路径的用例 + 判别力验证（把 bug 注回去，测试必须红）。**
 - **`.dockerignore` 放错位置会静默失效**：compose 的 `build.context` 是 `..`（仓库根），必须保留在仓库根 `.dockerignore`。
 - **本机 curl 访问局域网 NAS 必须加 `--noproxy '*'`**，否则会被 `HTTP_PROXY=10808` 拦截。
 - **NAS `docker compose` 必须在 `/vol1/1000/docker/wxlive-nas/docker/` 目录执行**（非交互 SSH 使用管理员 `wong` 授权提权）。
 
 ## One Next Action
 
-- **action**: 将正式目录 `D:/File/01_Vibe_Coding/14-WeChat_live` 的 `main` 分支（含本轮存档文档与领先 `origin/main` 的代码提交）推送到远程仓库，并由手机端真机带 `X-WXLIVE-Token` 滑切直播间推送一场真实直播到 `http://one.20161213.xyz:16666` 做闭环验收。
-- **completion check**: `git status` 干净且 `main` 与 `origin/main` 同步；手机端弹窗标题/流与实际录制一致，NAS 日志无 401/串台，结束后 `meta.transcript_complete == true`、`meta.quality.ok == true` 且 `llm_status` 非 `partial`。
+- **action**: 合并 worktree `middle-slug` 的逐字稿/AI 总结拆分（分支 `continue-optimization-fix-nas-ui-bugs`）。该分支已完成且**全量 654 passed**，含 `wxlive/mdview.py`、`wxlive/digestcheck.py`、前端双页签 + 嵌套列表渲染 + TOC，但 **303 行改动 + 4 个新文件仍未提交**。
+- **blocker**: `boring-slug` 与 `middle-slug` 自身都有在飞的 `server.py` 改动。**先确认哪条线优先**，再提交合并 —— 不要强推撞车。
+- **completion check**: `git status` 干净、`main` 与 `origin/main` 同步；NAS 网页上同一场任务能分「AI 要点 / 逐字稿」两个页签查看，且 AI 要点排在最前不用下滑。
 
 ## Read First
 
-- `Handover Book.md`（Zone A 仪表板 + B1 DEC-014~016 + B3 FAIL-010~012 + Zone C `S-20261127-1430`）
-- `docs/daily__pipeline_reviews/2026-11-27.md`（本轮完整复盘 + 上次事项追踪）
+- `Handover Book.md`（Zone A 仪表板 + B3 FAIL-020~022 + Zone C `S-20261201-1745`）
+- `docs/daily__pipeline_reviews/2026-12-01.md`（本轮完整复盘 + 上次事项追踪）
