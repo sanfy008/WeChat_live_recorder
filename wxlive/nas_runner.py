@@ -1754,6 +1754,19 @@ class NasJobRunner:
                                            elapsed_seconds=round(time.time() - _t_dg0, 1))
             if digest_stats.get("ok"):
                 self._append_log(job_id, "AI 要点整理完成")
+                # 摘要成功 ≠ 整条链路成功。
+                #
+                # 2026-12-01 实测任务 `20261201_210433_aadcef` 重跑：
+                # `digest.ok=True` 但 `fix.failed_batches=[1]`，
+                # 原实现直接 `return changed, "ok"` —— 40 句退回 ASR 原文
+                # 这件事在 `llm_status` 里完全看不见，只有翻 `meta.text.fix` 才知道。
+                # 这又是 §1.15「降级不报错」：失败被摘要的成功掩盖。
+                _fb2 = fix_stats.get("failed_batches") or []
+                _bt2 = fix_stats.get("batches") or 0
+                if _fb2:
+                    return changed, (
+                        f"partial: 纠错 {len(_fb2)}/{_bt2} 批失败，"
+                        f"对应句子保留 ASR 原文")
                 return changed, "ok"
             err = digest_stats.get("error") or "digest_incomplete"
             self._append_log(job_id, f"AI 要点未完全成功：{err}")

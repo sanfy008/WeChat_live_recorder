@@ -357,9 +357,21 @@ def _complete_multi_with_retry(
     retry_delays: tuple[float, ...],
     label: str = "摘要",
 ) -> tuple[str, dict, int]:
-    """带退避重试的多轮补全。用于抵御长文分块摘要/终稿时的偶发 read timeout/502。"""
+    """带退避重试的多轮补全。用于抵御长文分块摘要/终稿时的偶发 read timeout/502。
+
+    ## 429 要按自己的节奏退避（2026-12-01 实测）
+
+    摘要重试原来只有 `DIGEST_RETRY_DELAYS=(2.0, 6.0)`，同样不看错误类型。
+    实测任务 `20261201_210433_aadcef` 重跑 postprocess 时仍出现
+    `纠错批次 1 失败` + 摘要 `chunk_retries=6` —— 纠错和摘要**同时在撞同一个限流窗口**，
+    而两者的固定 2s/6s 退避都太短。
+
+    这里给 429 单独加指数退避（4s → 8s → 16s，上限 40s），
+    比纠错那边的 2/4/8 更保守：摘要请求更大、更贵，撞限流后恢复也更慢。
+    """
     last_exc: Exception | None = None
     retries = 0
+    rate_limit_hits = 0
     for attempt in range(len(retry_delays) + 1):
         if attempt:
             retries += 1
@@ -382,6 +394,10 @@ def _complete_multi_with_retry(
             return text, meta, retries
         except Exception as exc:  # noqa: BLE001
             last_exc = exc
+            if _is_rate_limited(exc):
+                rate_limit_hits += 1
+                backoff = min(40.0, 4.0 * (2 ** (rate_limit_hits - 1)))
+                time.sleep(backoff)
     assert last_exc is not None
     raise last_exc
 

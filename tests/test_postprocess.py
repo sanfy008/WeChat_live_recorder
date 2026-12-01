@@ -1,3 +1,4 @@
+import pytest
 
 # ---------- 限流退避（2026-12-01 实测缺陷）----------
 #
@@ -75,3 +76,47 @@ def test_fix_all_batches_failed_is_visible_in_stats(monkeypatch):
     assert stats["batches"] == 3
     assert len(stats["failed_batches"]) == 3
     assert stats.get("changed", 0) == 0
+
+
+def test_digest_retry_backs_off_on_429(monkeypatch):
+    """摘要重试遇到 429 也要指数退避，不能只按固定 2s/6s。
+
+    实测任务 `20261201_210433_aadcef` 重跑时，纠错和摘要在**同一个**限流窗口里，
+    纠错那边的退避改了，摘要这边还是固定的 2s/6s → 仍然撞。
+    """
+    from wxlive import postprocess
+
+    slept: list[float] = []
+    monkeypatch.setattr(postprocess.time, "sleep", lambda s: slept.append(s))
+
+    def _boom(*a, **kw):
+        raise Exception("HTTP Error 429: Too Many Requests")
+
+    monkeypatch.setattr(postprocess, "_complete_multi", _boom)
+    with pytest.raises(Exception):
+        postprocess._complete_multi_with_retry(
+            [{"role": "user", "content": "x"}],
+            model="m", endpoint="http://fake", api_key="k",
+            max_tokens=100, timeout=10, reasoning_effort="low",
+            max_continuations=1, retry_delays=(0.0, 0.0), label="测试")
+    # 至少一次退避，且值明显大于固定延迟
+    assert slept, f"429 没有触发退避：{slept}"
+    assert max(slept) >= 4.0, f"退避太短：{slept}"
+
+
+def test_digest_retry_non_429_no_extra_backoff(monkeypatch):
+    """负向用例：非 429 错误不能触发限流退避（否则摘要会莫名变慢）。"""
+    from wxlive import postprocess
+
+    slept: list[float] = []
+    monkeypatch.setattr(postprocess.time, "sleep", lambda s: slept.append(s))
+    monkeypatch.setattr(postprocess, "_complete_multi",
+                        lambda *a, **kw: (_ for _ in ()).throw(
+                            Exception("timed out")))
+    with pytest.raises(Exception):
+        postprocess._complete_multi_with_retry(
+            [{"role": "user", "content": "x"}],
+            model="m", endpoint="http://fake", api_key="k",
+            max_tokens=100, timeout=10, reasoning_effort="low",
+            max_continuations=1, retry_delays=(0.0, 0.0), label="测试")
+    assert slept == [], f"非 429 不该额外退避：{slept}"

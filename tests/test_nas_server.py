@@ -1658,3 +1658,75 @@ def test_auto_title_endpoint_uses_new_format(tmp_path: Path, monkeypatch):
                 "2026-11-30 TIME北京时间新媒体 - 如何抓住反弹机会"
     finally:
         runner.shutdown()
+
+
+# ---------- llm_status 必须反映纠错失败（2026-12-01 实测）----------
+#
+# 任务 `20261201_210433_aadcef` 重跑 postprocess 后：
+#   digest.ok = True  →  原实现直接 return changed, "ok"
+# 但 `fix.failed_batches = [1]`，40 句退回 ASR 原文。
+# 结果 `llm_status="ok"`，审计结构层打 ✅ —— 只有翻 `meta.text.fix` 才知道丢了东西。
+#
+# 这是 §1.15「降级不报错」：**摘要的成功掩盖了纠错的失败**。
+
+def _run_postprocess_with(tmp_path, monkeypatch, *, digest_ok, failed_batches):
+    """跑真实 `_run_llm_postprocess`，控制 fix/digest 的返回。"""
+    from wxlive import postprocess
+
+    runner = _mk_runner(tmp_path)
+    runner.update_settings({"enable_llm": True, "llm_endpoint": "http://fake"})
+
+    segs = [{"start": i, "end": i + 1, "text": f"第{i}句"} for i in range(5)]
+    sess = _FakeSession(segs)
+
+    def _fix(lines, **kw):
+        stats = kw.get("out_stats")
+        if stats is not None:
+            stats.update({"batches": 3, "retry_count": 1,
+                          "failed_batches": list(failed_batches), "changed": 2})
+        return lines
+
+    def _digest(segments, **kw):
+        stats = kw.get("out_stats")
+        if stats is not None:
+            stats.update({"ok": digest_ok, "truncated": False,
+                          "failed_chunks": [] if digest_ok else ["x"]})
+        return "## 一句话概括\n测试。"
+
+    monkeypatch.setattr(postprocess, "fix_errors", _fix)
+    monkeypatch.setattr(postprocess, "build_digest", _digest)
+    try:
+        _changed, status = runner._run_llm_postprocess("j_pp", sess, "标题")
+        return status
+    finally:
+        runner.shutdown()
+
+
+class _FakeSession:
+    """`_run_llm_postprocess` 需要的最小 Session 形状。"""
+
+    def __init__(self, segments):
+        self.segments = segments
+        self._digest_text = ""
+
+
+def test_llm_status_partial_when_fix_batches_failed(tmp_path: Path, monkeypatch):
+    """**核心回归**：摘要成功 + 纠错批次失败 → 不能报 ok。"""
+    status = _run_postprocess_with(
+        tmp_path, monkeypatch, digest_ok=True, failed_batches=[1])
+    assert status.startswith("partial"), status
+    assert "纠错" in status and "1/3" in status
+
+
+def test_llm_status_ok_when_all_batches_succeed(tmp_path: Path, monkeypatch):
+    """负向用例：全部成功时仍要报 ok，否则新判据变成"总是 partial"。"""
+    status = _run_postprocess_with(
+        tmp_path, monkeypatch, digest_ok=True, failed_batches=[])
+    assert status == "ok"
+
+
+def test_llm_status_partial_when_digest_failed(tmp_path: Path, monkeypatch):
+    """摘要失败本来就是 partial，不能被这次改动破坏。"""
+    status = _run_postprocess_with(
+        tmp_path, monkeypatch, digest_ok=False, failed_batches=[])
+    assert status.startswith("partial"), status
