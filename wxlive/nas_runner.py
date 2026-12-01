@@ -140,6 +140,29 @@ def classify_stop_reason(rec: Any, exit_code: int | None = None) -> tuple[str, s
     return "stream_ended", "流已结束（ffmpeg 正常退出）"
 
 
+def annotate_stream_loss(stop_code: str, stop_text: str,
+                         last_heard_rms: float, silence_threshold: float) -> str:
+    """断流收尾时，补一句「主播是不是还在讲」（DEBT-012）。
+
+    背景：实测 11-28~12-01 共 7 场，**4 场**以 `stream_ended_404` 结束，
+    而断流前最后一次静音采样的 RMS 是 0.0175-0.1029（阈值 0.002）——
+    说明主播还在说话，是**签名地址先失效**，不是正常下播。
+    光看 `stop_reason` 会把这两种情况混成同一句「直播已结束」。
+
+    只在**真的测到过声音**时才加这句话：
+    `last_heard_rms` 为 0 表示从没采到样本（短场次/采样未触发），
+    此时不臆断，原样返回 —— 宁可少说，不要编一句看起来严谨的猜测。
+    """
+    if stop_code not in ("stream_ended_404", "auth_expired_403"):
+        return stop_text
+    if last_heard_rms < silence_threshold:
+        return stop_text
+    return (
+        f"{stop_text}；断流前一刻仍有声音（RMS {last_heard_rms:.4f}），"
+        "主播可能还在播 —— 建议回微信确认，需要的话重新解析地址续录"
+    )
+
+
 def _is_nonempty_audio(path: Path | str | None) -> bool:
     """文件存在且超过 WAV 头长度（44 字节），才算"有有效音频"。"""
     if not path:
@@ -926,6 +949,9 @@ class NasJobRunner:
         # 静音分析进度（秒）。用绝对位置而不是"上次读到的块"，
         # 这样无论 ffmpeg 的写盘节奏怎么变，都不会漏块或重算。
         analyzed_until = 0.0
+        # 最后一次采样测到的 RMS。断流收尾时用它判断「主播是不是还在讲」
+        # （DEBT-012）。0.0 表示从没采到过样本，此时不做任何推断。
+        last_heard_rms = 0.0
         _t0 = time.time()
 
         while not self._shutdown_event.is_set() and rec.running:
@@ -985,6 +1011,7 @@ class NasJobRunner:
                     analyzed_until = chunk_start + audio.size / float(sr)
 
                     if verdict.checked:
+                        last_heard_rms = verdict.rms
                         if verdict.silent_seconds > 0 and (now - last_status_log) >= 30:
                             last_status_log = now
                             self._append_log(
@@ -1021,6 +1048,13 @@ class NasJobRunner:
             stop_code, stop_text = "service_restart", "服务正在关闭，录制中断"
         if not stop_code:
             stop_code, stop_text = classify_stop_reason(rec, rec.exit_code)
+        # 断流收工时补一句「主播是否还在讲」（DEBT-012），判据见该函数注释。
+        # 阈值必须从 self._settings 取：`silence_rms_threshold` 是 NasSettings
+        # 的字段，NasJobRunner 上并没有这个属性（写错会抛 AttributeError，
+        # 被看门狗线程吞掉 → 录制收尾逻辑整段不执行）。
+        stop_text = annotate_stream_loss(
+            stop_code, stop_text, last_heard_rms,
+            self._settings.silence_rms_threshold)
         truncated = stop_code not in COMPLETE_STOP_REASONS
 
         # 必须持久化：容器重启/进程崩溃后要能知道"这场是静音收工还是异常中断"，

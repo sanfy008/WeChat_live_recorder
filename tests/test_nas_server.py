@@ -173,6 +173,128 @@ def test_classify_stop_reason_codes():
     assert classify_stop_reason(_Rec(stall_killed=True))[0] == "watchdog_stalled"
 
 
+# ---------- 断流收尾的「主播还在讲吗」提示（DEBT-012，2026-12-01）----------
+#
+# 实测 11-28~12-01 共 7 场，4 场以 stream_ended_404 结束，而断流前最后一次
+# 静音采样 RMS 是 0.0175-0.1029（阈值 0.002）——主播还在说话，是地址先失效。
+# 光看 stop_reason 会把「正常下播」和「被掐断」混成同一句「直播已结束」。
+#
+# 关键：只在**真的测到过声音**时才加这句。没采到样本（rms=0）就不臆断，
+# 否则又是一句看起来严谨的猜测。
+
+def test_stream_loss_note_added_when_voice_heard():
+    """断流前测到声音 → 必须明确提示「主播可能还在播」。"""
+    from wxlive.nas_runner import annotate_stream_loss
+
+    out = annotate_stream_loss(
+        "stream_ended_404", "流地址返回 404/410（直播已结束或签名地址失效）",
+        last_heard_rms=0.0175, silence_threshold=0.002)
+    assert "断流前一刻仍有声音" in out
+    assert "RMS 0.0175" in out
+    assert "主播可能还在播" in out
+
+
+def test_stream_loss_note_uses_real_upper_bound_value():
+    """实测上界 0.1029 同样要触发 —— 判据不能只在一个点成立。"""
+    from wxlive.nas_runner import annotate_stream_loss
+
+    out = annotate_stream_loss(
+        "stream_ended_404", "x", last_heard_rms=0.1029, silence_threshold=0.002)
+    assert "主播可能还在播" in out
+
+
+def test_stream_loss_note_silent_stays_plain():
+    """断流前是静音（rms 低于阈值）→ 不加提示，保持原本文案。
+
+    负向用例：没有它，「什么都加提示」的实现也能过正向测试。
+    """
+    from wxlive.nas_runner import annotate_stream_loss
+
+    text = "流地址返回 404/410（直播已结束或签名地址失效）"
+    out = annotate_stream_loss(
+        "stream_ended_404", text, last_heard_rms=0.0005, silence_threshold=0.002)
+    assert out == text
+    assert "主播可能还在播" not in out
+
+
+def test_stream_loss_note_absent_when_never_sampled():
+    """从没采到样本（rms=0）→ 不臆断，原样返回。"""
+    from wxlive.nas_runner import annotate_stream_loss
+
+    text = "流地址返回 404/410（直播已结束或签名地址失效）"
+    assert annotate_stream_loss("stream_ended_404", text, 0.0, 0.002) == text
+
+
+def test_watch_recorder_end_to_end_survives_404_stop(tmp_path: Path):
+    """端到端：`_watch_recorder` 收尾路径必须真的跑完，不能抛异常。
+
+    ## 为什么需要这条（2026-12-01 实测）
+
+    上面几条纯函数用例**全都通过**，但真实调用点写的是
+    `self.silence_rms_threshold` —— 那是 `NasSettings` 的字段，
+    `NasJobRunner` 上根本没有这个属性。pytest 只打出一条
+    `PytestUnhandledThreadExceptionWarning`，用例依然全绿。
+
+    危害：`_watch_recorder` 跑在看门狗线程里，AttributeError 会被线程吞掉，
+    于是 `_update_job(stop_reason=...)` 之后的收尾逻辑整段不执行 ——
+    任务永远停在 recording。**纯函数测试测不到调用点，只有跑真路径能。**
+    """
+    from wxlive import stream_capture
+
+    rec_dir = tmp_path / "recordings"
+    rec_dir.mkdir(parents=True)
+
+    class _FakeRec:
+        """模拟一个已经断流退出的录制器：有有效音频、进程已停。"""
+
+        def __init__(self) -> None:
+            self.out_path = rec_dir / "fake_stream.wav"
+            self.out_path.write_bytes(_make_wav_bytes(seconds=1.0))
+            self.running = False           # 一进循环就退出 → 走断流收尾分支
+            self.errors = ["HTTP error 404 Not Found"]
+            self.exit_code = 1
+            self.user_stopped = False
+            self.stall_killed = False
+            self.returncode = 1
+
+        def stop(self) -> None:
+            self.running = False
+
+    runner = NasJobRunner(data_dir=tmp_path, engine_factory=lambda t, l: _FakeEngine())
+    try:
+        job = runner.add_job(title="断流收尾端到端") if hasattr(runner, "add_job") else None
+        job_id = job["id"] if job else "j_e2e"
+        if not job:
+            runner._jobs[job_id] = {
+                "id": job_id, "title": "断流收尾端到端", "status": "recording",
+                "logs": [], "created_at": time.time(), "auto_transcribe": False,
+            }
+
+        rec = _FakeRec()
+        runner._watch_recorder(job_id, rec)
+
+        got = runner.get_job(job_id) or {}
+        # 关键断言：收尾逻辑真的执行到了（而不是被 AttributeError 打断）
+        assert got.get("stop_reason") == "stream_ended_404", got
+        assert got.get("truncated") is True
+        # 本次没采到静音样本（running 立刻为 False），所以不该出现臆断文案
+        assert "主播可能还在播" not in (got.get("stop_reason_text") or "")
+    finally:
+        runner.shutdown()
+
+
+def test_stream_loss_note_only_for_stream_loss_codes():
+    """正常收工（静音判停/用户停止）不该被加断流提示。"""
+    from wxlive.nas_runner import annotate_stream_loss
+
+    for code, text in [
+        ("silence_timeout", "连续静音达到阈值"),
+        ("user_stop", "用户手动停止录制"),
+        ("stream_ended", "流已结束（ffmpeg 正常退出）"),
+    ]:
+        assert annotate_stream_loss(code, text, 0.05, 0.002) == text
+
+
 def test_meta_asr_records_per_job_usage(tmp_path: Path):
     """meta.asr 不能泄漏单例累计统计（audio_seconds=22502.3 那种）。"""
     class _CumulativeEngine(_FakeEngine):
