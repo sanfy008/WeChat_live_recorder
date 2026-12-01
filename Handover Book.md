@@ -169,9 +169,11 @@
 
 **🗂️ Latest Daily Review（最近一份日复盘）**
 
-- `docs/daily__pipeline_reviews/2026-12-01-night.md`（S-20261201-night，运行日志审计 + 5 个 P0 + 标题修整）
+- `docs/daily__pipeline_reviews/2026-12-01-night-retro.md`（**本轮回溯**：7 个缺陷的共性、
+  三条可复用判据、测试工具自身的两个坑、执行层两条经验）← **接手先读这份**
+- `docs/daily__pipeline_reviews/2026-12-01-night.md`（S-20261201-night 过程记录 + 部署细节）
+- `docs/optimization-plan-2026-12-01-night.md`（计划书与文件所有权矩阵）
 - `docs/daily__pipeline_reviews/2026-12-01.md`（S-20261201-1745）
-- 本轮计划书：`docs/optimization-plan-2026-12-01-night.md`
 
 **🚀 Next Prompt Recommendations（下一轮建议 Prompt）**
 
@@ -743,6 +745,37 @@
   - 💥 Failure Reason: `repostprocess_job` 仍是旧的「header + body + 追加总结」写法。上一轮（S-20261201-1745）刚踩过同一个坑：`check_segments` 只接在 repostprocess、首次转写漏了。**同一个语义有两个写入点，改一个漏一个。**
   - 💡 Lesson: **修完一条路径立刻 grep 同一字段的所有写入点**（`grep -n "compose_md\|write_text" wxlive/nas_runner.py`），不要等真机暴露。判据：新增/修改产物格式时，先列出所有 `write_text` 调用点。
   - 📌 Evidence: `wxlive/nas_runner.py` 两处 `_mdview.compose_md`、`223574a`
+
+- **[FAIL-028] 429 限流打空全部纠错，而日志说「纠错 0 处」** | Session: S-20261201-night | 2026-12-01
+  - 🔧 Approach: `FIX_RETRY_DELAYS=(1.0, 4.0)` 固定退避，12 并发，不看错误类型
+  - 💥 Failure Reason: 任务 `20261201_210433_aadcef`（98 分钟 / 1292 句）实测
+    `retry_count=66, failed_batches=[1..33], changed=0, elapsed_seconds=34.9`
+    —— **34.9 秒内打了 66 次重试**，限流窗口内密集重试把配额撞得更死，33 批全挂。
+    最毒的是日志只写「LLM 纠错 0 处」：这个数字在"本来就没错误"和"一个都没纠成"
+    两种情况下完全一样，读起来像前者。
+  - 💡 Lesson: **重试必须区分错误类型**。429/quota 单独识别并指数退避
+    （纠错 2→4→8s，摘要 4→8→16s，后者请求更大）。**全失败必须说出来**：
+    日志分「全部失败 / 部分失败 / 正常」三口径。这与 §1.15「降级不报错」同源。
+  - 📌 Evidence: `wxlive/postprocess.py#_is_rate_limited`、`aa526f4`、
+    重跑后同任务 `changed: 0 → 409`
+
+- **[FAIL-029] 摘要成功掩盖了纠错失败：`llm_status` 报 ok，实际丢了 40 句纠错** | Session: S-20261201-night | 2026-12-01
+  - 🔧 Approach: `if digest_stats.get("ok"): return changed, "ok"`
+  - 💥 Failure Reason: 重跑任务 `20261201_210433_aadcef` 时 `digest.ok=True`
+    但 `fix.failed_batches=[1]`，40 句退回 ASR 原文。`llm_status="ok"` →
+    审计结构层打 ✅，只有翻 `meta.text.fix` 才知道丢了东西。
+  - 💡 Lesson: **链路上任何一环成功都不能代表整条链路成功**。
+    多阶段流程的终态字段要做成"最差一环"的反映，而不是"最后一环"的结果。
+  - 📌 Evidence: `wxlive/nas_runner.py#_run_llm_postprocess`、`6c2dd63`
+
+- **[FAIL-030] 批量改名会给占位名补日期，产出"看起来整理过"的假标题** | Session: S-20261201-night | 2026-12-01
+  - 🔧 Approach: `retitle_jobs` 对所有非锁定、无日期的标题统一补日期
+  - 💥 Failure Reason: 真实 29 条 dry-run 才发现
+    `orig_2079009824565503324_orig` → `2026-11-23 orig_2079..._orig`。
+    构造样本里没有这种形态，所以测试全绿。这类标题只能靠 LLM 从内容重命名。
+  - 💡 Lesson: **批量操作必须在真实数据集上 dry-run 并逐条肉眼过**。
+    构造样本能验证逻辑，验证不了形态。
+  - 📌 Evidence: `wxlive/nas_runner.py#retitle_jobs`、`651315a`
 
 ### B4. 🏗️ Technical Debt Register
 
