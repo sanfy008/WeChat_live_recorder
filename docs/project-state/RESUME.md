@@ -204,19 +204,46 @@ cd /vol1/1000/docker/wxlive-nas/docker && sudo docker compose up -d --build
 - **判 `stop_reason` 要看断流前一刻的状态**（FAIL-020）：`stream_ended_404` 不区分「正常下播」与「提前失效」。判据是断流前最后一条静音监测的 RMS —— 有声音说明主播还在讲。光看终止码会把提前失效误判成正常收工。
 - **状态串判据用前缀，禁止等值比较**（FAIL-021）：`audit_nas_job.py` 曾写 `llm != "partial"`，而真实取值是 `f"partial: {err}"`（带原因后缀）→ 恒为真 → 截断的摘要一直打 ✅。改用 `startswith` 归一成三态（`ok`/`partial:`/`skipped:`/未知）。**写判据前先 `repr` 一次真实取值看形态。**
 - **纯函数测试证明不了「接得对」**（FAIL-022）：抽纯函数能让逻辑可测，但真实调用点写错属性时（`self.silence_rms_threshold` 在 `NasSettings` 上，`NasJobRunner` 没有）pytest 只吐一条 `PytestUnhandledThreadExceptionWarning`，用例全绿。而看门狗线程会把 AttributeError 吞掉 → 收尾逻辑整段不执行 → 任务永远卡 recording。**新增逻辑必须有一条走真实调用路径的用例 + 判别力验证（把 bug 注回去，测试必须红）。**
+- **`elif` 挂在"常态为真"的条件后面就是死代码**（FAIL-023）：心跳日志一直挂在静音检测的 `elif` 上，而有声音时 `if verdict.checked` 恒真 → 5 分钟心跳永不输出。1900 秒的场次 `logs` 只有 3 条，界面像卡死。**写监控日志时先问：主流程正常时这个分支会执行吗？** 且计时器要独立（共用会被静音日志挤掉）。
+- **判据与汇总是两个地方，新判据不进汇总就等于没加**（FAIL-024）：明细里 ❌ 打出来了，但结论行 `content_ok` 是硬编码几个字段的布尔式 → 仍然显示"通过"。**新增检查项后确认它进了最终 `ok`**，最省事的做法是让汇总读明细的失败集合。
+- **判据要落在与结论直接相关的维度上**（FAIL-025）：断流提示用「测到过声音」判「主播还在播」，而 9 场 404 里 8 场末句是明确道别 —— 音量判据在全部 9 场成立。**先拿一批真实样本把每个取值打出来看分布，再定阈值。**
+- **"功能存在"要用产出物验证**（FAIL-026）：`auto_title` 代码一直在，但 29 个任务 `auto_named` 全 `None` —— 从没跑过。判据是"这个功能跑过吗、产出里有痕迹吗"，不是"代码里有没有"。
+- **修一条写入路径后立刻 grep 同字段的其他写入点**（FAIL-027）：md 重排只接了首次转写、漏了 repostprocess。**上一轮刚踩过同一个坑**（`check_segments` 只接在 repostprocess）。改产物格式前先 `grep -n "write_text"`。
+- **重试必须区分错误类型**（FAIL-028）：429 时限流窗口内密集重试只会把配额撞得更死 —— 实测 34.9 秒打 66 次重试，33 批全挂、1292 句一句没纠。**且全失败必须说出来**：日志要分「全部失败/部分失败/正常」三口径，不能让 "changed=0" 同时表示"没错"和"全失败"。
+- **链路上任一环成功不代表整条链路成功**（FAIL-029）：摘要 `ok=True` 就 `return "ok"`，而 `fix.failed_batches=[1]` 被忽略。多阶段流程的终态字段要反映**最差一环**，不是最后一环。
+- **批量操作必须在真实数据上 dry-run**（FAIL-030）：构造样本能验证逻辑，验证不了形态 —— `orig_2079..._orig` 被补成 `2026-11-23 orig_2079..._orig`，看着整理过实际仍不可读。
+- **测试工具本身也会伪装成被测代码的缺陷**：假时钟每次 `time()` 都自增 → 时间流速 5 倍；终止条件按日志条数算 → 有声音时不写日志就永远凑不满。**假时钟只有 `sleep()` 推进时间**。用例红了先问"是产品错了还是测量工具错了"。
 - **`.dockerignore` 放错位置会静默失效**：compose 的 `build.context` 是 `..`（仓库根），必须保留在仓库根 `.dockerignore`。
 - **本机 curl 访问局域网 NAS 必须加 `--noproxy '*'`**，否则会被 `HTTP_PROXY=10808` 拦截。
 - **NAS `docker compose` 必须在 `/vol1/1000/docker/wxlive-nas/docker/` 目录执行**（非交互 SSH 使用管理员 `wong` 授权提权）。
 
 ## One Next Action
 
-- **action**: 部署 `223574a` 到 NAS —— 容器当前仍跑旧镜像（缺心跳修复、缺末句判据、缺标题功能）。等 `20261201_210433_aadcef` 录完（`active_count=0`）后重建。
-- **blocker**: 有任务正在录制（21:04 起，已 42 分钟），重建会打断它。**必须等 `GET /api/health` 的 `active_count` 归零**。
-- **completion check**: 三层验收 —— ①`GET /api/health` 200 且 `job_count` 不减少；②`docker exec wxlive-nas grep -c classify_stream_end /app/wxlive/nas_runner.py` ≥ 1；③容器内 `python -c "from wxlive.nas_runner import classify_stream_end as f; assert f('我们今天直播就到这里，再见')=='farewell'"` 退出码 0。另确认 `/app/wxlive/` 里不再有 `.bak-1130*` 文件。
+> `223574a` / `aa526f4` / `6c2dd63` 已部署上线（镜像三次重建，三层验收全过），
+> 标题 27/29 已落盘，`20261201_210433_aadcef` 已重新纠错（409 处）。
+> 下面换成真正的阻塞项。
+
+- **action**: 清理 `20261201_210433_aadcef` 剩余的 1 批纠错失败。
+  该场 `quality.ok=False`（`fix_failed_batches=1`，前 40 句退回 ASR 原文）
+  + `digest_quality.missing_sections=1`（摘要缺「需要存疑的点」章节）。
+- **blocker**: 需要再跑一次 postprocess（约 5 分钟 + LLM 配额）。
+  **先确认限流窗口已过** —— 连续重跑很可能又撞 429。
+  建议间隔 ≥ 10 分钟，或换一个 provider 再跑。
+- **completion check**: `python scripts/audit_nas_job.py --job 20261201_210433_aadcef`
+  退出码 0，且 `fix.failed_batches=[]`、`digest_quality.missing_sections=0`、
+  `llm_status=="ok"`。**三条同时满足才算干净** —— 只看 `llm_status` 会漏掉
+  `digest_quality`（那是本地自检，不参与 `llm_status`）。
+
+**次优先（不阻塞）**：
+- 2 条 `orig_xxx` 占位名标题需 LLM 从内容重命名（`POST /api/jobs/{id}/auto-title`）
+- DEBT-007 字段精简（连续五轮遗留）
+- `5b250ab` 剩余三个 bug（中文标题 400 / 录制中详情 500 / PortAudio 并发闪退）
 
 ## Read First
 
-- `Handover Book.md`（Zone A 仪表板 + B3 FAIL-020~027 + Zone C `S-20261201-night`）
-- `docs/daily__pipeline_reviews/2026-12-01-night.md`（本轮完整复盘：6 条发现 + 判别力验证）
-- `docs/optimization-plan-2026-12-01-night.md`（本轮计划书与文件所有权矩阵）
+- `docs/daily__pipeline_reviews/2026-12-01-night-retro.md`（**先读这份**：7 个缺陷的共性、
+  三条可复用判据、测试工具自身的两个坑、执行层两条经验）
+- `Handover Book.md`（Zone A 仪表板 + B3 FAIL-020~030 + Zone C `S-20261201-night`）
+- `docs/daily__pipeline_reviews/2026-12-01-night.md`（过程记录：6 条发现、部署细节、429 追加）
+- `docs/optimization-plan-2026-12-01-night.md`（计划书与文件所有权矩阵）
 - `docs/daily__pipeline_reviews/2026-12-01.md`（上一轮复盘 + 上次事项追踪）
