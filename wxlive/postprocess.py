@@ -517,6 +517,122 @@ def _clean_suggested_title(raw: str, max_len: int = 48) -> str:
     return ""
 
 
+# 频道与主题之间的分隔符（与 titling.SEP 一致）。
+# 放在这里而不是 import titling，是为了不让 postprocess 反向依赖上层模块。
+SEP_HINT = " - "
+
+
+def suggest_title_parts(
+    source: str | list[dict],
+    model: str = DEFAULT_MODEL,
+    endpoint: str = DEFAULT_ENDPOINT,
+    api_key: str = "magpie-alma",
+    reasoning_effort: str = DEFAULT_REASONING_EFFORT,
+) -> dict:
+    """提炼 `{"channel": ..., "topic": ...}`，失败时返回空字典。
+
+    ## 为什么改成两段而不是一整串
+
+    King 2026-12-01 要的格式是「日期 + 频道 + 简要内容」。
+    让模型一次吐出三段（含日期）有两个问题：
+      - 日期它只能猜，而真实日期在任务 `created_at` 里，是确定值；
+      - 拼装规则（分隔符、缺段怎么省）属于本地逻辑，不该交给模型。
+
+    所以模型只负责它真正擅长的部分：**看出这是谁在讲、讲了什么**。
+    日期由 `titling.build_title` 用 `created_at` 拼。
+
+    输出约定（两行，便于解析）：
+        频道：老胡侃升学
+        主题：热门民办盘点
+    """
+    reasoning_effort = validate_reasoning_effort(reasoning_effort)
+    if isinstance(source, str):
+        snippet = source.strip()[:3500]
+    else:
+        parts: list[str] = []
+        total = 0
+        for s in source or []:
+            txt = str(s.get("text") or "").strip() if isinstance(s, dict) else str(s).strip()
+            if not txt:
+                continue
+            parts.append(txt)
+            total += len(txt) + 1
+            if total >= 3500:
+                break
+        snippet = "\n".join(parts)[:3500]
+
+    if len(snippet) < 20:
+        return {}
+
+    prompt = (
+        "请根据下面这场微信视频号直播的内容，提炼两行信息。\n"
+        "规则：\n"
+        "1. 第一行写「频道：」，指主播名、老师名或机构名。"
+        "**看不出来就写「频道：」，不要编、不要写「未知」「无」。**\n"
+        "2. 第二行写「主题：」，8~20 个字，概括这场讲了什么。\n"
+        "3. 不要写日期、不要加引号/书名号/序号/Markdown 符号/任何解释。\n\n"
+        f"{snippet}"
+    )
+    try:
+        raw = _call(
+            model=model,
+            prompt=prompt,
+            endpoint=endpoint,
+            api_key=api_key,
+            max_tokens=1024,
+            timeout=60,
+            reasoning_effort=reasoning_effort,
+        )
+    except Exception:  # noqa: BLE001
+        return {}
+
+    out: dict[str, str] = {}
+    leftovers: list[str] = []
+    for line in (raw or "").splitlines():
+        t = line.strip().lstrip("#*-•·> ").strip()
+        if not t:
+            continue
+        matched = False
+        for key, labels in (("channel", ("频道", "主播", "机构")),
+                            ("topic", ("主题", "标题", "内容"))):
+            for label in labels:
+                for colon in ("：", ":"):
+                    if t.startswith(f"{label}{colon}"):
+                        val = t[len(label) + 1:].strip().strip(
+                            " \t\"'“”‘’《》「」『』【】`")
+                        # 「未知」「无」「看不出来」这类占位词当没写
+                        if val in ("未知", "无", "不详", "看不出来",
+                                   "N/A", "n/a", "-"):
+                            val = ""
+                        if val and key not in out:
+                            out[key] = val
+                        matched = True
+                        break
+                if matched:
+                    break
+            if matched:
+                break
+        if not matched:
+            leftovers.append(t)
+
+    # ---- 兼容模型不按格式走的情况 ----
+    #
+    # 实测网关偶尔无视"两行"指令，直接给一整串
+    # `标题：「积极人生家庭教育 - 厌学六大解法」` 或裸的 `频道 - 主题`。
+    # 这里退化成按分隔符拆，而不是直接返回空 —— 返回空会让
+    # 整条自动命名链静默失效（§1.2 那种"看起来正常"的失败）。
+    if "topic" not in out and leftovers:
+        cand = _clean_suggested_title(leftovers[0])
+        if cand:
+            if SEP_HINT in cand and "channel" not in out:
+                ch, tp = cand.split(SEP_HINT, 1)
+                out["channel"] = ch.strip()
+                out["topic"] = tp.strip()
+            else:
+                out["topic"] = cand
+    return out
+
+
 def suggest_title(
     source: str | list[dict],
     model: str = DEFAULT_MODEL,
@@ -524,7 +640,11 @@ def suggest_title(
     api_key: str = "magpie-alma",
     reasoning_effort: str = DEFAULT_REASONING_EFFORT,
 ) -> str:
-    """根据 AI 要点文本或转写片段提炼一个简短准确的场次标题。失败时返回空串。"""
+    """根据 AI 要点文本或转写片段提炼一个简短准确的场次标题。失败时返回空串。
+
+    保留这个单串接口给老的调用点；新代码请用 `suggest_title_parts`。
+    单串形态拼成「频道 - 主题」，与历史标题的风格一致。
+    """
     reasoning_effort = validate_reasoning_effort(reasoning_effort)
     if isinstance(source, str):
         snippet = source.strip()[:3500]
@@ -544,28 +664,17 @@ def suggest_title(
     if len(snippet) < 20:
         return ""
 
-    prompt = (
-        "请根据下面这场微信视频号直播的内容，提炼一个简短、信息明确的任务标题（8~24个字）。\n"
-        "规则：\n"
-        "1. 如果内容中能看出主播名、老师名或机构名，优先写成「主播或机构 - 核心主题」\n"
-        "2. 如果看不出主播名，直接概括「核心主题」\n"
-        "3. 只输出标题这一行文字，不要加引号、书名号、序号、Markdown 符号或任何解释。\n\n"
-        f"{snippet}"
-    )
-    try:
-        # 网关把 reasoning_tokens 计入 max_tokens，给 1024 避免思考耗尽输出空间
-        raw = _call(
-            model=model,
-            prompt=prompt,
-            endpoint=endpoint,
-            api_key=api_key,
-            max_tokens=1024,
-            timeout=60,
-            reasoning_effort=reasoning_effort,
-        )
-    except Exception:  # noqa: BLE001
+    # 复用两段式接口，避免两套 prompt 各自漂移。
+    # 单串形态拼成「频道 - 主题」，与历史标题风格一致。
+    parts = suggest_title_parts(
+        snippet, model=model, endpoint=endpoint,
+        api_key=api_key, reasoning_effort=reasoning_effort)
+    if not parts:
         return ""
-    return _clean_suggested_title(raw)
+    ch, tp = parts.get("channel", ""), parts.get("topic", "")
+    if ch and tp:
+        return _clean_suggested_title(f"{ch} - {tp}")
+    return _clean_suggested_title(tp or ch)
 
 
 def _ts(seconds: float) -> str:

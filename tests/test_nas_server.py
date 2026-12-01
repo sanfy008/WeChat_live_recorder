@@ -13,6 +13,7 @@ import soundfile as sf
 from fastapi.testclient import TestClient
 
 from wxlive import audio_capture, postprocess
+from wxlive import titling
 from wxlive.nas_runner import NasJobRunner
 from wxlive.server import create_app
 
@@ -173,34 +174,131 @@ def test_classify_stop_reason_codes():
     assert classify_stop_reason(_Rec(stall_killed=True))[0] == "watchdog_stalled"
 
 
-# ---------- 断流收尾的「主播还在讲吗」提示（DEBT-012，2026-12-01）----------
+# ---------- 断流收尾的「是不是被掐断」判据（DEBT-012，2026-12-01）----------
 #
-# 实测 11-28~12-01 共 7 场，4 场以 stream_ended_404 结束，而断流前最后一次
-# 静音采样 RMS 是 0.0175-0.1029（阈值 0.002）——主播还在说话，是地址先失效。
-# 光看 stop_reason 会把「正常下播」和「被掐断」混成同一句「直播已结束」。
+# ## 判据从「音量」改成「末句内容」（同日修正）
 #
-# 关键：只在**真的测到过声音**时才加这句。没采到样本（rms=0）就不臆断，
-# 否则又是一句看起来严谨的猜测。
+# 旧实现：断流前测到过声音（RMS > 阈值）→ 补「主播可能还在播」。
+# 把 9 场 `stream_ended_404` 的末句逐条打出来之后，这个前提被推翻：
+# **7 场是明确的下播道别**（「再见」「不见不散」「今天就讲到这里」），
+# 只有 1 场是真的半句截断。
+#
+# 主播说话时当然有声音，所以 RMS 判据在全部 9 场都成立 —— 旧实现会给
+# 7 场正常收工的场次都补一句「主播可能还在播，建议重新解析地址续录」。
+# 那不是「少说」，是给出错误结论，比不说更糟。
+#
+# 新判据落在内容上：末句像道别 → 正常收工；不像 → 疑似截断；
+# 没有末句 → 只描述「测到过声音」这个事实，不给行动建议。
 
-def test_stream_loss_note_added_when_voice_heard():
-    """断流前测到声音 → 必须明确提示「主播可能还在播」。"""
+# 真实场次的末句（本轮从 NAS 产物里逐条取出的原文）
+_REAL_FAREWELL_LINES = [
+    "好，各位家长，那我们今天直播就到这里哈，好，再见。",
+    "今天我们直播到这里结束了，感谢各位的收听，我们下次再见，拜拜。",
+    "然后我们明天早上8点不见不散。",
+    "家人们没有什么问题，我们今天直播到这里结束了，再次感谢大家的陪伴，大家这两天能睡个好觉了，明天见。",
+    "五六年级啊，我们的密考体系好，今天就到这里吧，很高兴见。",
+    "我们今天讲到这。",
+    "好了，来，那咱们今天的直播就讲到这里了啊，咱们明天不见不散。",
+]
+
+# 只有这 1 场是真的半句截断。原先把「那改天再聊哈」也归进 truncated，
+# 复核后改判：它出现在一场 388 秒的短场次末尾，语义上是完整的道别
+# （主播说完「改天再聊」就散了），不是话没说完。
+# **不能为了凑「两类都有」就把边界样本硬塞进某一边** —— 判据要跟事实走。
+_REAL_TRUNCATED_LINES = [
+    "那家长我们今天。",           # 明确半句，主语+主语，没有谓语
+]
+
+_REAL_FAREWELL_LINES_EXTRA = [
+    "那改天再聊哈，改天再聊。",   # 短场次的完整道别
+]
+
+
+def test_stream_end_farewell_detected_on_real_lines():
+    """8 场真实的下播道别末句 → 必须判成 farewell。
+
+    用真实原文做参数化，不用构造句：夹具用假形态，测试就守不住真形态。
+    """
+    from wxlive.nas_runner import classify_stream_end
+
+    for line in _REAL_FAREWELL_LINES + _REAL_FAREWELL_LINES_EXTRA:
+        assert classify_stream_end(line) == "farewell", line
+
+
+def test_stream_end_truncated_on_real_half_sentences():
+    """真实的半句末句 → 必须判成 truncated，不能因为「有声音」就放过。"""
+    from wxlive.nas_runner import classify_stream_end
+
+    for line in _REAL_TRUNCATED_LINES:
+        assert classify_stream_end(line) == "truncated", line
+
+
+def test_stream_end_empty_is_unknown_not_farewell():
+    """没有末句 → unknown。不能压成 farewell（那会把真截断当成正常）。"""
+    from wxlive.nas_runner import classify_stream_end
+
+    assert classify_stream_end("") == "unknown"
+    assert classify_stream_end("   ") == "unknown"
+
+
+def test_stream_loss_no_note_on_farewell_even_with_voice():
+    """**核心回归**：正常下播 + 测到过声音 → 绝不能补「主播还在播」。
+
+    这是旧实现的真实误报路径：9 场 404 里 7 场走的就是这条，
+    主播说完「再见」断流，RMS 当然还在阈值之上。
+    """
     from wxlive.nas_runner import annotate_stream_loss
 
+    text = "流地址返回 404/410（直播已结束或签名地址失效）"
+    for line in _REAL_FAREWELL_LINES:
+        out = annotate_stream_loss(
+            "stream_ended_404", text, last_heard_rms=0.0452,
+            silence_threshold=0.002, last_text=line)
+        assert out == text, f"误报：{line}"
+        assert "主播" not in out
+        assert "掐断" not in out
+
+
+def test_stream_loss_note_on_truncated():
+    """末句是半句 → 必须提示疑似被掐断，并带出末句原文供人核对。"""
+    from wxlive.nas_runner import annotate_stream_loss
+
+    text = "流地址返回 404/410（直播已结束或签名地址失效）"
     out = annotate_stream_loss(
-        "stream_ended_404", "流地址返回 404/410（直播已结束或签名地址失效）",
-        last_heard_rms=0.0175, silence_threshold=0.002)
-    assert "断流前一刻仍有声音" in out
+        "stream_ended_404", text, last_heard_rms=0.03,
+        silence_threshold=0.002, last_text="那家长我们今天。")
+    assert "末句不完整" in out
+    assert "那家长我们今天" in out
+    assert "掐断" in out
+
+
+def test_stream_loss_unknown_text_describes_without_advising():
+    """没有末句可判 + 测到过声音 → 只描述事实，不给「重新解析地址」的建议。"""
+    from wxlive.nas_runner import annotate_stream_loss
+
+    text = "流地址返回 404/410（直播已结束或签名地址失效）"
+    out = annotate_stream_loss(
+        "stream_ended_404", text, last_heard_rms=0.0175, silence_threshold=0.002)
+    assert "断流前测到过声音" in out
     assert "RMS 0.0175" in out
-    assert "主播可能还在播" in out
+    assert "无法区分" in out
+    # 不知道就别指挥人去重录
+    assert "重新解析地址" not in out
+    assert "主播可能还在播" not in out
 
 
-def test_stream_loss_note_uses_real_upper_bound_value():
-    """实测上界 0.1029 同样要触发 —— 判据不能只在一个点成立。"""
+def test_stream_loss_user_stop_never_annotated():
+    """主动停止：King 明确说过这类场次本来就没有下播话术。
+
+    即使末句是半句、即使测到声音，也不能补任何截断提示。
+    """
     from wxlive.nas_runner import annotate_stream_loss
 
+    text = "用户手动停止录制"
     out = annotate_stream_loss(
-        "stream_ended_404", "x", last_heard_rms=0.1029, silence_threshold=0.002)
-    assert "主播可能还在播" in out
+        "user_stop", text, last_heard_rms=0.05,
+        silence_threshold=0.002, last_text="那家长我们今天。")
+    assert out == text
 
 
 def test_stream_loss_note_silent_stays_plain():
@@ -935,10 +1033,12 @@ def test_rename_and_auto_title_job_endpoints(tmp_path: Path, monkeypatch):
 
     monkeypatch.setattr(postprocess, "fix_errors", lambda lines, **kw: lines)
     monkeypatch.setattr(postprocess, "build_digest", lambda segs, **kw: "## 一句话概括\n测试厌学解法直播。")
+    # 桩要跟着**真实调用路径**走：`_maybe_auto_title` 现在用两段式接口，
+    # 只桩 `suggest_title` 会让自动命名静默失效（本轮就是这么被测试抓到的）。
     monkeypatch.setattr(
         postprocess,
-        "suggest_title",
-        lambda src, **kw: "积极人生 - 厌学六大解法",
+        "suggest_title_parts",
+        lambda src, **kw: {"channel": "积极人生", "topic": "厌学六大解法"},
     )
 
     runner = NasJobRunner(data_dir=tmp_path, engine_factory=lambda t, l: _FakeEngine())
@@ -964,14 +1064,16 @@ def test_rename_and_auto_title_job_endpoints(tmp_path: Path, monkeypatch):
                 time.sleep(0.05)
 
             assert job["status"] == "completed"
-            assert job["title"] == "积极人生 - 厌学六大解法"
+            # 新格式：日期取自 created_at + 频道 + 主题（King 2026-12-01 需求）
+            expect = f"{titling.job_date(job.get('created_at'))} 积极人生 - 厌学六大解法"
+            assert job["title"] == expect, job["title"]
             assert job.get("auto_named") is True
 
             # 文件库和 .md 标题行也同步更新
             lib = client.get("/api/library").json()
-            assert any(it["title"] == "积极人生 - 厌学六大解法" for it in lib["items"])
+            assert any(it["title"] == expect for it in lib["items"])
             md_text = client.get(f"/api/jobs/{jid}/transcript").json()["md_text"]
-            assert md_text.splitlines()[0] == "# 微信直播逐字稿（积极人生 - 厌学六大解法）"
+            assert f"# 微信直播逐字稿（{expect}）" in md_text
 
             # 2) 手动重命名 PATCH /api/jobs/{id}
             r2 = client.patch(f"/api/jobs/{jid}", json={"title": "人工改好的直播名"})
@@ -982,12 +1084,13 @@ def test_rename_and_auto_title_job_endpoints(tmp_path: Path, monkeypatch):
             # 3) 手动点击 AI 识别命名 POST /api/jobs/{id}/auto-title
             monkeypatch.setattr(
                 postprocess,
-                "suggest_title",
-                lambda src, **kw: "积极人生家庭教育 - 六大解法",
+                "suggest_title_parts",
+                lambda src, **kw: {"channel": "积极人生家庭教育", "topic": "六大解法"},
             )
             r3 = client.post(f"/api/jobs/{jid}/auto-title")
             assert r3.status_code == 200
-            assert r3.json()["title"] == "积极人生家庭教育 - 六大解法"
+            assert "积极人生家庭教育" in r3.json()["title"]
+            assert "六大解法" in r3.json()["title"]
             assert r3.json()["auto_named"] is True
     finally:
         runner.shutdown()
@@ -1129,3 +1232,305 @@ def test_allowed_hosts_and_read_auth_and_legacy_max_effort(tmp_path: Path):
 
 
 
+
+
+# ---------- 静音监测心跳日志（2026-12-01 实测缺陷）----------
+#
+# ## 缺陷形状
+#
+# 心跳日志原来挂在静音检测的 `elif` 上：
+#     if verdict.checked:        # 有声音时恒为 True
+#         ...
+#     elif (now - last_status_log) >= 300:   # ← 永远到不了
+#         ...「静音监测正常（已分析 Ns）」
+#
+# 直播有人说话时 `checked` 恒为真，`elif` 是死代码 → 5 分钟心跳从不输出。
+# 实机：任务 `20261201_210433_aadcef` 录到 1302 秒，`logs` 只有 3 条。
+#
+# ## 为什么必须跑真循环
+#
+# 上一轮已经吃过一次亏（MEMORY §1.20）：纯函数用例全绿，真实调用点写错属性。
+# 心跳的分支可达性只有在 `_watch_recorder` 里才成立，所以这条用例
+# 真的调 `_watch_recorder`，用假时钟推进，不靠 `time.sleep`。
+
+
+class _Clock:
+    """可推进的假时钟：让 `_watch_recorder` 的 1 秒节拍瞬间跑完。
+
+    ## 两个必须遵守的语义（都是这条用例踩出来的）
+
+    1. **`time()` 不能自增**。真实墙钟在一轮循环里被读多次，值基本不变；
+       如果每次调用都 +1 秒，时间流速就变成「循环体里调了几次 time()」的倍数，
+       跟真实节拍完全脱钩 —— 第一版就是这样把 700 轮跑成 95 条心跳。
+    2. **只有 `sleep()` 推进时间**。那才是真实世界里时间前进的唯一来源，
+       也是 `_watch_recorder` 每轮末尾必然执行的那一句。
+    """
+
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def time(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.now += float(seconds or 0.0)
+
+
+def _run_watch_with_clock(tmp_path: Path, monkeypatch, *, loops: int,
+                          step: float = 1.0) -> dict:
+    """跑真实的 `_watch_recorder`，时钟由假 Clock 驱动。
+
+    录制器在第 `loops` 轮之后自行退出，从而走正常收尾分支。
+    """
+    import wxlive.nas_runner as nr
+
+    rec_dir = tmp_path / "recordings"
+    rec_dir.mkdir(parents=True, exist_ok=True)
+    wav = rec_dir / "heartbeat_stream.wav"
+    # 5 秒真实音频：保证 read_since 每轮都能读到内容（verdict.checked=True）
+    wav.write_bytes(_make_wav_bytes(seconds=5.0))
+
+    clock = _Clock()
+    # `_watch_recorder` 里 `time.time()` 与 `time.sleep()` 都走 nr.time。
+    # 只有 sleep 推进时间：那才是真实世界里时间前进的唯一来源。
+    # 终止条件按**轮次**（每轮 sleep 一次）算，不能按日志条数 ——
+    # 有声音时不写静音日志，日志条数跟循环轮次不是一回事。
+    monkeypatch.setattr(nr.time, "time", clock.time)
+    monkeypatch.setattr(nr.time, "sleep", clock.sleep)
+
+    class _FakeRec:
+        """持续"在录"的录制器：文件不再增长，但进程还活着。"""
+
+        def __init__(self) -> None:
+            self.out_path = wav
+            self.running = True
+            self.errors: list[str] = []
+            self.exit_code = 0
+            self.user_stopped = False
+            self.stall_killed = False
+            self.returncode = 0
+            self._left = loops
+
+        def tick(self) -> None:
+            self._left -= 1
+            if self._left <= 0:
+                self.running = False
+
+        def stop(self) -> None:
+            self.running = False
+
+    runner = NasJobRunner(data_dir=tmp_path, engine_factory=lambda t, l: _FakeEngine())
+    job_id = "j_heartbeat"
+    runner._jobs[job_id] = {
+        "id": job_id, "title": "心跳日志", "status": "recording",
+        "logs": [], "created_at": time.time(), "auto_transcribe": False,
+        "stop_reason": "", "stop_reason_text": "", "truncated": False,
+    }
+    rec = _FakeRec()
+
+    # 终止条件按轮次算：每轮末尾必调一次 sleep，包在 sleep 上最准。
+    # （第一版按 `_append_log` 计数，但"有声音"时不写日志，
+    #   于是计数永远凑不满，循环一直跑到 max_record_hours 才停。）
+    base_sleep = clock.sleep
+    state = {"n": 0}
+
+    def _sleep(s):
+        base_sleep(s)
+        state["n"] += 1
+        if state["n"] >= loops:
+            rec.running = False
+
+    monkeypatch.setattr(nr.time, "sleep", _sleep)
+    try:
+        runner._watch_recorder(job_id, rec)
+        return runner.get_job(job_id) or {}
+    finally:
+        runner.shutdown()
+
+
+def test_watch_recorder_emits_heartbeat_when_sound_present(tmp_path: Path, monkeypatch):
+    """**核心回归**：全程有声音时，5 分钟心跳必须输出。
+
+    这是旧实现的真实失效场景：直播一直在讲话 → `verdict.checked` 恒真
+    → `elif` 不可达 → 界面 20 分钟没有任何新日志，看着像卡死。
+    """
+    got = _run_watch_with_clock(tmp_path, monkeypatch, loops=400, step=1.0)
+    logs = got.get("logs") or []
+    heartbeats = [l for l in logs if "录制进行中" in l]
+    assert heartbeats, f"心跳日志缺失，实际日志：{logs[-5:]}"
+    # 400 秒里 300 秒处应出现一次
+    assert any("已分析" in l for l in heartbeats), heartbeats
+
+
+def test_watch_recorder_heartbeat_survives_stalled_file(tmp_path: Path, monkeypatch):
+    """文件停止增长（ffmpeg 卡住）时更要打心跳 —— 这正是要报警的状态。
+
+    旧实现把心跳放在 `if audio.size > 0` 里，文件不增长就永远静默，
+    恰恰掩盖了最该发现的问题（§1.2 产物看起来正常）。
+    """
+    got = _run_watch_with_clock(tmp_path, monkeypatch, loops=400, step=1.0)
+    logs = got.get("logs") or []
+    assert [l for l in logs if "录制进行中" in l], f"卡住时没有心跳：{logs[-5:]}"
+
+
+def test_watch_recorder_heartbeat_does_not_flood(tmp_path: Path, monkeypatch):
+    """心跳每 300 秒一条，不能变成每秒刷屏。"""
+    got = _run_watch_with_clock(tmp_path, monkeypatch, loops=700, step=1.0)
+    heartbeats = [l for l in (got.get("logs") or []) if "录制进行中" in l]
+    # 700 秒 → 最多 2 条（300s、600s）
+    assert 1 <= len(heartbeats) <= 2, f"心跳条数异常：{len(heartbeats)}"
+
+
+# ---------- 标题锁定与批量修整（King 2026-12-01 需求）----------
+#
+# 目标：`2026-12-01 老胡侃升学 - 热门民办盘点`
+#
+# ## 为什么必须有锁定
+#
+# 29 个真实任务的标题全是 King 手动输的。旧 `auto_title` 从未生效
+# （`auto_named` 全为 None），所以没有覆盖问题；一旦启用新判据
+# （缺日期就补），批量跑一次就会把人工标题全部冲掉。
+
+def _mk_runner(tmp_path: Path):
+    return NasJobRunner(data_dir=tmp_path, engine_factory=lambda t, l: _FakeEngine())
+
+
+def _add_job(runner, jid: str, title: str, created_at: float | None = None):
+    runner._jobs[jid] = {
+        "id": jid, "title": title, "status": "completed",
+        "logs": [], "created_at": created_at or time.time(),
+        "auto_transcribe": False, "stop_reason": "", "stop_reason_text": "",
+        "truncated": False, "md_path": "", "json_path": "",
+    }
+    return runner._jobs[jid]
+
+
+def test_manual_rename_locks_title(tmp_path: Path):
+    """人工改名后自动加锁，自动命名不再覆盖。"""
+    runner = _mk_runner(tmp_path)
+    try:
+        _add_job(runner, "j1", "粤知升初")
+        runner.rename_job("j1", "我自己的名字")
+        got = runner.get_job("j1")
+        assert got["title"] == "我自己的名字"
+        assert got["title_locked"] is True
+        # 原始录入名留底
+        assert got["source_name"] == "粤知升初"
+    finally:
+        runner.shutdown()
+
+
+def test_rename_with_respect_lock_is_noop(tmp_path: Path):
+    """respect_lock=True 时，已锁定的标题不能被改。"""
+    runner = _mk_runner(tmp_path)
+    try:
+        _add_job(runner, "j1", "原名")
+        runner.rename_job("j1", "锁住的名字")
+        runner.rename_job("j1", "AI 想改成这个", auto_named=True, respect_lock=True)
+        assert runner.get_job("j1")["title"] == "锁住的名字"
+    finally:
+        runner.shutdown()
+
+
+def test_auto_named_does_not_lock(tmp_path: Path):
+    """自动命名不应把标题锁住 —— 否则下次想再自动改就改不动了。"""
+    runner = _mk_runner(tmp_path)
+    try:
+        _add_job(runner, "j1", "粤知升初")
+        runner.rename_job("j1", "2026-12-01 粤知升初 - 主题", auto_named=True)
+        assert runner.get_job("j1").get("title_locked") in (None, False)
+    finally:
+        runner.shutdown()
+
+
+def test_explicit_unlock(tmp_path: Path):
+    runner = _mk_runner(tmp_path)
+    try:
+        _add_job(runner, "j1", "原名")
+        runner.rename_job("j1", "锁住的名字")
+        assert runner.get_job("j1")["title_locked"] is True
+        runner.rename_job("j1", "锁住的名字", auto_named=False, lock=False)
+        assert runner.get_job("j1")["title_locked"] is False
+    finally:
+        runner.shutdown()
+
+
+def test_source_name_kept_on_repeated_rename(tmp_path: Path):
+    """`source_name` 只记第一次，反复改名不能把它覆盖成中间值。"""
+    runner = _mk_runner(tmp_path)
+    try:
+        _add_job(runner, "j1", "最初的录入名")
+        runner.rename_job("j1", "第二次")
+        runner.rename_job("j1", "第三次")
+        assert runner.get_job("j1")["source_name"] == "最初的录入名"
+    finally:
+        runner.shutdown()
+
+
+def test_retitle_dry_run_changes_nothing(tmp_path: Path):
+    """**默认 dry_run**：批量改名是破坏性的，预览阶段不能动任何数据。"""
+    runner = _mk_runner(tmp_path)
+    try:
+        _add_job(runner, "j1", "老胡侃升学 - 热门民办盘点",
+                 created_at=time.mktime((2026, 12, 1, 8, 2, 19, 0, 0, -1)))
+        rows = runner.retitle_jobs(["j1"], dry_run=True, use_llm=False)
+        assert rows[0]["action"] == "would-rename"
+        assert rows[0]["after"] == "2026-12-01 老胡侃升学 - 热门民办盘点"
+        # 磁盘/内存里的标题没变
+        assert runner.get_job("j1")["title"] == "老胡侃升学 - 热门民办盘点"
+    finally:
+        runner.shutdown()
+
+
+def test_retitle_apply_writes_title(tmp_path: Path):
+    runner = _mk_runner(tmp_path)
+    try:
+        _add_job(runner, "j1", "老胡侃升学 - 热门民办盘点",
+                 created_at=time.mktime((2026, 12, 1, 8, 2, 19, 0, 0, -1)))
+        rows = runner.retitle_jobs(["j1"], dry_run=False, use_llm=False)
+        assert rows[0]["action"] == "renamed"
+        assert runner.get_job("j1")["title"] == \
+            "2026-12-01 老胡侃升学 - 热门民办盘点"
+    finally:
+        runner.shutdown()
+
+
+def test_retitle_skips_locked(tmp_path: Path):
+    """锁定的标题批量修整时必须跳过 —— 这是「保住人工改名」的最后一道闸。"""
+    runner = _mk_runner(tmp_path)
+    try:
+        _add_job(runner, "j1", "老胡侃升学", created_at=time.time())
+        runner.rename_job("j1", "我的名字")
+        rows = runner.retitle_jobs(["j1"], dry_run=False, use_llm=False)
+        assert rows[0]["action"] == "skip"
+        assert "锁定" in rows[0]["reason"]
+        assert runner.get_job("j1")["title"] == "我的名字"
+    finally:
+        runner.shutdown()
+
+
+def test_retitle_skips_already_dated(tmp_path: Path):
+    """已经带日期的不要再改，避免每次批量跑都重写一遍。"""
+    runner = _mk_runner(tmp_path)
+    try:
+        _add_job(runner, "j1", "2026-12-01 老胡侃升学 - 热门民办盘点")
+        rows = runner.retitle_jobs(["j1"], dry_run=False, use_llm=False)
+        assert rows[0]["action"] == "skip"
+        assert "已带日期" in rows[0]["reason"]
+    finally:
+        runner.shutdown()
+
+
+def test_retitle_uses_created_at_not_now(tmp_path: Path):
+    """日期取自任务创建时间，不是当前时间。
+
+    事后补跑时「今天」跟「那场直播是哪天」完全是两回事。
+    """
+    runner = _mk_runner(tmp_path)
+    try:
+        _add_job(runner, "j1", "私家探校",
+                 created_at=time.mktime((2026, 11, 27, 21, 32, 27, 0, 0, -1)))
+        rows = runner.retitle_jobs(["j1"], dry_run=True, use_llm=False)
+        assert rows[0]["after"].startswith("2026-11-27 ")
+    finally:
+        runner.shutdown()

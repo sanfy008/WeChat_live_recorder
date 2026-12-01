@@ -286,7 +286,8 @@ def _transcribe(src: Path, log, engine_override: str | None = None,
     # 行数守恒、失败批 0、三份产物齐全都通过，产物仍可能是坏的：
     # 2026-11-26 复盘发现某场终稿有 574 句繁体、另两场有幻觉句混进正文，
     # 而这套验收一条都查不出来。这一步纯本地计算（毫秒级），只报告不改写。
-    quality = artifacts.check_segments(sess.segments)
+    quality = artifacts.check_segments(
+        sess.segments, fix_stats=fix_stats)
     log(quality.summary())
     for kind, samples in quality.samples.items():
         for s in samples:

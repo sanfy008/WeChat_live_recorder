@@ -81,12 +81,23 @@ class QualityReport:
     empty_text: int = 0
     # 只有标点、没有实义字符的句子数（静音片段被模型吐成孤立标点）
     punct_only: int = 0
+    # LLM 纠错里失败的批次数（0 表示全部批次都成功）。
+    #
+    # 2026-12-01 实测：`meta.text.fix.failed_batches` 这个字段一直存在，
+    # 但**没有任何判据消费它** —— 任务 `20261201_080110_3da839` 的
+    # `failed_batches=[28, 31]`，而 quality.ok / digest_quality.ok / 审计
+    # 全绿。批次 28 里 12 句模型给的修正（词表扩写）整批退回 ASR 原文，
+    # 逐字稿读起来仍然通顺，所以结构层完全看不出来。
+    #
+    # 这是 MEMORY §1.8「并发改造掩盖失败率」的复发形态：
+    # 字段有了、没人看，等于没有。
+    fix_failed_batches: int = 0
     samples: dict[str, list[str]] = field(default_factory=dict)
 
     @property
     def ok(self) -> bool:
         return not (self.trad_residual or self.hallucination_residual
-                    or self.punct_only)
+                    or self.punct_only or self.fix_failed_batches)
 
     def summary(self) -> str:
         if self.ok:
@@ -98,6 +109,8 @@ class QualityReport:
             parts.append(f"幻觉残留 {self.hallucination_residual} 句")
         if self.punct_only:
             parts.append(f"纯标点句 {self.punct_only} 句")
+        if self.fix_failed_batches:
+            parts.append(f"纠错失败批次 {self.fix_failed_batches} 个")
         return "产物自检异常：" + "；".join(parts)
 
     def to_meta(self) -> dict:
@@ -107,6 +120,7 @@ class QualityReport:
             "trad_residual": self.trad_residual,
             "hallucination_residual": self.hallucination_residual,
             "punct_only": self.punct_only,
+            "fix_failed_batches": self.fix_failed_batches,
             "ok": self.ok,
         }
         if self.empty_text:
@@ -152,12 +166,22 @@ def is_punct_only(text: str) -> bool:
     return bool(_PUNCT_ONLY_RE.match(text))
 
 
-def check_segments(segments: list[dict], max_samples: int = 5) -> QualityReport:
+def check_segments(segments: list[dict], max_samples: int = 5,
+                   fix_stats: dict | None = None) -> QualityReport:
     """体检一段转写结果。只读，不修改入参。
 
     segments 的元素形如 {"text": ..., "start": ..., "end": ...}。
+
+    fix_stats 是 `meta.text.fix`（`postprocess.fix_errors` 的统计），
+    用于把「纠错批次失败」并入整体 ok。不传时该维度记 0，
+    **不会**因此报错 —— 老调用点保持兼容。
     """
     rep = QualityReport(segments=len(segments))
+    if fix_stats:
+        try:
+            rep.fix_failed_batches = len(fix_stats.get("failed_batches") or [])
+        except (TypeError, AttributeError):
+            rep.fix_failed_batches = 0
     trad_ex: list[str] = []
     leak_ex: list[str] = []
     punct_ex: list[str] = []

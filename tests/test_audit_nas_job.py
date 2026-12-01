@@ -250,3 +250,58 @@ def test_clean_punct_after_fix_passes(monkeypatch, capsys):
     A.main(["--job", "20261130_160000_bbbbbb", "--base", "http://127.0.0.1:1"])
     out = capsys.readouterr().out
     assert "内容层: 通过" in out
+
+
+# ---------------- 纠错批次失败（2026-12-01 新增）----------------
+#
+# 真实案例：任务 `20261201_080110_3da839` 的
+# `meta.text.fix.failed_batches = [28, 31]`，
+# 而审计 / quality.ok / digest_quality.ok 全绿。
+# 批次 28 覆盖第 1081-1120 句，其中 12 句模型给的修正（词表扩写）
+# 整批退回 ASR 原文 —— 逐字稿仍通顺，结构层完全看不出来。
+
+def _meta_with_fix(failed):
+    return {
+        "quality": {"ok": True, "trad_residual": 0, "hallucination_residual": 0},
+        "transcript_complete": True,
+        "tail_gap_seconds": 0.5,
+        "text": {"fix": {"failed_batches": failed, "changed": 507}},
+    }
+
+
+def test_failed_batches_reported_as_failure(run):
+    """纠错批次失败 → 内容层必须不通过，不能因为逐字稿通顺就放过。"""
+    code, out = run(_job(), meta=_meta_with_fix([28, 31]))
+    assert "fix.failed_batches" in out
+    assert "内容层: 未通过" in out
+    assert "纠错批次失败 2 个" in out
+    assert code == 1
+
+
+def test_failed_batches_lists_numbers(run):
+    """必须把批次号打出来 —— 只说"有失败"没法定位。"""
+    code, out = run(_job(), meta=_meta_with_fix([28, 31]))
+    assert "[28, 31]" in out
+
+
+def test_empty_failed_batches_passes(run):
+    """负向用例：失败批为空不能误报。"""
+    code, out = run(_job(), meta=_meta_with_fix([]))
+    assert "fix.failed_batches" in out
+    assert "内容层: 通过" in out
+    assert code == 0
+
+
+def test_missing_failed_batches_is_unknown_not_pass(run):
+    """老产物没有该字段 → 报「未取到」，不能当通过。
+
+    与 `quality` 缺失同一条原则：不知道 ≠ 通过。
+    """
+    meta = {
+        "quality": {"ok": True, "trad_residual": 0, "hallucination_residual": 0},
+        "transcript_complete": True,
+        "tail_gap_seconds": 0.5,
+        "text": {},
+    }
+    code, out = run(_job(), meta=meta)
+    assert "未取到（老产物没有该字段）" in out

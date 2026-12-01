@@ -209,3 +209,57 @@ def test_clean_segments_still_ok():
     rep = check_segments([{"text": "这是一句正常的话。"}, {"text": "再来一句"}])
     assert rep.ok is True
     assert rep.punct_only == 0
+
+
+# ---------- 纠错批次失败进自检（2026-12-01 新增）----------
+#
+# `meta.text.fix.failed_batches` 这个字段一直存在，但**没有任何判据消费它**。
+# 任务 `20261201_080110_3da839` 的 `failed_batches=[28, 31]`，
+# 而 quality.ok / digest_quality.ok / 审计全绿 —— 静默降级。
+# 这是 MEMORY §1.8「并发改造掩盖失败率」的复发形态：字段有了、没人看。
+
+def test_fix_failed_batches_breaks_ok():
+    """纠错有批次失败 → 整体 ok 必须为 False，不能只看繁简/幻觉/标点。"""
+    rep = check_segments(
+        [{"text": "这是一句正常的话。"}],
+        fix_stats={"failed_batches": [28, 31], "changed": 507})
+    assert rep.fix_failed_batches == 2
+    assert rep.ok is False
+
+
+def test_fix_no_failed_batches_stays_ok():
+    """负向用例：失败批为空时不能误报（否则新判据变成「什么都报」）。"""
+    rep = check_segments(
+        [{"text": "这是一句正常的话。"}],
+        fix_stats={"failed_batches": [], "changed": 376})
+    assert rep.fix_failed_batches == 0
+    assert rep.ok is True
+
+
+def test_fix_stats_absent_keeps_backward_compat():
+    """不传 fix_stats（老调用点）→ 记 0，不能因此判失败。"""
+    rep = check_segments([{"text": "这是一句正常的话。"}])
+    assert rep.fix_failed_batches == 0
+    assert rep.ok is True
+
+
+def test_fix_failed_batches_in_to_meta():
+    """必须写进 meta，才能跨场次比对。"""
+    rep = check_segments(
+        [{"text": "正常"}], fix_stats={"failed_batches": [7]})
+    m = rep.to_meta()
+    assert m["fix_failed_batches"] == 1
+    assert m["ok"] is False
+
+
+def test_fix_failed_batches_appears_in_summary():
+    """summary 是人读的，必须能看出是哪一类缺陷。"""
+    rep = check_segments(
+        [{"text": "正常"}], fix_stats={"failed_batches": [1, 2]})
+    assert "纠错失败批次 2 个" in rep.summary()
+
+
+def test_fix_stats_malformed_does_not_crash():
+    """fix_stats 形态异常时不能抛异常 —— 自检本身不该让转写白跑。"""
+    rep = check_segments([{"text": "正常"}], fix_stats={"failed_batches": None})
+    assert rep.fix_failed_batches == 0

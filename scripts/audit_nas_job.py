@@ -233,6 +233,33 @@ def main(argv: list[str] | None = None) -> int:
     crows.append(line("transcript_complete", comp if comp is not None else None,
                       f"transcript_complete={comp}"))
 
+    # ---- 纠错批次失败（2026-12-01 新增）----
+    #
+    # `meta.text.fix.failed_batches` 一直存在，但**没有任何判据消费它**。
+    # 任务 `20261201_080110_3da839` 的 `failed_batches=[28, 31]`，
+    # 而审计 / quality.ok / digest_quality.ok 全绿 —— 这正是 MEMORY §1.8
+    # 「并发改造掩盖失败率」的复发：字段有了，没人看。
+    #
+    # 实际影响：批次 28 覆盖第 1081-1120 句，其中 12 句模型给了修正
+    # （词表扩写，如「白省（白云省实）」），整批退回 ASR 原文后
+    # 那 12 句的修正被丢弃。逐字稿仍然通顺，所以结构层完全看不出来。
+    #
+    # 判据：非空即不通过。失败批次是"静默降级"，不能打绿勾。
+    fix_stats = ((meta.get("text") or {}).get("fix") or {})
+    fb = fix_stats.get("failed_batches")
+    if fb is None:
+        crows.append(line("fix.failed_batches", None,
+                          "failed_batches=未取到（老产物没有该字段）"))
+    elif fb:
+        # 换算受影响句数：批次按 40 行切分（postprocess 默认 batch_size）
+        affected = len(fb) * 40
+        crows.append(line(
+            "fix.failed_batches", False,
+            f"纠错批次失败 {len(fb)} 个：{fb}（约 {affected} 句退回 ASR 原文，"
+            f"这批的修正已丢弃）"))
+    else:
+        crows.append(line("fix.failed_batches", True, "failed_batches=[]"))
+
     # 完整性：优先用 meta 自带的 tail_gap_seconds（服务端算的），
     # 退化时再用 done_seconds 自己算。两者都不存在才算「无法判定」。
     meta_gap = meta.get("tail_gap_seconds")
@@ -266,10 +293,22 @@ def main(argv: list[str] | None = None) -> int:
     # punct_only 也要计入，但历史遗留不算失败：
     # 过滤上线前的产物有纯标点句是当时的正常结果，不能拿新判据去否定它。
     _punct_ok = (punct in (0, None)) or not after_fix
-    content_ok = (qok is True and trad == 0 and hall == 0 and _punct_ok) \
+    # 纠错批次失败同样计入内容层。
+    #
+    # 这里踩过一次坑：`fix.failed_batches` 的 ❌ 已经打印出来了，
+    # 但结论汇总**没有读它** —— 因为 `content_ok` 是硬编码几个字段的布尔式，
+    # 新判据不进这一行就等于没加。表现是"❌ 打了，结论还是通过"。
+    # 判据与汇总必须同源，所以统一在这里判定。
+    _fix_ok = (not fb) if fb is not None else None
+    content_ok = (qok is True and trad == 0 and hall == 0 and _punct_ok
+                  and _fix_ok is not False) \
         if content_known else None
     print(f"  结构层: {'通过' if struct_ok else '未通过'}")
     print(f"  内容层: {'通过' if content_ok else ('未通过' if content_ok is False else '未取到数据')}")
+    # 退出码必须反映内容层：否则 CI / 定时任务只看退出码时会漏掉内容缺陷。
+    # 但「未取到数据」(None) 不算失败 —— 老产物缺字段不是新缺陷。
+    if content_ok is False:
+        return 1
     if not content_known:
         print("  ⚠ 结构层绿灯**不能**推断内容层正确 —— 需人工抽查 md 前 200 行确认无幻觉/繁体")
 

@@ -27,7 +27,7 @@ from typing import IO, Any, Callable
 import numpy as np
 import soundfile as sf
 
-from . import artifacts, lexicon, postprocess, retention
+from . import artifacts, lexicon, postprocess, retention, titling
 from .config import (
     DEFAULT_REASONING_EFFORT,
     DEFAULT_TEXT_MODEL,
@@ -140,26 +140,79 @@ def classify_stop_reason(rec: Any, exit_code: int | None = None) -> tuple[str, s
     return "stream_ended", "流已结束（ffmpeg 正常退出）"
 
 
+# 下播道别话术。用于区分「主播说完了才断」与「话说到一半被掐断」。
+#
+# 为什么需要这张表（2026-12-01 实测，推翻同日早先的实现）：
+# 旧判据是「断流前测到过声音（RMS > 阈值）→ 主播可能还在播」。但把 9 场
+# `stream_ended_404` 的**末句**逐条打出来看，**7 场是明确的下播道别**
+# （「再见」「不见不散」「今天就讲到这里」），只有 1 场是真的半句截断。
+# 主播说话时当然有声音，所以 RMS 判据在全部 9 场都成立 —— 旧实现会给
+# 7 场正常收工的场次都补一句「主播可能还在播，建议重新解析地址续录」。
+# 那不是「少说」，是**给出错误结论**，比不说更糟。
+#
+# 判据必须落在内容上，不能落在音量上。
+FAREWELL_MARKERS = (
+    "再见", "拜拜", "不见不散", "明天见", "改天", "下次",
+    "下播", "就到这里", "讲到这", "结束了", "到此结束",
+)
+
+
+def classify_stream_end(last_text: str) -> str:
+    """按**末句内容**判断这场是被掐断还是正常收工。
+
+    返回三态，不用布尔：
+      - `"farewell"` —— 末句是下播道别 → 正常收工，不需要任何提示
+      - `"truncated"` —— 有末句但不像道别 → 疑似被掐断
+      - `"unknown"`  —— 没有末句（没转写/空串）→ 判不了，不臆断
+
+    三态而不是布尔的理由同 `llm_state()`：把「正常」「异常」「不知道」
+    压成一个布尔，就必然有一个被错判成另一个。
+    """
+    text = (last_text or "").strip()
+    if not text:
+        return "unknown"
+    # 只看末句的尾部：主播常在道别后又补一句闲聊（「我又忘记上预购了」），
+    # 真正的收尾信号在最后 40 字内。
+    tail = text[-40:]
+    if any(m in tail for m in FAREWELL_MARKERS):
+        return "farewell"
+    return "truncated"
+
+
 def annotate_stream_loss(stop_code: str, stop_text: str,
-                         last_heard_rms: float, silence_threshold: float) -> str:
-    """断流收尾时，补一句「主播是不是还在讲」（DEBT-012）。
+                         last_heard_rms: float, silence_threshold: float,
+                         last_text: str = "") -> str:
+    """断流收尾时，补一句「这场是不是被掐断的」（DEBT-012）。
 
-    背景：实测 11-28~12-01 共 7 场，**4 场**以 `stream_ended_404` 结束，
-    而断流前最后一次静音采样的 RMS 是 0.0175-0.1029（阈值 0.002）——
-    说明主播还在说话，是**签名地址先失效**，不是正常下播。
-    光看 `stop_reason` 会把这两种情况混成同一句「直播已结束」。
+    ## 判据（2026-12-01 修正，见 `classify_stream_end` 的实测数据）
 
-    只在**真的测到过声音**时才加这句话：
-    `last_heard_rms` 为 0 表示从没采到样本（短场次/采样未触发），
-    此时不臆断，原样返回 —— 宁可少说，不要编一句看起来严谨的猜测。
+    1. `user_stop` / `silence_timeout` / `stream_ended` → **原样返回**。
+       用户主动停止是他自己判定「够了」，这类场次本来就没有下播话术，
+       不该被当成截断，也不该被追问「主播是不是还在播」。
+    2. `stream_ended_404` / `auth_expired_403`（服务端掐断）：
+       - 末句是道别 → 正常收工，不加提示
+       - 末句不像道别 → 补「末句不完整，疑似被掐断」
+       - 没有末句 → 退回 RMS 判据，但文案降级为「无法判断」，
+         只描述观察到的事实（测到过声音），不给行动建议。
+         宁可少说，不要编一句看起来严谨的猜测。
     """
     if stop_code not in ("stream_ended_404", "auth_expired_403"):
         return stop_text
+
+    verdict = classify_stream_end(last_text)
+    if verdict == "farewell":
+        return stop_text
+    if verdict == "truncated":
+        return (
+            f"{stop_text}；末句不完整（「{(last_text or '').strip()[-30:]}」），"
+            "疑似话没说完就被掐断 —— 建议回微信确认是否还在播"
+        )
+    # unknown：没有末句可判。只在真的测到过声音时描述这个事实。
     if last_heard_rms < silence_threshold:
         return stop_text
     return (
-        f"{stop_text}；断流前一刻仍有声音（RMS {last_heard_rms:.4f}），"
-        "主播可能还在播 —— 建议回微信确认，需要的话重新解析地址续录"
+        f"{stop_text}；断流前测到过声音（RMS {last_heard_rms:.4f}），"
+        "但本次没有可判断的末句，无法区分正常下播与中途断流"
     )
 
 
@@ -179,6 +232,40 @@ def _atomic_write_json(path: Path, data: Any) -> None:
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
     tmp.replace(path)
+
+
+def _attach_digest_quality(runner, job_id: str, doc: dict, json_p: Path,
+                           md_text: str, digest_stats: dict | None = None) -> dict:
+    """把 AI 要点的结构体检结果写进 `meta.digest_quality` 并落盘。
+
+    与 `meta.quality`（逐字稿自检）分工不同：那个看正文有没有繁简/幻觉，
+    这个看**总结有没有敷衍**（缺章节、长度比异常、数字回验不上）。
+
+    `digest_stats` 是 `meta.text.digest`（LLM 侧统计）。**必须传**：
+    不传的话自检就看不到截断信号，真截断也会打绿勾
+    （2026-12-01 在任务 `20261201_080110_3da839` 上实测）。
+
+    纯本地计算、毫秒级、只报告不改写 —— 失败了也不能影响产物，
+    所以整体包在 try 里：自检本身出错不该让一场两小时的转写白跑。
+    """
+    from . import digestcheck
+
+    try:
+        rep = digestcheck.check_digest(md_text, digest_stats=digest_stats)
+        meta = rep.to_meta()
+        doc.setdefault("meta", {})["digest_quality"] = meta
+        if json_p and Path(json_p).exists():
+            _atomic_write_json(Path(json_p), doc)
+        runner._append_log(job_id, rep.summary())
+        for _n in rep.unverified_numbers[:5]:
+            runner._append_log(job_id, f"  [数字待核] {_n}（逐字稿中未找到）")
+        return meta
+    except Exception as exc:  # noqa: BLE001
+        try:
+            runner._append_log(job_id, f"要点自检跳过：{str(exc)[:100]}")
+        except Exception:  # noqa: BLE001
+            pass
+        return {}
 
 
 @dataclass
@@ -945,6 +1032,9 @@ class NasJobRunner:
         silence_every = 3.0
         last_silence_check = 0.0
         last_status_log = 0.0
+        # 心跳日志单独计时，**不能**与 last_status_log 共用：
+        # 静音时 last_status_log 每 30 秒被刷新一次，心跳的 300 秒永远凑不满。
+        last_heartbeat_log = 0.0
         last_grow_log = 0.0
         # 静音分析进度（秒）。用绝对位置而不是"上次读到的块"，
         # 这样无论 ffmpeg 的写盘节奏怎么变，都不会漏块或重算。
@@ -952,6 +1042,11 @@ class NasJobRunner:
         # 最后一次采样测到的 RMS。断流收尾时用它判断「主播是不是还在讲」
         # （DEBT-012）。0.0 表示从没采到过样本，此时不做任何推断。
         last_heard_rms = 0.0
+        # 录制结束时**还没有逐字稿**（转写要等录制收工后才开始），
+        # 所以这里拿不到末句。留空 → classify_stream_end 返回 "unknown"，
+        # 只描述「测到过声音」的事实，不臆断成「主播还在播」。
+        # 真正的末句判据在转写完成后由 `_recheck_stream_end()` 补做。
+        last_text = ""
         _t0 = time.time()
 
         while not self._shutdown_event.is_set() and rec.running:
@@ -1023,19 +1118,36 @@ class NasJobRunner:
                             stop_code, stop_text = "silence_timeout", verdict.reason
                             self._append_log(job_id, f"自动停止：{verdict.reason}")
                             break
-                    elif (now - last_status_log) >= 300:
-                        # 每 5 分钟报一次"分析到哪了"，便于确认没僵死。
-                        # 不再输出"文件已停止增长，等待看门狗收尾"——那句话
-                        # 是假的（文件其实一直在长），只会掩盖真问题。
-                        last_status_log = now
-                        self._append_log(
-                            job_id,
-                            f"静音监测正常（已分析 {analyzed_until:.0f}s，"
-                            f"{size / 1048576:.1f} MB）",
-                        )
+
                 # audio.size == 0 表示这一轮还没写新块，直接等下一轮。
                 # 不算异常、也不推进 analyzed_until —— 否则会跳着漏音频。
 
+            # ---- 心跳日志（放在循环层，不在静音分支里）----
+            #
+            # 2026-12-01 实测的缺陷：这行原来挂在静音检测的 `elif` 上，
+            # 而 `if verdict.checked` 在**有声音时恒为真**，于是 `elif`
+            # 是死代码 —— 只要直播有人说话，5 分钟心跳永远不输出。
+            #
+            # 实机证据：任务 `20261201_210433_aadcef` 录到 1302 秒，
+            # `logs` 只有 3 条（全是启动时的）；11-30 那场录了 8913 秒，
+            # 全程没有一条「静音监测正常」。界面看起来完全停滞，
+            # 人无法判断到底是在正常录还是卡死。
+            #
+            # 三个修正：
+            # 1. 提到循环层，不再依赖 `verdict.checked` 的真假；
+            # 2. 放在 `if size > 44` 之外 —— ffmpeg 卡住不写盘时
+            #    恰恰最需要这条日志（"文件不再增长"才是要报警的状态）；
+            # 3. 用**独立**的 `last_heartbeat_log` 计时。共用
+            #    `last_status_log` 会让静音日志把心跳挤掉（静音时
+            #    每 30 秒就刷新一次它，心跳的 300 秒永远凑不满）。
+            if (now - last_heartbeat_log) >= 300:
+                last_heartbeat_log = now
+                self._append_log(
+                    job_id,
+                    f"录制进行中（已分析 {analyzed_until:.0f}s，"
+                    f"{size / 1048576:.1f} MB，"
+                    f"RMS {last_heard_rms:.4f}）",
+                )
 
             time.sleep(1.0)
 
@@ -1048,14 +1160,25 @@ class NasJobRunner:
             stop_code, stop_text = "service_restart", "服务正在关闭，录制中断"
         if not stop_code:
             stop_code, stop_text = classify_stop_reason(rec, rec.exit_code)
-        # 断流收工时补一句「主播是否还在讲」（DEBT-012），判据见该函数注释。
+        # 断流收工时补一句「这场是不是被掐断的」（DEBT-012），
+        # 判据见 `classify_stream_end` / `annotate_stream_loss` 的注释。
+        #
         # 阈值必须从 self._settings 取：`silence_rms_threshold` 是 NasSettings
         # 的字段，NasJobRunner 上并没有这个属性（写错会抛 AttributeError，
         # 被看门狗线程吞掉 → 录制收尾逻辑整段不执行）。
+        #
+        # 末句内容取自**上一次已落盘的转写**（若有）。断流收尾时通常还没开始
+        # 转写，此时 last_text 为空 → 返回 "unknown" → 只描述「测到过声音」
+        # 这个事实，不臆断成「主播还在播」。
         stop_text = annotate_stream_loss(
             stop_code, stop_text, last_heard_rms,
-            self._settings.silence_rms_threshold)
+            self._settings.silence_rms_threshold, last_text)
         truncated = stop_code not in COMPLETE_STOP_REASONS
+
+        # 末句判据要落到内容上才有意义，但录制刚结束时还没有逐字稿。
+        # 把「等转写完成后再判一次」记进 job，供后续 repostprocess 复查：
+        # 这样主动停止的场次不会被追问，被掐断的场次也不会漏。
+        end_verdict = classify_stream_end(last_text)
 
         # 必须持久化：容器重启/进程崩溃后要能知道"这场是静音收工还是异常中断"，
         # 否则事后完全无法归因（persist=False 只写内存，重启即丢，实测复现）。
@@ -1396,7 +1519,8 @@ class NasJobRunner:
         #
         # 和 `meta.text` 是同一个模式：功能实现了一条路径，另一条漏了。
         # 所以两条路径的 extra_meta 必须保持同构。
-        q = artifacts.check_segments(sess.segments)
+        q = artifacts.check_segments(
+            sess.segments, fix_stats=(text_stats or {}).get("fix"))
 
         doc = sess.close(
             extra_meta={
@@ -1419,14 +1543,23 @@ class NasJobRunner:
             for _s in _samples:
                 self._append_log(job_id, f"  [{_kind}] {_s[:60]}")
 
+        # 要点重排到文件最前面。
+        #
+        # 旧写法是把总结 `+=` 追加到文末，于是「想看一眼结论」要先滚过
+        # 4 万~8 万字逐字稿（实测最长一场总结位于文件 93% 处）。
+        # 这里改成用 mdview 重排整份文件，**可重入**：即使这段逻辑跑两次
+        # 也不会像旧的追加写法那样出现两份总结。
         if getattr(sess, "_digest_text", ""):
-            sess.md_path.write_text(
-                sess.md_path.read_text(encoding="utf-8")
-                + "\n\n---\n\n# AI 整理要点\n\n"
-                + sess._digest_text
-                + "\n",
-                encoding="utf-8",
-            )
+            from . import mdview as _mdview
+
+            _old = sess.md_path.read_text(encoding="utf-8")
+            _body, _ = _mdview.split_md(_old)
+            _new_md = _mdview.compose_md(_body, sess._digest_text)
+            sess.md_path.write_text(_new_md, encoding="utf-8")
+            # 与 repostprocess 路径同构：只报告，不改写产物内容。
+            _attach_digest_quality(
+                self, job_id, doc, sess.json_path, _new_md,
+                digest_stats=(text_stats or {}).get("digest"))
 
         dropped_source = False
         if not keep_audio and wav_path.exists():
@@ -1449,8 +1582,58 @@ class NasJobRunner:
             error="",
         )
         self._maybe_auto_title(job_id, getattr(sess, "_digest_text", "") or sess.segments)
+        # 转写完成后才知道末句内容 —— 此时补判一次「这场是不是被掐断的」。
+        # 录制收尾时没有逐字稿，只能给 "unknown"；真正的判据在这里。
+        self._recheck_stream_end(job_id, sess.segments)
         self._update_job(job_id, status="completed", progress_pct=100.0)
         self._append_log(job_id, f"全部完成：{sess.md_path.name}（{len(doc['segments'])} 句）")
+
+    def _recheck_stream_end(self, job_id: str, segments: list[dict] | None) -> str:
+        """转写完成后，用**真实末句**复查这场是被掐断还是正常收工。
+
+        ## 为什么必须在转写之后再做一次
+
+        录制收尾时逐字稿还不存在，`annotate_stream_loss` 只能给 "unknown"。
+        真正能判断的只有末句内容 —— 而末句要等 ASR 跑完才有。
+
+        实测 9 场 `stream_ended_404`：7 场末句是明确下播道别（「再见」
+        「不见不散」「今天就讲到这里」），2 场是真的半句截断。
+        在录制收尾阶段区分不了这两种，硬判就必然误报。
+
+        ## 主动停止的场次
+
+        `user_stop` 是用户自己判定「够了」，这类场次本来就没有下播话术
+        （King 2026-12-01 明确指出）。所以：
+          - 不改 `stop_reason`
+          - 不补任何「主播可能还在播」的提示
+        只把末句判据结果记进 `end_verdict`，供事后统计，不打扰人。
+        """
+        segs = segments or []
+        last_text = str(segs[-1].get("text") or "") if segs else ""
+        verdict = classify_stream_end(last_text)
+
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if not job:
+                return verdict
+            stop_code = str(job.get("stop_reason") or "")
+            # 主动停止：记录判据但不改文案（用户已经明确表示不需要这场）。
+            if stop_code == "user_stop":
+                job["end_verdict"] = "user_stopped"
+                return "user_stopped"
+            # 正常收工（静音判停 / ffmpeg 正常退出）不需要判。
+            if stop_code and stop_code not in (
+                    "stream_ended_404", "auth_expired_403"):
+                return verdict
+
+        self._update_job(job_id, end_verdict=verdict, persist=True)
+        if verdict == "truncated":
+            self._append_log(
+                job_id,
+                f"末句不完整（「{last_text[-30:]}」），疑似话没说完就被掐断")
+        elif verdict == "farewell":
+            self._append_log(job_id, f"末句是下播道别（「{last_text[-20:]}」），属正常收工")
+        return verdict
 
     def _run_llm_postprocess(self, job_id: str, sess: Session, title: str,
                              stats_out: dict[str, Any] | None = None) -> tuple[int, str]:
@@ -1610,7 +1793,8 @@ class NasJobRunner:
         # 产物自检：行数守恒 / 失败批 0 / 三份产物齐全，产物仍可能是坏的。
         # 2026-11-26 复盘发现某场终稿 574 句繁体、另两场幻觉句混进正文，
         # 旧验收一条都查不出来。纯本地计算，毫秒级，只报告不改写。
-        q = artifacts.check_segments(tmp.segments)
+        q = artifacts.check_segments(
+            tmp.segments, fix_stats=(text_stats or {}).get("fix"))
         doc["meta"]["quality"] = q.to_meta()
         _atomic_write_json(json_p, doc)
         self._append_log(job_id, q.summary())
@@ -1620,6 +1804,8 @@ class NasJobRunner:
 
         md_p = Path(job.get("md_path") or "")
         if md_p.exists():
+            from . import mdview as _mdview
+
             groups = render.group_segments(tmp.segments)
             body = render.render_paragraphs(tmp.segments)
             dur_s = _ts(float(doc.get("duration_seconds") or 0))
@@ -1629,13 +1815,16 @@ class NasJobRunner:
                 f"- 时长：{dur_s}\n"
                 f"- 句数：{len(tmp.segments)}\n"
                 f"- 段落：{len(groups)}\n"
-                f"- 音频文件：`{doc.get('audio_file', '')}`\n\n"
-                f"---\n\n"
+                f"- 音频文件：`{doc.get('audio_file', '')}`\n"
             )
-            full_md = header + body + "\n"
-            if tmp._digest_text:
-                full_md += "\n---\n\n# AI 整理要点\n\n" + tmp._digest_text + "\n"
+            # 总结排在前面（与首次转写路径同构），见 mdview.compose_md 的说明。
+            # 两条路径必须保持同构 —— 上一轮就是因为只改了一条，
+            # 首次转写缺 quality，这一轮是 repostprocess 缺 md 重排。
+            full_md = _mdview.compose_md(body, tmp._digest_text, header=header)
             md_p.write_text(full_md, encoding="utf-8")
+            _attach_digest_quality(
+                self, job_id, doc, json_p, full_md,
+                digest_stats=(text_stats or {}).get("digest"))
 
         self._maybe_auto_title(job_id, tmp._digest_text or tmp.segments)
         return self._update_job(
@@ -1654,8 +1843,21 @@ class NasJobRunner:
         new_title: str,
         *,
         auto_named: bool | None = None,
+        lock: bool | None = None,
+        respect_lock: bool = False,
     ) -> dict[str, Any]:
-        """更新任务名称，并同步更新磁盘上的 .md 标题行与 .json 元数据。"""
+        """更新任务名称，并同步更新磁盘上的 .md 标题行与 .json 元数据。
+
+        ## 锁定语义（2026-12-01）
+
+        - 人工改名（`auto_named=False`，默认）→ 自动置 `title_locked=True`，
+          之后自动命名不会覆盖它。
+        - 自动命名（`auto_named=True`）→ 不改变锁定状态；传 `respect_lock=True`
+          时若已被锁定则直接返回，不改名。
+        - `lock` 显式传入时以它为准（用于「解锁」或强制加锁）。
+
+        `source_name` 只在**第一次**改名时记录，保存最初的录入名，便于溯源。
+        """
         clean = " ".join((new_title or "").split())[:120].strip()
         if not clean:
             raise ValueError("任务名称不能为空")
@@ -1664,11 +1866,23 @@ class NasJobRunner:
             job = self._jobs.get(job_id)
             if not job:
                 raise KeyError(f"任务不存在: {job_id}")
+            if respect_lock and job.get("title_locked"):
+                return self.get_job(job_id) or {}
+            # 留底：第一次改名前的值
+            if not job.get("source_name"):
+                job["source_name"] = str(job.get("title") or "")
             job["title"] = clean
             if auto_named is not None:
                 job["auto_named"] = bool(auto_named)
             else:
                 job["auto_named"] = False
+            # 锁定状态
+            if lock is not None:
+                job["title_locked"] = bool(lock)
+            elif auto_named:
+                pass                      # 自动命名不改锁定状态
+            else:
+                job["title_locked"] = True  # 人工改名 → 默认锁定
             job["updated_at"] = time.time()
             md_raw = str(job.get("md_path") or "")
             json_raw = str(job.get("json_path") or "")
@@ -1678,11 +1892,15 @@ class NasJobRunner:
         if md_p and md_p.exists():
             try:
                 text = md_p.read_text(encoding="utf-8")
+                # 不能只看 `lines[0]`：mdview.compose_md 把 AI 要点排在文件
+                # 最前面，首行已不是逐字稿标题。这里按标题行定位，两种布局都改得对。
                 lines = text.splitlines(keepends=True)
-                if lines and lines[0].startswith("# 微信直播逐字稿"):
-                    eol = "\n" if lines[0].endswith("\n") else ""
-                    lines[0] = f"# 微信直播逐字稿（{clean}）{eol}"
-                    md_p.write_text("".join(lines), encoding="utf-8")
+                for _i, _line in enumerate(lines):
+                    if _line.startswith("# 微信直播逐字稿"):
+                        eol = "\n" if _line.endswith("\n") else ""
+                        lines[_i] = f"# 微信直播逐字稿（{clean}）{eol}"
+                        md_p.write_text("".join(lines), encoding="utf-8")
+                        break
             except OSError:
                 pass
 
@@ -1699,7 +1917,20 @@ class NasJobRunner:
         return self.get_job(job_id) or {}
 
     def _maybe_auto_title(self, job_id: str, source: str | list[dict]) -> str:
-        """若当前标题仍是时间/ID 占位名，且启用了自动命名与 LLM，则自动提炼标题。"""
+        """按「日期 + 频道 + 简要内容」自动命名，并保住人工改名。
+
+        ## 与旧实现的三个差别（2026-12-01）
+
+        1. **判据从「是不是占位名」改成「有没有日期」。**
+           旧实现只在 `is_placeholder_title()` 为真时才命名，而真实标题
+           （「粤知升初」「私家探校」）都不匹配占位模式，于是 29 个真实任务
+           **一次都没被自动命名过**（`auto_named` 全为 None）。
+           King 要的是「前面带日期」，所以判据应该是"缺日期就补"。
+        2. **日期取自 `created_at`**，不是当前时间 —— 事后补跑时
+           「今天」跟「那场直播是哪天」是两回事。
+        3. **`title_locked` 保护人工改名**，否则用户精心起的名字
+           会在下次重跑 postprocess 时被冲掉。
+        """
         with self._lock:
             job = self._jobs.get(job_id)
             if not job:
@@ -1709,25 +1940,150 @@ class NasJobRunner:
             if not self._settings.enable_llm or not self._settings.llm_endpoint.strip():
                 return ""
             cur_title = str(job.get("title") or "")
-            if not is_placeholder_title(cur_title):
+            locked = bool(job.get("title_locked"))
+            created = job.get("created_at")
+            # 已经带日期的不再重复命名（除非它还是纯占位名）
+            if titling.has_date(cur_title) and not is_placeholder_title(cur_title):
                 return ""
             model = self._settings.llm_model.strip() or DEFAULT_TEXT_MODEL
             endpoint = self._settings.llm_endpoint.strip()
             api_key = self._settings.llm_api_key.strip()
             effort = self._settings.llm_reasoning_effort
 
-        suggested = postprocess.suggest_title(
+        if not titling.needs_retitle(cur_title, locked=locked):
+            return ""
+
+        parts = postprocess.suggest_title_parts(
             source,
             model=model,
             endpoint=endpoint,
             api_key=api_key,
             reasoning_effort=effort,
         )
+        if not parts:
+            return ""
+
+        # 频道：优先用模型识别出的；识别不出时，若原标题是人工起的名字，
+        # 那个名字本身就是频道线索（King 一直用「老胡侃升学」这种写法）。
+        channel = parts.get("channel", "")
+        if not channel and cur_title and not is_placeholder_title(cur_title):
+            channel = titling.parse_title(cur_title).get("channel", "") or cur_title
+        topic = parts.get("topic", "")
+
+        suggested = titling.build_title(
+            titling.job_date(created), channel, topic)
         if not suggested or suggested == cur_title:
             return ""
-        self.rename_job(job_id, suggested, auto_named=True)
-        self._append_log(job_id, f"AI 自动识别直播名称：{suggested}")
+        # respect_lock=True：从加锁到实际改名的这段窗口里，
+        # 用户可能刚好手动改过一次名，不能把那次改动冲掉。
+        self.rename_job(job_id, suggested, auto_named=True, respect_lock=True)
+        self._append_log(job_id, f"AI 自动命名：{suggested}")
         return suggested
+
+    def retitle_jobs(
+        self,
+        job_ids: list[str] | None = None,
+        *,
+        dry_run: bool = True,
+        use_llm: bool = True,
+    ) -> list[dict[str, Any]]:
+        """批量把历史任务标题修整成「日期 频道 - 主题」。
+
+        ## 为什么默认 dry_run
+
+        这是批量改写 29 个任务名称的操作，属于**破坏性且不可撤销**
+        （`source_name` 只留一份，多次覆盖后原始名就丢了）。
+        按 MEMORY 的约定，破坏性操作默认必须是"不做事"。
+
+        ## 跳过规则
+
+        - `title_locked=True` → 跳过（人工改过的名字不动）
+        - 已经带标准日期 → 跳过（不重复改）
+        - 没有逐字稿且 `use_llm=True` → 只用原标题拆出频道，补日期，不调 LLM
+
+        返回每个任务的 `{id, before, after, action, reason}` 对照表。
+        """
+        with self._lock:
+            ids = list(job_ids) if job_ids else list(self._jobs.keys())
+            snapshot = []
+            for jid in ids:
+                job = self._jobs.get(jid)
+                if not job:
+                    continue
+                snapshot.append({
+                    "id": jid,
+                    "title": str(job.get("title") or ""),
+                    "locked": bool(job.get("title_locked")),
+                    "created_at": job.get("created_at"),
+                    "md_path": str(job.get("md_path") or ""),
+                    "json_path": str(job.get("json_path") or ""),
+                })
+            model = self._settings.llm_model.strip() or DEFAULT_TEXT_MODEL
+            endpoint = self._settings.llm_endpoint.strip()
+            api_key = self._settings.llm_api_key.strip()
+            effort = self._settings.llm_reasoning_effort
+            llm_on = bool(use_llm and self._settings.enable_llm and endpoint)
+
+        out: list[dict[str, Any]] = []
+        for item in snapshot:
+            jid, before = item["id"], item["title"]
+            row = {"id": jid, "before": before, "after": before,
+                   "action": "skip", "reason": ""}
+
+            if item["locked"]:
+                row["reason"] = "已锁定（人工改名），不动"
+                out.append(row)
+                continue
+            if titling.has_date(before):
+                row["reason"] = "已带日期，不动"
+                out.append(row)
+                continue
+
+            # 拆出原标题里的频道/主题。历史标题多为「频道 - 主题」或裸主题。
+            parsed = titling.parse_title(before)
+            channel = parsed["channel"]
+            topic = parsed["topic"]
+
+            # 有逐字稿且启用了 LLM → 用内容重新提炼（比裸标题准）
+            if llm_on and item["md_path"]:
+                src = ""
+                md_p = Path(item["md_path"])
+                if md_p.is_file():
+                    try:
+                        md_text = md_p.read_text(encoding="utf-8")
+                        marker = "# AI 整理要点"
+                        src = (md_text.split(marker, 1)[1].strip()
+                               if marker in md_text else md_text)
+                    except OSError:
+                        src = ""
+                if src and len(src) >= 20:
+                    parts = postprocess.suggest_title_parts(
+                        src, model=model, endpoint=endpoint,
+                        api_key=api_key, reasoning_effort=effort)
+                    if parts.get("topic"):
+                        topic = parts["topic"]
+                        channel = parts.get("channel") or channel
+                    row["reason"] = "LLM 重新提炼"
+            if not row["reason"]:
+                row["reason"] = "补日期（沿用原标题）"
+
+            after = titling.build_title(
+                titling.job_date(item["created_at"]), channel, topic)
+            if not after or after == before:
+                row["reason"] = "无法生成更好的标题"
+                out.append(row)
+                continue
+
+            row["after"] = after
+            row["action"] = "would-rename" if dry_run else "renamed"
+            out.append(row)
+            if not dry_run:
+                try:
+                    self.rename_job(jid, after, auto_named=True)
+                except (KeyError, ValueError) as exc:
+                    row["action"] = "failed"
+                    row["reason"] = str(exc)[:80]
+        return out
 
     def auto_title_job(self, job_id: str) -> dict[str, Any]:
         """手动触发：根据已完成任务的 AI 要点或逐字稿，用 LLM 识别并命名。"""

@@ -43,6 +43,21 @@ class RenameJobReq(BaseModel):
     title: str
 
 
+class TitleLockReq(BaseModel):
+    """锁定/解锁标题。`title` 为空时沿用当前标题，只改锁定状态。"""
+
+    locked: bool = True
+    title: str = ""
+
+
+class RetitleReq(BaseModel):
+    """批量修整标题。默认 dry_run —— 批量改名不可撤销，先看对照表。"""
+
+    ids: list[str] | None = None
+    dry_run: bool = True
+    use_llm: bool = True
+
+
 class SettingsUpdateReq(BaseModel):
     local_threads: int | None = None
     use_lexicon: bool | None = None
@@ -2094,6 +2109,34 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(e))
         except RuntimeError as e:
             raise HTTPException(status_code=502, detail=str(e))
+
+    @app.post("/api/jobs/{job_id}/title-lock")
+    def api_title_lock(job_id: str, req: TitleLockReq):
+        """锁定/解锁标题。锁定后自动命名不再覆盖它。"""
+        try:
+            return job_runner.rename_job(
+                job_id, req.title or (job_runner.get_job(job_id) or {}).get("title", ""),
+                auto_named=False, lock=req.locked, respect_lock=False)
+        except KeyError as e:
+            raise HTTPException(status_code=404, detail=str(e))
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+
+    @app.post("/api/jobs/retitle")
+    def api_retitle_jobs(req: RetitleReq):
+        """批量把历史标题修整成「日期 频道 - 主题」。
+
+        **默认 dry_run=True**：批量改名是破坏性操作，
+        必须先看清对照表再决定是否落盘。
+        """
+        try:
+            rows = job_runner.retitle_jobs(
+                req.ids, dry_run=req.dry_run, use_llm=req.use_llm)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        changed = sum(1 for r in rows if r["action"] in ("would-rename", "renamed"))
+        return {"dry_run": req.dry_run, "total": len(rows),
+                "changed": changed, "rows": rows}
 
     @app.get("/api/jobs/{job_id}/transcript")
     def api_transcript(job_id: str):
