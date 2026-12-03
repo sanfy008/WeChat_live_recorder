@@ -36,6 +36,11 @@ def _md(digest: str) -> str:
     return f"# AI 整理要点\n\n{digest}\n\n---\n\n{BODY}"
 
 
+def _md_with_body(digest: str, body: str) -> str:
+    """用指定逐字稿拼产物，避免误带模块级 BODY。"""
+    return f"# AI 整理要点\n\n{digest}\n\n---\n\n{body}"
+
+
 def test_healthy_digest_passes():
     rep = digestcheck.check_digest(_md(GOOD_DIGEST))
     assert rep.ok is True
@@ -210,3 +215,200 @@ def test_truncation_mentioned_in_summary():
         _COMPLETE_DIGEST + _BODY,
         digest_stats={"ok": False, "failed_chunks": ["x"]})
     assert "疑似误报" in rep.summary()
+
+
+# ---------------- 数字归一化（2026-12-03 新增）----------------
+#
+# 真实误报（2026-12-02 私家探校）：逐字稿写「27年」「26年」，
+# 摘要归一成「2027」「2026」；旧检查器只做字面子串比较，直接判未验证。
+# 判据必须是「归一后能找到」，不是「字面相等」。
+
+
+def test_number_candidates_expands_year_both_ways():
+    """4 位年份 → 2 位写法；2 位年份上下文 → 4 位写法。"""
+    assert "2027" in digestcheck._number_candidates("2027")
+    assert "27年" in digestcheck._number_candidates("2027")
+    assert "27届" in digestcheck._number_candidates("2027")
+
+    reverse = digestcheck._number_candidates("27", year_context=True)
+    assert "2027" in reverse
+    assert "2027年" in reverse
+    assert "27年" in reverse
+
+
+def test_number_candidates_does_not_treat_every_two_digit_as_year():
+    """负向：`12分` 里的 12 不能被展开成 2012。"""
+    assert digestcheck._number_candidates("12", year_context=False) == ["12"]
+    assert "2012" not in digestcheck._number_candidates("12", year_context=False)
+
+
+def test_normalize_number_literal_strips_units_and_percent():
+    assert digestcheck._normalize_number_literal("700分") == "700"
+    assert digestcheck._normalize_number_literal("85%") == "85"
+    assert digestcheck._normalize_number_literal("12人") == "12"
+    assert digestcheck._normalize_number_literal("无") == ""
+
+
+def test_year_normalization_removes_false_positive():
+    """摘要 2027 / 2026，逐字稿 27年 / 26年 → 不该报未验证。"""
+    body = ("# 微信直播逐字稿\n\n"
+            "**[00:00-00:30]** 27年的家长要看第二梯度线。\n\n"
+            "**[00:30-01:00]** 26年的门槛线是627，27年不变。\n")
+    digest = _complete_digest(
+        "- **报考**：2027届最好有第二梯度线；2026年门槛627分，2027年不变。")
+    rep = digestcheck.check_digest(_md_with_body(digest, body))
+    assert "2027" not in rep.unverified_numbers
+    assert "2026" not in rep.unverified_numbers
+
+
+def test_year_reverse_normalization():
+    """反向：摘要写「27年」，逐字稿写「2027年」/「2027届」，也要能匹配。"""
+    body = ("# 微信直播逐字稿\n\n"
+            "**[00:00-00:30]** 2027年招一年级新生，2027届家长注意。\n")
+    digest = _complete_digest("- **招生**：27年招一年级新生，27届家长注意。")
+    rep = digestcheck.check_digest(_md_with_body(digest, body))
+    assert "27" not in rep.unverified_numbers
+
+
+def test_year_normalization_still_reports_wrong_year():
+    """判别力：归一不是「什么都放过」—— 2028 在逐字稿里没有，必须报。"""
+    body = "# 微信直播逐字稿\n\n**[00:00-00:30]** 27年的家长注意。\n"
+    digest = _complete_digest("- **报考**：2028届最好有第二梯度线。")
+    rep = digestcheck.check_digest(_md_with_body(digest, body))
+    assert "2028" in rep.unverified_numbers
+
+
+def test_unit_and_percent_normalization():
+    """摘要带单位/百分号，逐字稿只有裸数字 → 视为同一数字。"""
+    body = "# 微信直播逐字稿\n\n**[00:00-00:30]** 录取线700，特控率85，共12人达到。\n"
+    digest = _complete_digest(
+        "- **分数**：录取线700分，特控率85%，共12人达到。\n"
+        "- **人数**：12人。\n")
+    rep = digestcheck.check_digest(_md_with_body(digest, body))
+    assert "700" not in rep.unverified_numbers
+    assert "85" not in rep.unverified_numbers
+    assert "12" not in rep.unverified_numbers
+
+
+def test_unit_normalization_still_reports_wrong_number():
+    """判别力：700分 只能匹配 700，不能匹配 600。"""
+    body = "# 微信直播逐字稿\n\n**[00:00-00:30]** 录取线600。\n"
+    digest = _complete_digest("- **分数**：录取线700分。")
+    rep = digestcheck.check_digest(_md_with_body(digest, body))
+    assert "700" in rep.unverified_numbers
+
+
+# ---------------- 跨段拼接（2026-12-03 新增）----------------
+#
+# 真实缺陷（2026-12-02 私家探校）：逐字稿上一段以「一梯度上700。」结束，
+# 下一段以「12分以上…」开头，摘要生成了原文不存在的「700.12」。
+# 普通未验证数字只提示；拼接数字物理上不存在于原文，必须进 ok 汇总。
+
+
+def _stitch_body() -> str:
+    pad = "这是一段用于拉长逐字稿的普通口语内容。" * 120
+    return (
+        "# 微信直播逐字稿\n\n"
+        "- 会话 ID：`20261202_210246_nas_low`\n"
+        "- 时长：00:15:21\n\n"
+        "---\n\n"
+        "**[14:22-15:00]** 27年的家长注意，还有个家长问给你说一梯度上700。\n\n"
+        "**[15:00-15:21]** 12分以上能进天中的创新书院班是吧，我不知道哈。\n\n"
+        f"{pad}\n"
+    )
+
+
+def test_paragraph_join_forms_finds_real_boundary():
+    forms = digestcheck._paragraph_join_forms(_stitch_body())
+    assert "700.12" in forms
+    assert "70012" in forms
+
+
+def test_stitched_number_detected_and_fails_ok():
+    digest = _complete_digest(
+        "- **报考**：2027届参考；家长提「一梯度上700.12分以上能进创新书院班」。")
+    rep = digestcheck.check_digest(_md_with_body(digest, _stitch_body()))
+    assert rep.stitched_numbers == ["700.12"]
+    assert "700.12" in rep.unverified_numbers
+    assert rep.ok is False, "拼接数字必须进 ok 汇总，不能只当提示"
+    assert "跨段拼接" in rep.summary()
+
+
+def test_stitched_detection_does_not_flag_the_two_source_numbers():
+    """负向：700 和 12 各自都真实存在于逐字稿，不能被当成拼接数字。"""
+    digest = _complete_digest(
+        "- **报考**：2027届参考；一梯度上700分、12分以上都要看清楚。")
+    rep = digestcheck.check_digest(_md_with_body(digest, _stitch_body()))
+    assert rep.stitched_numbers == []
+    assert rep.ok is True
+
+
+def test_stitched_detection_not_triggered_by_normal_paragraphs():
+    """负向：正常段落边界不能制造假阳性。"""
+    body = (
+        "# 微信直播逐字稿\n\n"
+        "**[00:00-00:30]** 录取线700。\n\n"
+        "**[00:30-01:00]** 12月还有一场直播。\n"
+    )
+    digest = _complete_digest("- **分数**：录取线700分；12月有直播。")
+    rep = digestcheck.check_digest(_md_with_body(digest, body))
+    assert rep.stitched_numbers == []
+    assert rep.ok is True
+
+
+def test_stitched_meta_is_flat_and_counted():
+    digest = _complete_digest(
+        "- **报考**：2027届参考；一梯度上700.12分以上。")
+    rep = digestcheck.check_digest(_md_with_body(digest, _stitch_body()))
+    meta = rep.to_meta()
+    assert meta["stitched_numbers"] == 1
+    assert all(isinstance(v, (bool, int, float)) for v in meta.values())
+
+
+# ---------------- 真实调用路径（MEMORY §1.20）----------------
+#
+# 纯函数全绿不代表调用点正确：`to_meta()` 漏字段、`_attach_digest_quality`
+# 写错属性，pytest 都只会吐一条 warning。这里必须走一遍 NAS 真实调用点。
+
+
+def test_attach_digest_quality_real_call_path(tmp_path):
+    """走 nas_runner._attach_digest_quality：meta 落盘且日志可见。"""
+    from wxlive import nas_runner
+
+    digest = _complete_digest(
+        "- **报考**：2027届参考；一梯度上700.12分以上。")
+    md = _md_with_body(digest, _stitch_body())
+    json_p = tmp_path / "job.json"
+    json_p.write_text("{}", encoding="utf-8")
+
+    class _Runner:
+        def __init__(self):
+            self.logs: list[tuple[str, str]] = []
+
+        def _append_log(self, job_id, msg):
+            self.logs.append((job_id, msg))
+
+    doc: dict = {}
+    runner = _Runner()
+    meta = nas_runner._attach_digest_quality(
+        runner, "j1", doc, json_p, md, digest_stats=None)
+
+    assert meta["stitched_numbers"] == 1
+    assert meta["ok"] is False
+    assert doc["meta"]["digest_quality"]["stitched_numbers"] == 1
+    assert any("跨段拼接" in msg for _, msg in runner.logs)
+
+
+def _complete_digest(topic: str) -> str:
+    """五章节齐全的摘要，避免「缺章节」掩盖数字判据的效果。"""
+    return (
+        "## 一句话概括\n本场讲天河中学的名额分配与报考建议。\n\n"
+        f"## 主要话题\n{topic}\n\n"
+        "## 提到的学校与评价\n"
+        + "- 天河中学 — 名额分配门槛627分，2026年第三批676分。\n" * 3
+        + "\n## 可执行建议\n"
+        + "- 先看第二梯度线，再看名额分配控制线627分。\n" * 3
+        + "\n## 需要存疑的点\n"
+        + "- 627分为直播口述，需以官方文件为准。\n" * 3
+    )
+

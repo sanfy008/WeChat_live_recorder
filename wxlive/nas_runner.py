@@ -259,6 +259,9 @@ def _attach_digest_quality(runner, job_id: str, doc: dict, json_p: Path,
         runner._append_log(job_id, rep.summary())
         for _n in rep.unverified_numbers[:5]:
             runner._append_log(job_id, f"  [数字待核] {_n}（逐字稿中未找到）")
+        for _n in rep.stitched_numbers[:5]:
+            runner._append_log(
+                job_id, f"  [跨段拼接] {_n}（相邻段落首尾数字拼成，原文不存在）")
         return meta
     except Exception as exc:  # noqa: BLE001
         try:

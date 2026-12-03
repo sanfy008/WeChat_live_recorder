@@ -71,6 +71,147 @@ MIN_BODY_CHARS = 5000
 
 _NUM_RE = re.compile(r"\d+(?:\.\d+)?")
 
+# 年份后缀：逐字稿里的 `27年` / `27届` / `27级` 都指 2027。
+_YEAR_SUFFIXES = ("年", "届", "级")
+_YEAR4_RE = re.compile(r"^20\d{2}$")
+
+# 段落切分与首尾数字。逐字稿段落之间用空行分隔；每段开头的
+# `**[mm:ss-mm:ss]**` 时间戳必须在取「段首数字」前剥掉，
+# 否则每段都会以 `15`、`22` 这类时间戳数字开头，制造大量假边界。
+_PARA_SPLIT_RE = re.compile(r"\n\s*\n")
+_LEAD_TS_RE = re.compile(r"^\s*(?:\*\*\[[^\]]+\]\*\*|\[[^\]]+\])\s*")
+_TRAILING_NUM_RE = re.compile(r"(\d+(?:\.\d+)?)\D*$")
+_LEADING_NUM_RE = re.compile(r"^\D*(\d+(?:\.\d+)?)")
+_META_LINE_RE = re.compile(
+    r"^[-*]\s*(会话|开始时间|时长|句数|段落|音频文件|本文件|需要)")
+
+
+def _number_candidates(n: str, *, year_context: bool = False) -> list[str]:
+    """返回数字 n 在逐字稿里所有可接受的字面形态。
+
+    纯函数，便于单测。判据是「归一后能找到」，不是「字面相等」：
+
+    | 摘要写法 | 逐字稿写法 | 归一后候选 |
+    |---|---|---|
+    | `2027`（4 位年份） | `27年` / `27届` | `2027`, `27年`, `27届`, `27级` |
+    | `27年`（2 位年份） | `2027年` / `2027` | `27年`, `2027`, `2027年` … |
+    | `700分` | `700` | `700` |
+    | `85%` | `85` | `85` |
+
+    单位/百分号在 `_normalize_number_literal` 里先剥掉；这里只处理年份的
+    双向映射。2 位数字只有在**摘要里紧跟 年/届/级**时才按年份展开，
+    避免把 `12分` 这种普通数量误映射成 `2012`。
+    """
+    m = _NUM_RE.match((n or "").strip())
+    if not m:
+        return []
+    n = m.group(0)
+    forms = [n]
+
+    if _YEAR4_RE.match(n):
+        yy = n[-2:]
+        forms += [f"{yy}{suffix}" for suffix in _YEAR_SUFFIXES]
+    elif year_context and n.isdigit() and len(n) == 2:
+        full = f"20{n}"
+        forms.append(full)
+        forms += [f"{full}{suffix}" for suffix in _YEAR_SUFFIXES]
+        forms += [f"{n}{suffix}" for suffix in _YEAR_SUFFIXES]
+
+    # 去重且保持顺序，便于测试断言。
+    seen: set[str] = set()
+    out: list[str] = []
+    for form in forms:
+        if form not in seen:
+            seen.add(form)
+            out.append(form)
+    return out
+
+
+def _normalize_number_literal(token: str) -> str:
+    """把 `700分` / `85%` / `12人` 归一成裸数字 `700` / `85` / `12`。
+
+    单独抽出来是为了让「摘要带单位、逐字稿不带单位」这条规则可单测，
+    而不是散落在 `check_digest` 里。
+    """
+    m = _NUM_RE.match((token or "").strip())
+    return m.group(0) if m else ""
+
+
+def _number_in_text(form: str, text: str) -> bool:
+    """form 是否出现在 text 里。
+
+    这里**故意保留宽松的子串语义**，不做数字边界匹配。原因是 ASR 会把
+    相邻的两个数字粘成一个 token：摘要 `116/120`、`120—125`，逐字稿却是
+    `116120`、`120125`。若按边界判，`116`/`125` 会被误报成「逐字稿里没有」。
+    旧行为就是子串匹配，这里不回退它。
+
+    「凭空造数」由 `_stitched_numbers` 单独判断：拼接出来的形态在原文里
+    根本不存在（`700.12` 不会出现在 `700。12` 里），子串匹配同样找不到。
+    """
+    return bool(form) and form in (text or "")
+
+
+def _digest_numbers(digest: str) -> dict[str, bool]:
+    """摘要里的数字 → 是否处于年份上下文（紧跟 年/届/级）。"""
+    out: dict[str, bool] = {}
+    text = digest or ""
+    for m in _NUM_RE.finditer(text):
+        n = m.group(0)
+        if len(n) < 2:
+            continue
+        tail = text[m.end():m.end() + 1]
+        out[n] = out.get(n, False) or (tail in _YEAR_SUFFIXES)
+    return out
+
+
+def _body_paragraphs(body: str) -> list[str]:
+    """切出逐字稿正文段落，剥掉标题、元信息与段首时间戳。"""
+    out: list[str] = []
+    for block in _PARA_SPLIT_RE.split(body or ""):
+        block = block.strip()
+        if not block:
+            continue
+        first = block.splitlines()[0].strip()
+        if first.startswith(("#", ">", "---", "|")):
+            continue
+        if _META_LINE_RE.match(first):
+            continue
+        block = _LEAD_TS_RE.sub("", block, count=1).strip()
+        if block:
+            out.append(block)
+    return out
+
+
+def _paragraph_join_forms(body: str) -> set[str]:
+    """所有「上一段结尾数字 + 下一段开头数字」拼出来的数字形态。
+
+    真实缺陷（2026-12-02 私家探校）：上一段以 `一梯度上700。` 结束，
+    下一段以 `12分以上…` 开头，摘要生成了逐字稿里不存在的 `700.12`。
+    这里同时给出无小数点（`70012`）与带小数点（`700.12`）两种形态。
+    """
+    forms: set[str] = set()
+    paras = _body_paragraphs(body)
+    for left, right in zip(paras, paras[1:]):
+        lm = _TRAILING_NUM_RE.search(left)
+        rm = _LEADING_NUM_RE.match(right)
+        if not lm or not rm:
+            continue
+        lnum, rnum = lm.group(1), rm.group(1)
+        if len((lnum + rnum).replace(".", "")) < 3:
+            continue
+        for form in (lnum + rnum, f"{lnum}.{rnum}"):
+            if form.count(".") <= 1:
+                forms.add(form)
+    return forms
+
+
+def _stitched_numbers(body: str, numbers: list[str]) -> list[str]:
+    """numbers 里哪些只能由相邻段落首尾拼接得到（逐字稿中并不存在）。"""
+    forms = _paragraph_join_forms(body)
+    if not forms:
+        return []
+    return [n for n in numbers if n in forms and not _number_in_text(n, body)]
+
 
 @dataclass
 class DigestReport:
@@ -84,6 +225,11 @@ class DigestReport:
     ratio: float = 0.0
     ratio_suspicious: str = ""          # "high" / "low" / ""
     unverified_numbers: list[str] = field(default_factory=list)
+    # 跨段拼接数字：逐字稿里不存在，只有把相邻两段的首尾数字粘起来才
+    # 能得到（真实案例 `700。` + `12分` → `700.12`）。这比普通
+    # unverified 更硬：普通未验证数字可能是模型算出来的派生值，而拼接
+    # 数字在物理上就不存在于原文，属于凭空造数，因此进 ok 汇总。
+    stitched_numbers: list[str] = field(default_factory=list)
     placeholder_digest: bool = False    # 总结是「(要点整理失败…)」占位符
     # LLM 侧报告的截断/失败（来自 `meta.text.digest`）。三态：
     #   ""        —— 没拿到这个信号（老产物）
@@ -98,12 +244,14 @@ class DigestReport:
             or self.missing_sections
             or self.ratio_suspicious == "low"
             or self.truncation == "hard"
+            or self.stitched_numbers
         )
 
     def summary(self) -> str:
         if not self.has_digest:
             return "AI 要点：未生成"
-        if self.ok and not self.thin_sections and not self.unverified_numbers:
+        if (self.ok and not self.thin_sections and not self.unverified_numbers
+                and not self.stitched_numbers):
             return (f"AI 要点自检通过（{self.digest_chars} 字，"
                     f"占逐字稿 {self.ratio:.0%}）")
         parts = []
@@ -115,6 +263,8 @@ class DigestReport:
             parts.append("章节过薄：" + "、".join(self.thin_sections))
         if self.ratio_suspicious:
             parts.append(f"长度比异常（{self.ratio:.0%}）")
+        if self.stitched_numbers:
+            parts.append("跨段拼接数字：" + "、".join(self.stitched_numbers))
         if self.truncation == "hard":
             parts.append("摘要被截断且章节不全")
         elif self.truncation == "soft":
@@ -131,6 +281,7 @@ class DigestReport:
             "missing_sections": len(self.missing_sections),
             "thin_sections": len(self.thin_sections),
             "unverified_numbers": len(self.unverified_numbers),
+            "stitched_numbers": len(self.stitched_numbers),
             **({"ratio_suspicious": self.ratio_suspicious} if self.ratio_suspicious else {}),
             **({"placeholder_digest": True} if self.placeholder_digest else {}),
             **({"truncation": self.truncation} if self.truncation else {}),
@@ -209,10 +360,19 @@ def check_digest(md_text: str, *, max_numbers: int = 8,
 
     # 数字回验：总结里出现、逐字稿里找不到的数字。
     # 这是**启发式**，只用来提示人工复核（可能是模型算出来的派生数字，
-    # 也可能真是编的），所以不做自动处置。
-    nums = sorted({n for n in _NUM_RE.findall(digest) if len(n) >= 2})
-    missing = [n for n in nums if n not in body]
+    # 也可能真是编的），所以普通未验证数字不做自动处置。
+    #
+    # 但「跨段拼接数字」是另一回事：它物理上不存在于原文，是模型把
+    # 上一段结尾和下一段开头的数字粘起来造的（真实案例 700。+12分 →
+    # 700.12）。这类进 ok 汇总，不能只当提示。
+    numbers = _digest_numbers(digest)
+    missing: list[str] = []
+    for n, year_context in sorted(numbers.items()):
+        forms = _number_candidates(n, year_context=year_context)
+        if not any(_number_in_text(form, body) for form in forms):
+            missing.append(n)
     rep.unverified_numbers = missing[:max_numbers]
+    rep.stitched_numbers = _stitched_numbers(body, missing)[:max_numbers]
 
     # ---- LLM 侧截断信号（见函数注释的三态说明）----
     if digest_stats:
