@@ -271,17 +271,36 @@ def main(argv: list[str] | None = None) -> int:
     sc = j.get("sentence_count") or 0
     rows.append(line("sentences", sc > 0, f"句子数={sc}"))
     # truncated 不能一刀切看 True/False：
-    # 代码里 COMPLETE_STOP_REASONS = {user_stop, silence_timeout, stream_ended}，
+    # 代码里 COMPLETE_STOP_REASONS = {user_stop, silence_timeout, stream_ended},
     # 其余（如 stream_ended_404）刻意判为截断 —— 因为没看到静音就 404，
     # 多半是签名地址先失效，录音可能不完整。这是**设计行为**，不是 bug。
-    # 所以判据是「停止原因是否属于正常收工」，而不是 truncated 的字面值。
+    #
+    # 但 `stop_reason` 只是「怎么停的」，不回答「主播讲完没有」。
+    # `_recheck_stream_end()` 在转写后按末句内容写了 `end_verdict`：
+    #   farewell   → 末句是下播道别，属正常收工
+    #   truncated  → 末句半句截断
+    #   unknown    → 判断不了
+    # 断流时通常还没转写，所以录制收尾时 `truncated=True` 只是「当时判不了」，
+    # 事后有了末句就不该继续一刀切。判据改为：
+    #   stop_reason 属正常收工 **或** end_verdict == 'farewell'
+    # `truncated` / `unknown` / 缺失一律维持严格判法 —— 不能把「判不了」
+    # 当成绿灯，也绝不能靠扩充 NORMAL_STOPS 把 404 全部放过。
     NORMAL_STOPS = {"user_stop", "silence_timeout", "stream_ended"}
     stop = j.get("stop_reason") or ""
-    normal_stop = stop in NORMAL_STOPS
+    end_verdict = (j.get("end_verdict") or "").strip()
+    farewell = end_verdict == "farewell"
+    normal_stop = stop in NORMAL_STOPS or farewell
+    verdict_note = {
+        "farewell": "末句是下播道别 → 正常收工",
+        "truncated": "末句不完整 → 可能被掐断",
+        "unknown": "末句无法判定 → 不臆断，仍按可能截断",
+        "user_stopped": "主播主动停止时记录，不参与断流判定",
+    }.get(end_verdict, "未取到末句判据 → 不臆断，仍按可能截断"
+          if not end_verdict else "未知取值 → 不臆断")
     rows.append(line(
         "truncated", normal_stop,
-        f"truncated={j.get('truncated')} / stop_reason={stop!r}"
-        f"（{'正常收工' if normal_stop else '非常规收工 → 可能截断，需看 tail_gap'}）"))
+        f"truncated={j.get('truncated')} / stop_reason={stop!r} / "
+        f"end_verdict={end_verdict!r}（{verdict_note}）"))
     llm = j.get("llm_status") or ""
     llm_ok, llm_desc = llm_state(llm)
     rows.append(line("llm_status", llm_ok, f"llm_status={llm!r} → {llm_desc}"))

@@ -195,6 +195,15 @@
   判别力：注回消费逻辑 **11 failed / 22 passed**，恢复 **33 passed**；
   全量 **762 passed / 91.51s**。
 
+- **[S-20261203 追加二] 结构层消费 `end_verdict`，404 后按末句判收工**：
+  上一轮两场 12-03 正常场次仍 `EXITCODE=1`，因为只按 `stop_reason` 判截断，
+  而这两场 `end_verdict='farewell'`（末句下播道别）。判据改为
+  `stop_reason in NORMAL_STOPS or end_verdict == 'farewell'`；
+  **不改 `NORMAL_STOPS`**，`truncated` / `unknown` / 缺失仍严格判。
+  打印行带实际 `end_verdict`。实测：私家探校 **exit 1**（摘要层 700.12 拦住），
+  12-03 两场 **exit 0**。新增 5 条用例；注回判据 **1 failed / 37 passed**，
+  恢复 **38 passed**；全量 **767 passed / 99.85s**。
+
 **🗂️ Latest Daily Review（最近一份日复盘）**
 
 - `docs/daily__pipeline_reviews/2026-12-03.md`（**本轮回溯**：年份归一 + 跨段拼接防线、
@@ -836,6 +845,17 @@
     本轮还多踩一层：落盘 `ok` 可能是**旧版本自检**写的 —— 没有 `stitched_numbers`
     键就说明它没算过这个判据，不能直接采信；要用真实 md 按当前代码重算。
   - 📌 Evidence: `scripts/audit_nas_job.py#digest_state` / `#_recompute_digest`、`tests/test_audit_nas_job.py`
+
+- **[FAIL-034] 审计用 `stop_reason` 判「是否截断」，没读已经算好的 `end_verdict`** | Session: S-20261203（追加二） | 2026-12-03
+  - 🔧 Approach: `normal_stop = stop in NORMAL_STOPS`，`stream_ended_404` 一律判可能截断
+  - 💥 Failure Reason: 12-03 两场 404 的 `end_verdict` 都是 `'farewell'`（末句「再见」类），
+    系统自己已经判定正常收工，审计却仍 `EXITCODE=1`。判据落在「怎么停的」，
+    没落在「主播讲完没有」。
+  - 💡 Lesson: **判据要落在与结论相关的维度**（§1.24）。上游已有更贴近结论的信号时，
+    消费它，而不是拿一个粗粒度字段一刀切；但放宽必须限定组合（`404 + farewell`），
+    **禁止扩充 `NORMAL_STOPS`**，且 `unknown`/缺失不能当绿灯。
+  - 📌 Evidence: `scripts/audit_nas_job.py#main` 结构层、`wxlive/nas_runner.py#_recheck_stream_end`、
+    `tests/test_audit_nas_job.py` 4 条末句判据用例
 
 ### B4. 🏗️ Technical Debt Register
 

@@ -83,7 +83,61 @@ def test_stream_ended_404_counts_as_abnormal_stop(run):
     code, out = run(_job(truncated=True, stop_reason="stream_ended_404"))
     assert code == 1
     assert "结构层: 未通过" in out
-    assert "非常规收工" in out
+    assert "❌ [truncated]" in out
+    assert "未取到末句判据" in out
+
+
+# ---------- 404 + 末句判据（2026-12-03 追加）----------
+#
+# `stop_reason` 只说明怎么停的，`end_verdict` 才是「主播讲完没有」。
+# 12-03 两场 404 的末句是下播道别（`farewell`），审计却继续按 404 判截断
+# → 正常收工被误判。判据改为 `stop_reason in NORMAL_STOPS or farewell`。
+# 注意：不改 NORMAL_STOPS，truncated / unknown / 缺失仍按严格判。
+
+def test_stream_ended_404_with_farewell_is_normal_stop(run):
+    """404 + 末句道别 → 正常收工（绿），并且打印实际 end_verdict。"""
+    code, out = run(_job(truncated=True, stop_reason="stream_ended_404",
+                         end_verdict="farewell"))
+    assert code == 0
+    assert "结构层: 通过" in out
+    assert "end_verdict='farewell'" in out
+    assert "末句是下播道别" in out
+
+
+def test_stream_ended_404_with_truncated_verdict_fails(run):
+    """末句判据为 truncated → 仍判可能截断，不能打绿。"""
+    code, out = run(_job(truncated=True, stop_reason="stream_ended_404",
+                         end_verdict="truncated"))
+    assert code == 1
+    assert "结构层: 未通过" in out
+    assert "end_verdict='truncated'" in out
+    assert "末句不完整" in out
+
+
+def test_stream_ended_404_with_unknown_verdict_fails(run):
+    """end_verdict='unknown' 是「判不了」，不能当绿灯。"""
+    code, out = run(_job(truncated=True, stop_reason="stream_ended_404",
+                         end_verdict="unknown"))
+    assert code == 1
+    assert "结构层: 未通过" in out
+    assert "end_verdict='unknown'" in out
+    assert "末句无法判定" in out
+
+
+def test_stream_ended_404_with_missing_verdict_fails(run):
+    """老产物没有 end_verdict → 维持严格判法，不能凭 404 打绿。"""
+    code, out = run(_job(truncated=True, stop_reason="stream_ended_404"))
+    assert code == 1
+    assert "结构层: 未通过" in out
+    assert "end_verdict=''" in out
+    assert "未取到末句判据" in out
+
+
+def test_farewell_does_not_relax_user_stop_path(run):
+    """farewell 是新增的「或」分支，不能反过来破坏白名单路径。"""
+    code, out = run(_job(stop_reason="silence_timeout", end_verdict="farewell"))
+    assert code == 0
+    assert "结构层: 通过" in out
 
 
 def test_missing_quality_is_unknown_not_pass(run):

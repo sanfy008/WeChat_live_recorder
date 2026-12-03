@@ -1,5 +1,5 @@
 ---
-updated: 2026-12-03T18:00:00+08:00
+updated: 2026-12-03T20:00:00+08:00
 session: S-20261203
 project_version: v0.5.0
 status: active
@@ -12,6 +12,12 @@ evidence_level: mixed
 
 ## Current Contract
 
+- **本轮追加二（S-20261203 第三轮，全量 767 passed / 99.85s）**：结构层消费
+  `end_verdict`。`normal_stop = stop_reason in NORMAL_STOPS or end_verdict == 'farewell'`。
+  **未改 `NORMAL_STOPS`**；`truncated` / `unknown` / 缺失仍严格判可能截断。
+  实测：`20261202_204722_9bcd8f` **exit 1**（摘要层 700.12 拦住），
+  `20261203_075956_3970f3` / `20261203_080141_d5f609` **exit 0**。
+  新增 5 条用例（33→38）；注回判据 **1 failed / 37 passed**，恢复 **38 passed**。
 - **本轮追加（S-20261203 第二轮，全量 762 passed / 91.51s）**：审计消费
   `meta.digest_quality`，堵住摘要层假绿灯。`scripts/audit_nas_job.py` 新增
   「摘要层」三态（通过 / 有缺陷 / 未取到），缺陷项逐条列出并**并入退出码**。
@@ -251,6 +257,9 @@ cd /vol1/1000/docker/wxlive-nas/docker && sudo docker compose up -d --build
   `meta.digest_quality`，摘要层并入退出码；旧 schema 自动用真实 md 重算。
   下一场真实产物的 completion check 增加一条：摘要层必须显示「通过」或
   明确的缺陷项，不能再出现「审计绿、摘要 ok=false」。
+- **✅ 已完成（S-20261203 第三轮）**: 结构层消费 `end_verdict`，
+  `404 + farewell` 判正常收工；`truncated`/`unknown`/缺失仍严格。
+  两场 12-03 正常场次复跑 **exit 0**，私家探校仍 **exit 1**（摘要缺陷）。
 
 > 历史 Next Action（仍有效）：
 > `223574a` / `aa526f4` / `6c2dd63` 已部署上线（镜像三次重建，三层验收全过），
@@ -275,7 +284,8 @@ cd /vol1/1000/docker/wxlive-nas/docker && sudo docker compose up -d --build
 ## Read First
 
 - `docs/daily__pipeline_reviews/2026-12-03.md`（**先读这份**：年份/单位归一、跨段拼接防线、
-  34 份真实产物扫描、判别力验证；追加节：审计消费 `digest_quality`、旧 schema 重算）
+  34 份真实产物扫描、判别力验证；追加节：审计消费 `digest_quality`、旧 schema 重算；
+  追加二：结构层消费 `end_verdict`，404 + farewell 判正常收工）
 - `docs/daily__pipeline_reviews/2026-12-01-night-retro.md`（7 个缺陷的共性、
   三条可复用判据、测试工具自身的两个坑、执行层两条经验）
 - `Handover Book.md`（Zone A 仪表板 + B3 FAIL-020~032 + Zone C `S-20261201-night`）
