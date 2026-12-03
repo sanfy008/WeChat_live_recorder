@@ -204,6 +204,16 @@
   12-03 两场 **exit 0**。新增 5 条用例；注回判据 **1 failed / 37 passed**，
   恢复 **38 passed**；全量 **767 passed / 99.85s**。
 
+- **[S-20261203 部署] NAS 容器重建完成（镜像 `39c127933791`）**：
+  `active_count=0` 后执行，三层验收全过 —— health ok、`job_count` 34→34、
+  容器内 `stitched_numbers` 9 处 / `classify_stream_end` 7 处、
+  真实调用 `ALL_RUNTIME_CHECKS_PASSED`。
+  额外用容器内生产函数 `_attach_digest_quality` 对三份真实产物重算（只写 /tmp）：
+  私家探校 `ok=false / stitched=1 / ratio=0.691`，12-03 两场
+  `ok=true / stitched=0` → `WRITE_PATH_OK`。
+  **剩余**：等下一场真实录制落盘，确认 `meta.digest_quality` 首次写盘即含
+  `stitched_numbers`（现有三场仍是旧 schema）。
+
 **🗂️ Latest Daily Review（最近一份日复盘）**
 
 - `docs/daily__pipeline_reviews/2026-12-03.md`（**本轮回溯**：年份归一 + 跨段拼接防线、
@@ -221,20 +231,19 @@
 
 **🆕 本轮新增（S-20261203）**
 
-- **🔴 部署本轮 `digestcheck` 到 NAS**：`469ca5a` 只在 `main`，容器仍跑旧镜像。
-  等 `active_count=0` 后重建，下一个真实产物应看到
-  `meta.digest_quality.stitched_numbers` 字段，12-02 那份应为 `1` 且 `ok=false`。
+- **✅ 部署本轮 `digestcheck` 到 NAS（2026-12-03 已完成）**：容器重建为
+  镜像 `39c127933791`，三层验收全过；容器内 `_attach_digest_quality`
+  对真实产物重算得到 `stitched_numbers` 与预期一致。
+  剩余：下一场真实产物确认首次写盘即含该字段。
 - **✅ `audit_nas_job.py` 已消费 `digest_quality`（2026-12-03 第二轮）**：
   摘要层三态并入退出码；旧 schema 自动用真实 md 重算。私有产物实测判失败。
   （原缺口：只查 `meta.quality` 与 `llm_status`，摘要 `ok=false` 仍打绿。）
 
-1. **🔴 NAS 部署本轮改动（等录制结束）**
-   > "`223574a` 只在本地。容器当前仍跑旧镜像（缺心跳修复、缺末句判据、缺标题功能）。
-   > 等 `20261201_210433_aadcef` 录完（`active_count=0`）后重建：
-   > `ssh nas "cd /vol1/1000/docker/wxlive-nas && printf '%s\\n' '<pwd>' | sudo -S -p '' docker compose -f docker/docker-compose.yml up -d --build"`
-   > 三层验收：health 200 → `docker exec grep -c classify_stream_end /app/wxlive/nas_runner.py` ≥1
-   > → 容器内 `python -c` 实跑 `classify_stream_end('...再见')=='farewell'`。
-   > **注意**：新镜像应同时消除 9 个 `.bak-1130*` 文件（`.dockerignore` 已加 `*.bak-*`）。"
+1. **✅ NAS 部署本轮改动（2026-12-03 已完成）**
+   > 容器已重建（镜像 `39c127933791`），`469ca5a` + 审计改动生效。
+   > 三层验收：health 200 → 容器内 `stitched_numbers` 9 处 /
+   > `classify_stream_end` 7 处 → 容器内真实调用 `ALL_RUNTIME_CHECKS_PASSED`。
+   > 容器内生产函数对三份真实产物重算 `WRITE_PATH_OK`。
 2. **🔴 历史 29 个任务批量修整标题（先 dry-run 给 King 看）**
    > "`POST /api/jobs/retitle` 默认 `dry_run=true`，先出对照表确认再 `--apply`。
    > 会跳过 `title_locked` 与已带日期的。注意 `source_name` 只留第一次的值 ——

@@ -245,14 +245,17 @@ cd /vol1/1000/docker/wxlive-nas/docker && sudo docker compose up -d --build
 
 ## One Next Action
 
-> **2026-12-03 更新**：`469ca5a` 已推送 `main`，但 NAS 容器仍跑旧镜像。
-> 优先重建并验证本轮 `digestcheck`；下面这条 429 清理仍然有效。
+> **2026-12-03 更新**：NAS 容器已重建（镜像 `39c127933791`），
+> `469ca5a` + 审计改动已生效并通过三层验收。下一步只需等下一场真实产物。
 
-- **action**: 重建 NAS 容器部署 `469ca5a`，等 `active_count=0` 后执行
-  `ssh nas "cd /vol1/1000/docker/wxlive-nas && printf '%s\\n' '<pwd>' | sudo -S -p '' docker compose -f docker/docker-compose.yml up -d --build"`。
-- **completion check**: 容器内 `grep -c stitched_numbers /app/wxlive/digestcheck.py` ≥1；
-  下一个真实产物的 `meta.digest_quality` 含 `stitched_numbers` 字段；
-  用 12-02 私家探校 md 重跑应得 `stitched_numbers=1`、`ok=false`。
+- **✅ 已完成（2026-12-03 部署）**: NAS 容器已重建，镜像 `39c127933791`，
+  `active_count=0` 时执行；三层验收全过（health/job_count 34→34、
+  容器内 `stitched_numbers` 9 处、`classify_stream_end` 7 处、真实调用
+  `ALL_RUNTIME_CHECKS_PASSED`）。容器内用生产函数 `_attach_digest_quality`
+  对三份真实产物重算：私家探校 `ok=false / stitched=1 / ratio=0.691`，
+  12-03 两场 `ok=true / stitched=0` → `WRITE_PATH_OK`。
+- **剩余**: 等下一场真实录制落盘后确认 `meta.digest_quality` 首次写盘即含
+  `stitched_numbers`（当前三场仍是旧 schema，验证走的是重算路径）。
 - **✅ 已完成（S-20261203 第二轮）**: `audit_nas_job.py` 已消费
   `meta.digest_quality`，摘要层并入退出码；旧 schema 自动用真实 md 重算。
   下一场真实产物的 completion check 增加一条：摘要层必须显示「通过」或
