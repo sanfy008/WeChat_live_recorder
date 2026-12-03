@@ -1,6 +1,6 @@
 ---
-updated: 2026-12-01T21:45:00+08:00
-session: S-20261201-night
+updated: 2026-12-03T12:00:00+08:00
+session: S-20261203
 project_version: v0.5.0
 status: active
 evidence_level: mixed
@@ -12,6 +12,17 @@ evidence_level: mixed
 
 ## Current Contract
 
+- **本轮（S-20261203，全量 751 passed / 95.41s）**：修复 AI 要点数字回验的两个缺陷（`469ca5a`）。
+  ① **年份/单位误报** —— `digestcheck` 原来只做字面子串比较；逐字稿「27年」「26年」、
+  摘要归一成「2027」「2026」→ 判未验证。新增 `_number_candidates()` 双向展开
+  （4 位年份 ↔ 27年/27届；2 位年份仅在 年/届/级 上下文展开，`12分` 不会变成 2012）
+  + `_normalize_number_literal()` 剥单位/百分号。
+  ② **跨段拼接造数** —— 上一段 `一梯度上700。` + 下一段 `12分以上` 被模型拼成
+  原文不存在的 `700.12`。新增 `stitched_numbers` 检测并**计入 `DigestReport.ok`**；
+  普通未验证数字仍只提示。
+  真实 12-02 私家探校产物：`['2027','700.12']` → `['700.12']`，`stitched=['700.12']`、`ok=False`。
+  34 份 NAS 产物全扫：2 份差异均为年份误报消除，拼接仅 1 份命中、0 假阳性。
+  判别力：注回旧代码 **10 failed / 21 passed**，恢复 **31 passed**。
 - **本轮（S-20261201-night，全量 646 → 719 passed）**：King 让「对最近的运行 log 过一遍」，
   随后补充两点需求并要「全力推进」。不照文档念，直接查 NAS 上 29 个真实任务的日志与产物，
   发现 6 条（5 条 P0），全部修掉并做判别力验证（`223574a`）：
@@ -67,7 +78,7 @@ evidence_level: mixed
   - **不给 Tk 测试加 skip 消掉 `tk.tcl` 偶发 error**
   - **不把句级时间戳改成精确值**（保持 `ts_source="estimated"`）
 - **Acceptance check**:
-  - 本地全量测试：`cd /d/File/01_Vibe_Coding/14-WeChat_live && .venv-trim/Scripts/python.exe -m pytest -q` → **636 passed**
+  - 本地全量测试：`cd /d/File/01_Vibe_Coding/14-WeChat_live && .venv-trim/Scripts/python.exe -m pytest -q` → **751 passed / 95.41s**
   - 令牌三向探针（真实 NAS）：空令牌→`在线，但令牌没通过 · 令牌为空`/`verified=False`；错令牌→`…与服务端不一致`/`False`；正确令牌→`在线 · 令牌有效 · ffmpeg=有`/`True`
   - 推送链路：带真实令牌 `POST /api/probe` → **200**（修复前必然 401）
   - 版本一致性：包 `0.5.0` == 标题栏 `v0.5.0` == RESUME `v0.5.0`
@@ -219,9 +230,20 @@ cd /vol1/1000/docker/wxlive-nas/docker && sudo docker compose up -d --build
 
 ## One Next Action
 
+> **2026-12-03 更新**：`469ca5a` 已推送 `main`，但 NAS 容器仍跑旧镜像。
+> 优先重建并验证本轮 `digestcheck`；下面这条 429 清理仍然有效。
+
+- **action**: 重建 NAS 容器部署 `469ca5a`，等 `active_count=0` 后执行
+  `ssh nas "cd /vol1/1000/docker/wxlive-nas && printf '%s\\n' '<pwd>' | sudo -S -p '' docker compose -f docker/docker-compose.yml up -d --build"`。
+- **completion check**: 容器内 `grep -c stitched_numbers /app/wxlive/digestcheck.py` ≥1；
+  下一个真实产物的 `meta.digest_quality` 含 `stitched_numbers` 字段；
+  用 12-02 私家探校 md 重跑应得 `stitched_numbers=1`、`ok=false`。
+- **次优先**: 把 `digest_quality.ok` / `stitched_numbers` 纳入 `audit_nas_job.py`
+  的内容层汇总 —— 目前审计只查逐字稿 `quality` 与 `llm_status`，摘要自检失败仍可能打绿。
+
+> 历史 Next Action（仍有效）：
 > `223574a` / `aa526f4` / `6c2dd63` 已部署上线（镜像三次重建，三层验收全过），
 > 标题 27/29 已落盘，`20261201_210433_aadcef` 已重新纠错（409 处）。
-> 下面换成真正的阻塞项。
 
 - **action**: 清理 `20261201_210433_aadcef` 剩余的 1 批纠错失败。
   该场 `quality.ok=False`（`fix_failed_batches=1`，前 40 句退回 ASR 原文）
@@ -241,9 +263,11 @@ cd /vol1/1000/docker/wxlive-nas/docker && sudo docker compose up -d --build
 
 ## Read First
 
-- `docs/daily__pipeline_reviews/2026-12-01-night-retro.md`（**先读这份**：7 个缺陷的共性、
+- `docs/daily__pipeline_reviews/2026-12-03.md`（**先读这份**：年份/单位归一、跨段拼接防线、
+  34 份真实产物扫描、判别力验证）
+- `docs/daily__pipeline_reviews/2026-12-01-night-retro.md`（7 个缺陷的共性、
   三条可复用判据、测试工具自身的两个坑、执行层两条经验）
-- `Handover Book.md`（Zone A 仪表板 + B3 FAIL-020~030 + Zone C `S-20261201-night`）
+- `Handover Book.md`（Zone A 仪表板 + B3 FAIL-020~032 + Zone C `S-20261201-night`）
 - `docs/daily__pipeline_reviews/2026-12-01-night.md`（过程记录：6 条发现、部署细节、429 追加）
 - `docs/optimization-plan-2026-12-01-night.md`（计划书与文件所有权矩阵）
 - `docs/daily__pipeline_reviews/2026-12-01.md`（上一轮复盘 + 上次事项追踪）

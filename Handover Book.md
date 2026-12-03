@@ -167,10 +167,27 @@
   补端到端用例 + 判别力验证（注回 bug → FAILED → 恢复 → passed）。
   全量 **646 passed**（636 → 646）。NAS 三层验收全过（镜像 `0a328b3e`）。
 
+- **[S-20261203] 要点自检两个数字缺陷修复**（`469ca5a`）：
+  ①**年份/单位不归一 → 误报** —— 逐字稿写「27年」「26年」，摘要归一成「2027」「2026」，
+  旧检查只做字面子串比较 → 把正确年份判成「逐字稿中未找到」。新增纯函数
+  `_number_candidates()` 双向展开（4 位年份 ↔ 27年/27届，2 位年份仅在
+  年/届/级上下文才展开，避免把 `12分` 映射成 2012）+ `_normalize_number_literal()`
+  剥单位/百分号。
+  ②**跨段拼接造数** —— 上一段 `一梯度上700。` + 下一段 `12分以上` 被模型拼成
+  原文不存在的 `700.12`。新增 `stitched_numbers` 检测「只能由相邻段落首尾数字拼出」
+  的数字，并**计入 `DigestReport.ok`**；普通未验证数字仍只提示、不判失败。
+  真实 12-02 私家探校产物：`unverified ['2027','700.12']` → `['700.12']`，
+  `stitched=['700.12']`、`ok=False`。34 份 NAS 产物全扫：2 份差异（均为年份误报消除），
+  拼接仅此 1 份命中、**0 假阳性**。
+  判别力：注回旧代码 **10 failed / 21 passed**，恢复后 **31 passed**；
+  全量 **751 passed / 95.41s**。
+
 **🗂️ Latest Daily Review（最近一份日复盘）**
 
-- `docs/daily__pipeline_reviews/2026-12-01-night-retro.md`（**本轮回溯**：7 个缺陷的共性、
-  三条可复用判据、测试工具自身的两个坑、执行层两条经验）← **接手先读这份**
+- `docs/daily__pipeline_reviews/2026-12-03.md`（**本轮回溯**：年份归一 + 跨段拼接防线、
+  34 份真实产物扫描、判别力验证）← **接手先读这份**
+- `docs/daily__pipeline_reviews/2026-12-01-night-retro.md`（7 个缺陷的共性、
+  三条可复用判据、测试工具自身的两个坑、执行层两条经验）
 - `docs/daily__pipeline_reviews/2026-12-01-night.md`（S-20261201-night 过程记录 + 部署细节）
 - `docs/optimization-plan-2026-12-01-night.md`（计划书与文件所有权矩阵）
 - `docs/daily__pipeline_reviews/2026-12-01.md`（S-20261201-1745）
@@ -179,6 +196,15 @@
 
 > 上一版这里有 4 项已完成（DEBT-011 重建、慢 9 倍归因、DEBT-005 长播样本、DEBT-012 文案），
 > 编号还重复了两个 3/4。S-20261201 已清理，只留真正待办的。
+
+**🆕 本轮新增（S-20261203）**
+
+- **🔴 部署本轮 `digestcheck` 到 NAS**：`469ca5a` 只在 `main`，容器仍跑旧镜像。
+  等 `active_count=0` 后重建，下一个真实产物应看到
+  `meta.digest_quality.stitched_numbers` 字段，12-02 那份应为 `1` 且 `ok=false`。
+- **🟡 `audit_nas_job.py` 目前不消费 `digest_quality`**：它只查 `meta.quality`
+  （逐字稿）与 `llm_status`，所以摘要自检 `ok=false` 仍可能被审计打绿。
+  这是既有缺口，建议把 `digest_quality.ok` / `stitched_numbers` 纳入内容层汇总。
 
 1. **🔴 NAS 部署本轮改动（等录制结束）**
    > "`223574a` 只在本地。容器当前仍跑旧镜像（缺心跳修复、缺末句判据、缺标题功能）。
@@ -776,6 +802,18 @@
   - 💡 Lesson: **批量操作必须在真实数据集上 dry-run 并逐条肉眼过**。
     构造样本能验证逻辑，验证不了形态。
   - 📌 Evidence: `wxlive/nas_runner.py#retitle_jobs`、`651315a`
+
+- **[FAIL-031] 数字回验用字面子串比较，年份/单位写法不同就误报** | Session: S-20261203 | 2026-12-03
+  - 🔧 Approach: `digestcheck` 抽摘要里的数字后直接 `n not in body`
+  - 💥 Failure Reason: 逐字稿写「27年」「26年」，摘要归一成「2027」「2026」→ 字面找不到 → 判未验证。2026-12-02 私家探校真实产物报出 `['2027','700.12']`，其中 `2027` 是误报。单位/百分号同理：`700分`、`85%`。
+  - 💡 Lesson: **同一语义有多种写法时，判据要先归一，再比较「归一后能否找到」。** 但归一必须配负向用例：`2028` 仍要报、`700` 不能匹配 `600`、`12分` 不能展开成 `2012` —— 否则就是把检测器改成「什么都放过」。
+  - 📌 Evidence: `wxlive/digestcheck.py#_number_candidates` / `#_normalize_number_literal`、`tests/test_digestcheck.py`、`469ca5a`
+
+- **[FAIL-032] 「原文找不到的数字」不分派生值与跨段拼接造数，真缺陷只提示不判失败** | Session: S-20261203 | 2026-12-03
+  - 🔧 Approach: `unverified_numbers` 对所有找不到的数字一视同仁，只写日志、不进 `ok`
+  - 💥 Failure Reason: 逐字稿上一段以 `一梯度上700。` 结束、下一段以 `12分以上` 开头，摘要生成了原文不存在的 `700.12`。旧检查确实把它列进 `unverified_numbers`，但因为「未验证数字可能只是模型算出来的派生值」，这一列不参与 `ok` → 真造数也被当成普通待核项放过。
+  - 💡 Lesson: **未验证数字要分两类**：模型派生值（提示人工核）与物理上不存在于原文的拼接造数（硬缺陷）。跨段拼接的判据是「上一段结尾数字 + 下一段开头数字」的拼接形态，且逐字稿里找不到。新增这类判据必须进最终 `ok` 汇总（§1.23），否则等于没加。
+  - 📌 Evidence: `wxlive/digestcheck.py#_paragraph_join_forms` / `#_stitched_numbers`、`DigestReport.ok`、真实产物 `20261202_210246_nas_low.md`、`469ca5a`
 
 ### B4. 🏗️ Technical Debt Register
 
