@@ -1,5 +1,5 @@
 ---
-updated: 2026-12-03T12:00:00+08:00
+updated: 2026-12-03T18:00:00+08:00
 session: S-20261203
 project_version: v0.5.0
 status: active
@@ -12,6 +12,15 @@ evidence_level: mixed
 
 ## Current Contract
 
+- **本轮追加（S-20261203 第二轮，全量 762 passed / 91.51s）**：审计消费
+  `meta.digest_quality`，堵住摘要层假绿灯。`scripts/audit_nas_job.py` 新增
+  「摘要层」三态（通过 / 有缺陷 / 未取到），缺陷项逐条列出并**并入退出码**。
+  关键发现：落盘 `digest_quality` 可能是旧版本自检的过期结论 ——
+  `20261202_204722_私家探校` 无 `stitched_numbers` 键、`ok=True`，
+  当前代码重算为 `ok=False`（`700.12`、ratio 69%）。旧 schema 一律按真实 md
+  重算，不采信旧 `ok`。实测：私家探校摘要层**未通过**，12-03 两场**通过**；
+  三场结构层仍因既有 `stream_ended_404` 判据未通过（与本次改动无关）。
+  判别力：注回消费逻辑 **11 failed / 22 passed**，恢复 **33 passed**。
 - **本轮（S-20261203，全量 751 passed / 95.41s）**：修复 AI 要点数字回验的两个缺陷（`469ca5a`）。
   ① **年份/单位误报** —— `digestcheck` 原来只做字面子串比较；逐字稿「27年」「26年」、
   摘要归一成「2027」「2026」→ 判未验证。新增 `_number_candidates()` 双向展开
@@ -238,8 +247,10 @@ cd /vol1/1000/docker/wxlive-nas/docker && sudo docker compose up -d --build
 - **completion check**: 容器内 `grep -c stitched_numbers /app/wxlive/digestcheck.py` ≥1；
   下一个真实产物的 `meta.digest_quality` 含 `stitched_numbers` 字段；
   用 12-02 私家探校 md 重跑应得 `stitched_numbers=1`、`ok=false`。
-- **次优先**: 把 `digest_quality.ok` / `stitched_numbers` 纳入 `audit_nas_job.py`
-  的内容层汇总 —— 目前审计只查逐字稿 `quality` 与 `llm_status`，摘要自检失败仍可能打绿。
+- **✅ 已完成（S-20261203 第二轮）**: `audit_nas_job.py` 已消费
+  `meta.digest_quality`，摘要层并入退出码；旧 schema 自动用真实 md 重算。
+  下一场真实产物的 completion check 增加一条：摘要层必须显示「通过」或
+  明确的缺陷项，不能再出现「审计绿、摘要 ok=false」。
 
 > 历史 Next Action（仍有效）：
 > `223574a` / `aa526f4` / `6c2dd63` 已部署上线（镜像三次重建，三层验收全过），
@@ -264,7 +275,7 @@ cd /vol1/1000/docker/wxlive-nas/docker && sudo docker compose up -d --build
 ## Read First
 
 - `docs/daily__pipeline_reviews/2026-12-03.md`（**先读这份**：年份/单位归一、跨段拼接防线、
-  34 份真实产物扫描、判别力验证）
+  34 份真实产物扫描、判别力验证；追加节：审计消费 `digest_quality`、旧 schema 重算）
 - `docs/daily__pipeline_reviews/2026-12-01-night-retro.md`（7 个缺陷的共性、
   三条可复用判据、测试工具自身的两个坑、执行层两条经验）
 - `Handover Book.md`（Zone A 仪表板 + B3 FAIL-020~032 + Zone C `S-20261201-night`）

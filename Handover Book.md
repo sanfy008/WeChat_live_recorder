@@ -182,6 +182,19 @@
   判别力：注回旧代码 **10 failed / 21 passed**，恢复后 **31 passed**；
   全量 **751 passed / 95.41s**。
 
+- **[S-20261203 追加] 审计消费 `digest_quality`，堵住摘要层假绿灯**：
+  `scripts/audit_nas_job.py` 原来只查 `meta.quality` 与 `llm_status`，
+  摘要自检 `ok=false` 仍可能整体打绿。新增「摘要层」三态（通过 / 有缺陷 /
+  未取到），缺陷项逐条列出并**并入最终退出码**。
+  关键发现：落盘 `digest_quality` 可能是**旧版本自检的过期结论** ——
+  `20261202_204722_私家探校` 没有 `stitched_numbers` 键、`ok=True`，
+  用当前代码重算却是 `ok=false`（`700.12`、ratio 69%）。
+  因此遇到旧 schema 时用真实 md 重算，不采信旧 `ok`。
+  实测三场：私家探校摘要层**未通过**，12-03 两场**通过**；
+  三场结构层仍因既有 `stream_ended_404` 判据为未通过（与本次改动无关）。
+  判别力：注回消费逻辑 **11 failed / 22 passed**，恢复 **33 passed**；
+  全量 **762 passed / 91.51s**。
+
 **🗂️ Latest Daily Review（最近一份日复盘）**
 
 - `docs/daily__pipeline_reviews/2026-12-03.md`（**本轮回溯**：年份归一 + 跨段拼接防线、
@@ -202,9 +215,9 @@
 - **🔴 部署本轮 `digestcheck` 到 NAS**：`469ca5a` 只在 `main`，容器仍跑旧镜像。
   等 `active_count=0` 后重建，下一个真实产物应看到
   `meta.digest_quality.stitched_numbers` 字段，12-02 那份应为 `1` 且 `ok=false`。
-- **🟡 `audit_nas_job.py` 目前不消费 `digest_quality`**：它只查 `meta.quality`
-  （逐字稿）与 `llm_status`，所以摘要自检 `ok=false` 仍可能被审计打绿。
-  这是既有缺口，建议把 `digest_quality.ok` / `stitched_numbers` 纳入内容层汇总。
+- **✅ `audit_nas_job.py` 已消费 `digest_quality`（2026-12-03 第二轮）**：
+  摘要层三态并入退出码；旧 schema 自动用真实 md 重算。私有产物实测判失败。
+  （原缺口：只查 `meta.quality` 与 `llm_status`，摘要 `ok=false` 仍打绿。）
 
 1. **🔴 NAS 部署本轮改动（等录制结束）**
    > "`223574a` 只在本地。容器当前仍跑旧镜像（缺心跳修复、缺末句判据、缺标题功能）。
@@ -814,6 +827,15 @@
   - 💥 Failure Reason: 逐字稿上一段以 `一梯度上700。` 结束、下一段以 `12分以上` 开头，摘要生成了原文不存在的 `700.12`。旧检查确实把它列进 `unverified_numbers`，但因为「未验证数字可能只是模型算出来的派生值」，这一列不参与 `ok` → 真造数也被当成普通待核项放过。
   - 💡 Lesson: **未验证数字要分两类**：模型派生值（提示人工核）与物理上不存在于原文的拼接造数（硬缺陷）。跨段拼接的判据是「上一段结尾数字 + 下一段开头数字」的拼接形态，且逐字稿里找不到。新增这类判据必须进最终 `ok` 汇总（§1.23），否则等于没加。
   - 📌 Evidence: `wxlive/digestcheck.py#_paragraph_join_forms` / `#_stitched_numbers`、`DigestReport.ok`、真实产物 `20261202_210246_nas_low.md`、`469ca5a`
+
+- **[FAIL-033] 摘要自检有 `ok` 字段，但审计不消费它 —— 摘要缺陷照样打绿** | Session: S-20261203（追加） | 2026-12-03
+  - 🔧 Approach: `audit_nas_job.py` 的结论只读 `meta.quality` 与 `llm_status`
+  - 💥 Failure Reason: 12-02 私家探校 `digest_quality.ok=false`（跨段拼接 `700.12`、长度比 69%），
+    逐字稿层却全绿，旧审计给不出任何信号。字段落盘≠判据生效。
+  - 💡 Lesson: **任何新判据都必须进最终汇总布尔式与退出码**（§1.23）。
+    本轮还多踩一层：落盘 `ok` 可能是**旧版本自检**写的 —— 没有 `stitched_numbers`
+    键就说明它没算过这个判据，不能直接采信；要用真实 md 按当前代码重算。
+  - 📌 Evidence: `scripts/audit_nas_job.py#digest_state` / `#_recompute_digest`、`tests/test_audit_nas_job.py`
 
 ### B4. 🏗️ Technical Debt Register
 

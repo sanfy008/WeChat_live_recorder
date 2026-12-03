@@ -53,9 +53,13 @@ def _job(**kw):
 @pytest.fixture
 def run(monkeypatch, capsys):
     """跑一次 main()，返回 (退出码, stdout)。"""
-    def _run(job, meta=None):
+    def _run(job, meta=None, md="", recompute=None):
         monkeypatch.setattr(A, "fetch_job", lambda op, base, jid: job)
         monkeypatch.setattr(A, "fetch_artifact_meta", lambda op, base, jid: meta or {})
+        # 默认 md 取不到：只有显式测「旧 schema 重算」的用例才给 md。
+        monkeypatch.setattr(A, "fetch_artifact_md", lambda op, base, jid: md)
+        if recompute is not None:
+            monkeypatch.setattr(A, "_recompute_digest", recompute)
         code = A.main(["--job", "J1", "--base", "http://127.0.0.1:1"])
         return code, capsys.readouterr().out
     return _run
@@ -305,3 +309,164 @@ def test_missing_failed_batches_is_unknown_not_pass(run):
     }
     code, out = run(_job(), meta=meta)
     assert "未取到（老产物没有该字段）" in out
+
+
+# ---------------- 摘要层 meta.digest_quality（2026-12-03 新增）----------------
+#
+# 背景：`meta.digest_quality` 落盘已久，但审计只消费 `quality` 与
+# `llm_status`，摘要自检 ok=false 仍会整体打绿。
+# 真实案例 `20261202_204722_私家探校`：stitched_numbers=1、ratio=69%，
+# 逐字稿层完全正常 —— 旧审计给不出任何信号。
+#
+# 这是 MEMORY §1.23 的复发：**判据不进汇总布尔式 = 没加。**
+# 所以下面既测「打印了」，也测「结论/退出码变了」。
+
+def _meta_with_digest(**kw):
+    dq = {
+        "has_digest": True,
+        "ok": True,
+        "digest_chars": 3200,
+        "ratio": 0.069,
+        "missing_sections": 0,
+        "thin_sections": 0,
+        "unverified_numbers": 0,
+        "stitched_numbers": 0,
+    }
+    dq.update(kw)
+    return {
+        "quality": {"ok": True, "trad_residual": 0, "hallucination_residual": 0},
+        "transcript_complete": True,
+        "tail_gap_seconds": 0.5,
+        "text": {"fix": {"failed_batches": []}},
+        "digest_quality": dq,
+    }
+
+
+def test_digest_ok_passes(run):
+    """摘要自检 ok=True → 摘要层通过，退出码 0。"""
+    code, out = run(_job(), meta=_meta_with_digest())
+    assert "摘要层: 通过" in out
+    assert "✅ [digest_quality]" in out
+    assert code == 0
+
+
+def test_digest_stitched_numbers_fails(run):
+    """跨段拼接数字（真实案例 700.12）→ 摘要层未通过、退出码 1。
+
+    这是 20261202_204722_私家探校 的形态：逐字稿全绿，只有摘要层能发现。
+    """
+    meta = _meta_with_digest(ok=False, stitched_numbers=1,
+                             ratio_suspicious="high", ratio=0.69)
+    code, out = run(_job(), meta=meta)
+    assert "摘要层: 未通过" in out
+    assert "❌ [digest_quality]" in out
+    assert "跨段拼接数字 1 个" in out
+    assert code == 1
+
+
+def test_digest_defects_are_listed(run):
+    """缺陷必须逐项列出，不能只说"有缺陷"。"""
+    meta = _meta_with_digest(ok=False, missing_sections=2, stitched_numbers=1,
+                             unverified_numbers=4, ratio_suspicious="low",
+                             ratio=0.02, truncation="hard")
+    code, out = run(_job(), meta=meta)
+    assert "缺章节 2 个" in out
+    assert "跨段拼接数字 1 个" in out
+    assert "未回验数字 4 个" in out
+    assert "长度比异常(low, 2%)" in out
+    assert "摘要被截断且章节不全" in out
+    assert code == 1
+
+
+def test_digest_missing_field_is_unknown_not_fail(run):
+    """老产物没有 digest_quality → 摘要层未取到，不能当失败、也不能当通过。"""
+    meta = _meta_with_digest()
+    del meta["digest_quality"]
+    code, out = run(_job(), meta=meta)
+    assert "摘要层: 未取到数据" in out
+    assert "摘要层: 通过" not in out
+    assert "老产物没有 meta.digest_quality" in out
+    assert code == 0
+
+
+def test_digest_not_generated_is_unknown(run):
+    """has_digest=False（按配置未生成要点）→ 未取到，不能冒充通过。"""
+    meta = _meta_with_digest(has_digest=False)
+    code, out = run(_job(), meta=meta)
+    assert "摘要层: 未取到数据" in out
+    assert "未生成 AI 要点" in out
+    assert code == 0
+
+
+def test_digest_unverified_only_is_diagnostic_not_fail(run):
+    """ok=True 但有个别未回验数字 → 只作诊断提示，不改变结论。"""
+    code, out = run(_job(), meta=_meta_with_digest(unverified_numbers=2))
+    assert "摘要层: 通过" in out
+    assert "未回验数字 2 个" in out
+    assert code == 0
+
+
+def test_digest_soft_truncation_not_fail(run):
+    """truncation=soft 是疑似误报，digestcheck 不据此判失败，审计也不判。"""
+    code, out = run(_job(), meta=_meta_with_digest(truncation="soft"))
+    assert "摘要层: 通过" in out
+    assert "摘要撞续写上限但章节齐全" in out
+    assert code == 0
+
+
+def test_digest_stale_schema_is_unknown_not_pass(run):
+    """老版本自检的 `ok=True` 不能打绿：它没算 stitched_numbers。
+
+    真实形态：20261202_204722_私家探校 落盘的 digest_quality 没有
+    `stitched_numbers` 键，ok=True；用当前代码重算 ok=False（700.12）。
+    把旧 ok 当通过 = 用过期判据给新结论背书。
+    """
+    meta = _meta_with_digest()
+    del meta["digest_quality"]["stitched_numbers"]
+    code, out = run(_job(), meta=meta)
+    assert "摘要层: 未取到数据" in out
+    assert "未计算 stitched_numbers" in out
+    assert code == 0
+
+
+def test_digest_stale_schema_recomputed_defect_fails(run):
+    """旧 schema + md 可取 → 按当前判据重算，真实缺陷必须判失败。
+
+    这就是 20261202_204722_私家探校 的真实链路：落盘 ok=True 且无
+    stitched_numbers 键；用当前 digestcheck 重算得到 stitched_numbers=1
+    （700.12）、ok=False。审计必须采信重算结果，不能沿用旧 ok。
+    """
+    meta = _meta_with_digest()
+    del meta["digest_quality"]["stitched_numbers"]
+
+    def _fake_recompute(meta_, md_text):
+        return _meta_with_digest(ok=False, stitched_numbers=1,
+                                 unverified_numbers=1,
+                                 ratio_suspicious="high", ratio=0.691)[
+                                     "digest_quality"]
+
+    code, out = run(_job(), meta=meta, md="# 逐字稿\n...",
+                    recompute=_fake_recompute)
+    assert "已按当前判据重算" in out
+    assert "摘要层: 未通过" in out
+    assert "跨段拼接数字 1 个" in out
+    assert code == 1
+
+
+def test_digest_stale_schema_recompute_failure_is_unknown(run):
+    """旧 schema 且 md 取不到 → 未取到，不能拿旧 ok 冒充通过。"""
+    meta = _meta_with_digest()
+    del meta["digest_quality"]["stitched_numbers"]
+    code, out = run(_job(), meta=meta)
+    assert "摘要层: 未取到数据" in out
+    assert "md 取不到，无法重算" in out
+    assert code == 0
+
+
+def test_digest_defect_independent_of_content(run):
+    """内容层通过但摘要层有缺陷 → 最终退出码仍必须是 1（并入汇总）。"""
+    meta = _meta_with_digest(ok=False, stitched_numbers=1)
+    code, out = run(_job(), meta=meta)
+    assert "内容层: 通过" in out
+    assert "摘要层: 未通过" in out
+    assert code == 1

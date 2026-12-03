@@ -27,6 +27,12 @@ import argparse
 import json
 import sys
 import urllib.request
+from pathlib import Path
+
+# 独立脚本不经过包，导入 `wxlive.digestcheck` 需要把仓库根目录放进 sys.path。
+_ROOT = Path(__file__).resolve().parent.parent
+if str(_ROOT) not in sys.path:
+    sys.path.insert(0, str(_ROOT))
 
 # Windows 的 stdout 默认是 GBK，打 ✅/❌ 会抛 UnicodeEncodeError。
 # 包内入口（python -m wxlive）有 __init__ 的 _force_utf8 兜底，
@@ -102,6 +108,92 @@ def fetch_artifact_meta(op, base: str, job_id: str) -> dict:
         return {}
     m = data.get("meta")
     return m if isinstance(m, dict) else {}
+
+
+def fetch_artifact_md(op, base: str, job_id: str) -> str:
+    """取产物 md（重算摘要自检时用）。失败返回空串，不抛。"""
+    try:
+        r = op.open(f"{base.rstrip('/')}/api/jobs/{job_id}/download/md", timeout=60)
+        return r.read().decode("utf-8", errors="replace")
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _recompute_digest(meta: dict, md_text: str) -> dict:
+    """用当前 `digestcheck` 重算摘要自检（旧版本落盘的 meta 已过期时用）。
+
+    `digest_stats` 从 `meta.text.digest` 取（与 `_attach_digest_quality`
+    的入参同源），否则截断信号会丢。
+    """
+    from wxlive import digestcheck
+
+    stats = (meta.get("text") or {}).get("digest")
+    return digestcheck.check_digest(md_text, digest_stats=stats).to_meta()
+
+
+def digest_state(dq: dict) -> tuple[bool | None, list[str]]:
+    """把 `meta.digest_quality` 归一成三态（通过 / 有缺陷 / 未取到）。
+
+    ## 为什么必须消费它
+
+    逐字稿自检（`meta.quality`）只看正文，`meta.digest_quality` 看的是
+    **AI 要点本身**。任务 `20261202_204722_私家探校` 的摘要自检
+    `ok=false`（跨段拼接数字 1 个、长度比 69% 偏长），但旧审计脚本
+    根本不读这个字段 —— 结构层和内容层全绿。
+
+    这正是 MEMORY §1.23 那类错：**字段有了，判据不进汇总等于没加。**
+
+    `meta.digest_quality` 是 `DigestReport.to_meta()` 的扁平形态，
+    数值字段是**计数**不是列表（详细项在日志里）。所以这里按计数列举。
+
+    三态约定：
+    - `ok=True`                 → True
+    - `ok=False`                → False（摘要层有缺陷，列出具体项）
+    - 字段缺失 / 无 `ok` / 无摘要 → None（老产物或按配置未生成，不臆断）
+    """
+    if not dq:
+        return None, ["未取到字段（老产物没有 meta.digest_quality）"]
+    if dq.get("has_digest") is False:
+        return None, ["未生成 AI 要点（has_digest=False）"]
+    ok = dq.get("ok")
+    if not isinstance(ok, bool):
+        return None, [f"digest_quality 缺 ok 字段（值={ok!r}）"]
+    # `stitched_numbers` 是 2026-12-03（469ca5a）才进 `to_meta()` 的。
+    # 老版本自检根本没有计算这个判据，但它仍然写了一个 `ok=True` ——
+    # 这个 True 只代表「当时查过的那几项没问题」，不能拿来给现在的审计打绿。
+    # 实测 `20261202_204722_私家探校` 就是这种形态：落盘 ok=True，
+    # 用当前代码重算 ok=False（stitched_numbers=1，700.12）。
+    if "stitched_numbers" not in dq:
+        return None, ["老版本自检未计算 stitched_numbers，"
+                      "ok 不可作为当前判据（md 取不到，无法重算）"]
+
+    defects: list[str] = []
+    ms = dq.get("missing_sections") or 0
+    if ms:
+        defects.append(f"缺章节 {ms} 个")
+    sn = dq.get("stitched_numbers") or 0
+    if sn:
+        defects.append(f"跨段拼接数字 {sn} 个")
+    un = dq.get("unverified_numbers") or 0
+    if un:
+        defects.append(f"未回验数字 {un} 个")
+    rs = dq.get("ratio_suspicious") or ""
+    if rs:
+        ratio = dq.get("ratio")
+        rtxt = f"{ratio:.0%}" if isinstance(ratio, (int, float)) else "?"
+        defects.append(f"长度比异常({rs}, {rtxt})")
+    tr = dq.get("truncation") or ""
+    if tr:
+        defects.append(f"摘要{truncation_label(tr)}")
+    if dq.get("placeholder_digest"):
+        defects.append("要点是失败占位符")
+    return ok, defects
+
+
+def truncation_label(val: str) -> str:
+    """`truncation` 的取值转成人话；未知值原样带出，不猜。"""
+    return {"hard": "被截断且章节不全", "soft": "撞续写上限但章节齐全（疑似误报）"}.get(
+        val, f"截断信号={val!r}")
 
 
 def line(tag: str, ok: bool | None, text: str) -> str:
@@ -285,6 +377,37 @@ def main(argv: list[str] | None = None) -> int:
                           "或该版本尚未接入 check_segments"))
     print("\n".join(crows))
 
+    # ---------------- 摘要层（2026-12-03 新增）----------------
+    #
+    # `meta.digest_quality` 早已落盘，但旧审计只读 `quality` + `llm_status`，
+    # 于是摘要自检 ok=false 也可能整体打绿。实测案例
+    # `20261202_204722_私家探校`：stitched_numbers=1、ratio=69%，
+    # 逐字稿层完全正常 —— 只有这里能看出来。
+    print("\n--- 摘要层 ---")
+    dq = meta.get("digest_quality") or {}
+    # 旧版本自检的 `ok` 不能直接采信（它没算 stitched_numbers）。
+    # 字段存在但 schema 过期 → 用真实 md 按当前代码重算，拿当场的实际结论，
+    # 而不是把一场已知有缺陷的摘要报成「通过」或「未取到」。
+    if dq and "stitched_numbers" not in dq:
+        md_text = fetch_artifact_md(op, args.base, args.job)
+        if md_text:
+            try:
+                dq = _recompute_digest(meta, md_text)
+                print("  （落盘 digest_quality 为旧版本，已按当前判据重算）")
+            except Exception as exc:  # noqa: BLE001
+                print(f"  （旧版本 digest_quality 重算失败：{str(exc)[:100]}）")
+    digest_ok, digest_defects = digest_state(dq)
+    if digest_ok is True:
+        dtxt = "ok=True"
+        if digest_defects:
+            dtxt += "；诊断（不判失败）：" + "；".join(digest_defects)
+        print(line("digest_quality", True, dtxt))
+    elif digest_ok is False:
+        print(line("digest_quality", False,
+                   "ok=False ← " + "；".join(digest_defects)))
+    else:
+        print(line("digest_quality", None, "；".join(digest_defects)))
+
     print("\n--- 结论 ---")
     struct_ok = all([j.get("status") == "completed", bool(j.get("md_path")),
                      bool(j.get("json_path")), sc > 0,
@@ -305,12 +428,15 @@ def main(argv: list[str] | None = None) -> int:
         if content_known else None
     print(f"  结构层: {'通过' if struct_ok else '未通过'}")
     print(f"  内容层: {'通过' if content_ok else ('未通过' if content_ok is False else '未取到数据')}")
-    # 退出码必须反映内容层：否则 CI / 定时任务只看退出码时会漏掉内容缺陷。
+    print(f"  摘要层: {'通过' if digest_ok else ('未通过' if digest_ok is False else '未取到数据')}")
+    # 退出码必须反映内容层与摘要层：否则 CI / 定时任务只看退出码时会漏掉内容缺陷。
     # 但「未取到数据」(None) 不算失败 —— 老产物缺字段不是新缺陷。
-    if content_ok is False:
+    if content_ok is False or digest_ok is False:
         return 1
     if not content_known:
         print("  ⚠ 结构层绿灯**不能**推断内容层正确 —— 需人工抽查 md 前 200 行确认无幻觉/繁体")
+    if digest_ok is None:
+        print("  ⚠ 摘要层未取到判据 —— 不能推断 AI 要点无缺陷，需人工看要点")
 
     return 0 if struct_ok else 1
 
