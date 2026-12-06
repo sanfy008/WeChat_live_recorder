@@ -38,6 +38,71 @@ _BODY_RE = re.compile(r"^[ \t]*#[ \t]*微信直播逐字稿", re.MULTILINE)
 _RULE_TAIL_RE = re.compile(r"(?:\s*\n\s*---\s*)+\s*$")
 _RULE_HEAD_RE = re.compile(r"^\s*---\s*\n+")
 
+# `build_digest` 要求模型输出的五个二级标题。
+# prompt 里带了括号说明（「## 主要话题（每个话题列出讨论的具体内容）」），
+# 模型有时会原样抄进标题，于是成品里出现一整句操作说明。
+_CANONICAL_SECTIONS = (
+    "一句话概括",
+    "主要话题",
+    "提到的学校与评价",
+    "可执行建议",
+    "需要存疑的点",
+)
+_TRAILING_PAREN_RE = re.compile(r"[（(][^（()）]*[)）]\s*$")
+_HEADING_RE = re.compile(r"^(#{1,6})\s+(.*?)\s*$")
+
+
+def normalize_digest(digest: str) -> str:
+    """规整模型返回的要点正文（只动标题，不动内容）。
+
+    2026-12-06 扫了 17 份新布局产物，发现两类标题问题：
+
+    1. **重复的一级标题** —— 模型偶尔自带 `# 小林升学直播结构化整理`，
+       而写入端又会补 `# AI 整理要点`（`split_md` 靠它切分），
+       一份文件因此有两个 H1。出现在开头的「文档标题」直接丢弃；
+       出现在正文中间的 H1 降为 H2，避免把一个文件切成两篇。
+    2. **括号说明漏进标题** —— 模型把 prompt 里的
+       `## 主要话题（每个话题列出讨论的具体内容）` 当标题抄了下来。
+       只对五个标准章节名去掉尾部括号，`### 1. xxx（一）` 这类真标题不动。
+
+    函数本身必须幂等：`normalize(normalize(x)) == normalize(x)`。
+    """
+    out: list[str] = []
+    emitted = False
+    for line in (digest or "").splitlines():
+        m = _HEADING_RE.match(line)
+        if not m:
+            if line.strip():
+                emitted = True
+            out.append(line)
+            continue
+
+        level = len(m.group(1))
+        title = m.group(2).strip()
+        if level == 1:
+            if title == DIGEST_HEADING.lstrip("# ").strip():
+                out.append(DIGEST_HEADING)
+                emitted = True
+                continue
+            if not emitted:
+                # 开头的文档标题：写入端会补 `# AI 整理要点`，
+                # 留着等于两个 H1，而且它下面没有正文。
+                continue
+            level = 2
+
+        if level == 2:
+            base = _TRAILING_PAREN_RE.sub("", title).strip()
+            if base in _CANONICAL_SECTIONS:
+                title = base
+
+        out.append("#" * level + " " + title)
+        emitted = True
+
+    # 去掉因丢标题而留下的开头空行。
+    while out and not out[0].strip():
+        out.pop(0)
+    return "\n".join(out).strip()
+
 
 def _strip_rule_tail(text: str) -> str:
     return _RULE_TAIL_RE.sub("", text.rstrip()).strip()
@@ -52,7 +117,7 @@ def compose_md(body: str, digest: str = "", *, header: str = "") -> str:
     旧代码由写入端补 `# AI 整理要点`，这里必须同样补上 —— 否则新产物
     失去切分标记，`split_md` 就再也拆不出总结了。
     """
-    digest = (digest or "").strip()
+    digest = normalize_digest(digest)
     body = (body or "").strip()
     transcript = (header.rstrip() + "\n\n" + body).strip() if header else body
     if not digest:

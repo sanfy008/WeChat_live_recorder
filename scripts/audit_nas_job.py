@@ -289,7 +289,14 @@ def main(argv: list[str] | None = None) -> int:
     stop = j.get("stop_reason") or ""
     end_verdict = (j.get("end_verdict") or "").strip()
     farewell = end_verdict == "farewell"
-    normal_stop = stop in NORMAL_STOPS or farewell
+    # `silence_timeout` / `watchdog_stalled` 是**我们自己切的**：
+    # 末句没道别时不能默认「正常收工」。实测
+    # `20261204_190756_244f0f` 被 46 秒静音切断，末句正在讲华附，
+    # 28 分钟后同场直播才续录 —— 结构层当时打的是 ✅。
+    # stream_ended 不在此列：服务端正常收流时最后一句话没道别很常见。
+    _cut_by_us = stop in {"silence_timeout", "watchdog_stalled"}
+    normal_stop = farewell or (
+        stop in NORMAL_STOPS and not (_cut_by_us and end_verdict == "truncated"))
     verdict_note = {
         "farewell": "末句是下播道别 → 正常收工",
         "truncated": "末句不完整 → 可能被掐断",
@@ -374,17 +381,32 @@ def main(argv: list[str] | None = None) -> int:
     # 完整性：优先用 meta 自带的 tail_gap_seconds（服务端算的），
     # 退化时再用 done_seconds 自己算。两者都不存在才算「无法判定」。
     meta_gap = meta.get("tail_gap_seconds")
+    gap_ok = None
     if isinstance(meta_gap, (int, float)):
-        crows.append(line("tail_gap", meta_gap <= TAIL_GAP_TOLERANCE,
-                          f"meta.tail_gap_seconds={meta_gap:.1f}s"
-                          f"（阈值 {TAIL_GAP_TOLERANCE:.0f}s）"))
+        if stop == "silence_timeout":
+            # 静音判停的尾静音是被我们自己的规则切出来的（46s 判停 → 尾静音 50s），
+            # 拿 30s 硬阈值去判会把「按设计工作」报成缺陷。
+            gap_ok = True
+            gap_text = (f"meta.tail_gap_seconds={meta_gap:.1f}s"
+                        f"（静音判停切出的尾静音，不按 {TAIL_GAP_TOLERANCE:.0f}s 阈值判）")
+        else:
+            gap_ok = meta_gap <= TAIL_GAP_TOLERANCE
+            gap_text = (f"meta.tail_gap_seconds={meta_gap:.1f}s"
+                        f"（阈值 {TAIL_GAP_TOLERANCE:.0f}s）")
+        crows.append(line("tail_gap", gap_ok, gap_text))
     else:
         covered = (j.get("done_seconds") or 0)
         if covered > 0 and audio_min > 0:
             gap = (j.get("audio_seconds") or 0) - covered
-            crows.append(line("tail_gap", gap <= TAIL_GAP_TOLERANCE,
-                              f"音频 {audio_min:.1f} 分 vs 转写覆盖 {covered/60:.1f} 分 "
-                              f"→ 差 {gap:.0f}s（阈值 {TAIL_GAP_TOLERANCE:.0f}s）"))
+            if stop == "silence_timeout":
+                gap_ok = True
+                gap_text = (f"音频 {audio_min:.1f} 分 vs 转写覆盖 {covered/60:.1f} 分 "
+                            f"→ 差 {gap:.0f}s（静音判停，尾静音属预期）")
+            else:
+                gap_ok = gap <= TAIL_GAP_TOLERANCE
+                gap_text = (f"音频 {audio_min:.1f} 分 vs 转写覆盖 {covered/60:.1f} 分 "
+                            f"→ 差 {gap:.0f}s（阈值 {TAIL_GAP_TOLERANCE:.0f}s）")
+            crows.append(line("tail_gap", gap_ok, gap_text))
         else:
             crows.append(line("tail_gap", None, "服务端未提供 tail_gap，无法计算"))
 
@@ -442,8 +464,11 @@ def main(argv: list[str] | None = None) -> int:
     # 新判据不进这一行就等于没加。表现是"❌ 打了，结论还是通过"。
     # 判据与汇总必须同源，所以统一在这里判定。
     _fix_ok = (not fb) if fb is not None else None
+    # tail_gap 也必须进汇总：2026-12-06 实测它已经打了 ❌
+    # （`20261204_190756_244f0f` 尾静音 50.5s），结论却是「内容层: 通过」——
+    # 和 FAIL-024 一模一样的形态：明细有判据、汇总没读它。
     content_ok = (qok is True and trad == 0 and hall == 0 and _punct_ok
-                  and _fix_ok is not False) \
+                  and _fix_ok is not False and gap_ok is not False) \
         if content_known else None
     print(f"  结构层: {'通过' if struct_ok else '未通过'}")
     print(f"  内容层: {'通过' if content_ok else ('未通过' if content_ok is False else '未取到数据')}")

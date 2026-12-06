@@ -46,6 +46,36 @@ def test_compose_is_idempotent_on_heading():
     assert md.count("# AI 整理要点") == 1
 
 
+def test_compose_drops_model_authored_h1():
+    """模型自带的一级标题不能和写入端的 `# AI 整理要点` 撞成两个 H1。
+
+    真实样本：`20261204_100101_nas_low.md` 开头是
+    `# AI 整理要点` + `# 小林升学直播结构化整理`。
+    """
+    digest = "# 小林升学直播结构化整理\n\n" + DIGEST_BODY
+    md = mdview.compose_md(BODY, digest)
+    digest_part = md.split("# 微信直播逐字稿")[0]
+    h1 = [ln for ln in digest_part.splitlines() if ln.startswith("# ")]
+    assert h1 == ["# AI 整理要点"]
+
+
+def test_compose_strips_instruction_parenthetical_from_section_heading():
+    digest = "## 一句话概括\n短。\n\n## 主要话题（每个话题列出讨论的具体内容）\n- 甲\n"
+    md = mdview.compose_md(BODY, digest)
+    assert "## 主要话题\n" in md
+    assert "每个话题列出讨论的具体内容" not in md
+    # 第三个及以后的标题、非标准标题不动
+    digest2 = "## 一句话概括\n短。\n\n### 1. 分层（一）\n- 甲\n"
+    md2 = mdview.compose_md(BODY, digest2)
+    assert "### 1. 分层（一）" in md2
+
+
+def test_normalize_digest_is_idempotent():
+    raw = "# 某场直播\n\n## 一句话概括\n短。\n\n## 可执行建议（家长该怎么做）\n- 甲\n"
+    once = mdview.normalize_digest(raw)
+    assert mdview.normalize_digest(once) == once
+
+
 def test_split_handles_new_layout():
     md = mdview.compose_md(BODY, DIGEST_BODY)
     body, digest = mdview.split_md(md)
