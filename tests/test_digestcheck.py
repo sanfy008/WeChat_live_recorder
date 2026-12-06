@@ -112,6 +112,31 @@ def test_short_session_not_penalised_for_short_digest():
     assert rep.ok is True
 
 
+def test_short_session_not_flagged_for_high_ratio():
+    """短场次的摘要占比天然偏高，不能打「长度比异常（70%）」。
+
+    真实样本：`20261202_204722_9bcd8f`（147 句 / 正文约 4.9k 字），
+    摘要 3422 字 = 70%，日志打了「长度比异常」但内容本身正常。
+    """
+    short_body = "# 微信直播逐字稿\n\n" + "**[00:00-00:30]** 随便说两句。\n" * 40
+    md = _md_with_body(GOOD_DIGEST, short_body)
+    rep = digestcheck.check_digest(md)
+    # 前提成立才有判别力：比例确实超过上限，只是正文不够长
+    assert rep.body_chars < digestcheck.MIN_BODY_CHARS
+    assert rep.ratio > digestcheck.RATIO_HIGH
+    assert rep.ratio_suspicious == ""
+
+
+def test_long_session_with_overlong_digest_is_still_flagged():
+    """正文够长时，摘要占比接近逐字稿 = 像抄原文，仍要报。"""
+    long_body = "# 微信直播逐字稿\n\n" + "**[00:00-00:30]** 这是一段足够长的直播记录。\n" * 240
+    md = _md_with_body(GOOD_DIGEST * 8, long_body)
+    rep = digestcheck.check_digest(md)
+    assert rep.body_chars >= digestcheck.MIN_BODY_CHARS
+    assert rep.ratio > digestcheck.RATIO_HIGH
+    assert rep.ratio_suspicious == "high"
+
+
 def test_meta_is_flat_and_numeric():
     rep = digestcheck.check_digest(_md(GOOD_DIGEST))
     meta = rep.to_meta()

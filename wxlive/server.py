@@ -1343,6 +1343,9 @@ async function renderDetail(j) {
   if (j.llm_status && !j.llm_status.startsWith('skipped')) chips.push(`AI: ${j.llm_status}`);
   if (j.stop_reason) chips.push(j.stop_reason_text || j.stop_reason);
   if (j.truncated) chips.push('录音可能不完整');
+  // 末句判据（2026-12-06）：转写完成后按「最后一句是不是下播道别」复查。
+  // 只在明确判为道别时给正面确认；判不了（unknown / 空）不占位置。
+  else if (j.end_verdict === 'farewell') chips.push('末句: 已正常收工');
   document.getElementById('det-meta').innerHTML = chips.map(c => `<span class="chip">${esc(c)}</span>`).join('');
 
   const acts = [];

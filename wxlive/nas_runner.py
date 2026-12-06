@@ -95,6 +95,14 @@ STOP_REASON_CODES = (
 # 没看到静音就因为 404 断掉，多半是签名地址先失效了，录音可能不完整。
 COMPLETE_STOP_REASONS = {"user_stop", "silence_timeout", "stream_ended"}
 
+# 这些停止方式下，末句不像道别才判「可能丢内容」（truncated=True）。
+# 不包含 `stream_ended`（ffmpeg 正常收流退出）：服务端正常关流时，
+# 最后一句话没有道别很常见，按它判会制造新的噪音。
+# 不包含 `user_stop`：用户主动停止，不算异常。
+_TRUNCATION_STOP_CODES = frozenset({
+    "stream_ended_404", "auth_expired_403", "silence_timeout", "watchdog_stalled",
+})
+
 _NET_ERROR_MARKERS = (
     "no route to host",
     "network is unreachable",
@@ -284,11 +292,20 @@ class NasSettings:
     llm_reasoning_effort: str = DEFAULT_REASONING_EFFORT
     auto_transcribe: bool = True
     keep_audio: bool = True
-    # ---- 直播静音自动停止（2026-11-23 新增）----
+    # ---- 直播静音自动停止（2026-11-23 新增，2026-12-06 改默认值）----
     # 直播结束后流不断（CDN 还挂着），不判停就会一直录到地址过期。
-    # 40 秒是本地 GUI 实测值：2026-11-17 那场末尾正好 40.0 秒静音。
+    #
+    # 为什么从 40 秒改成 120 秒（2026-12-06 复查最近一周日志的实测）：
+    #   任务 `20261204_190756_244f0f` 在 19:20:31 以「连续静音 46 秒」判停，
+    #   但末句是「…还有哪一些需要再去冲」，内容正在讲华附/广外的准备，
+    #   而且 19:38 重新开录的 `20261204_193852_356e35` 开头是
+    #   「情况下的这些路径呢…」—— 明显是同一场直播被切成两段，
+    #   中间 18 分钟没有录到，两段却都标成「completed」。
+    #   40 秒对「主播喝口水/看评论」的正常停顿太短，而误判的代价是
+    #   整段后续内容丢失；多录几十秒静音的代价只是几十 KB 音频。
+    #   代价不对称，所以把默认值放宽到 120 秒（界面仍可自行调整）。
     auto_stop_on_silence: bool = True
-    silence_stop_seconds: int = 40
+    silence_stop_seconds: int = 120
     # 阈值沿用本地实测：16k mono 归一化 float 的 RMS < 0.002 算静音
     silence_rms_threshold: float = 0.002
     # ---- 磁盘保留策略（2026-11-23 新增）----
@@ -1610,6 +1627,11 @@ class NasJobRunner:
           - 不改 `stop_reason`
           - 不补任何「主播可能还在播」的提示
         只把末句判据结果记进 `end_verdict`，供事后统计，不打扰人。
+
+        ## 2026-12-06：判据的两个方向都要落到 `truncated`
+
+        见下方 `updates` 处的详细实测。一句话：`truncated` 是给人看的
+        「录音可能不完整」，它必须跟着末句判据走，不能只由 `stop_reason` 决定。
         """
         segs = segments or []
         last_text = str(segs[-1].get("text") or "") if segs else ""
@@ -1624,16 +1646,43 @@ class NasJobRunner:
             if stop_code == "user_stop":
                 job["end_verdict"] = "user_stopped"
                 return "user_stopped"
-            # 正常收工（静音判停 / ffmpeg 正常退出）不需要判。
-            if stop_code and stop_code not in (
-                    "stream_ended_404", "auth_expired_403"):
-                return verdict
 
-        self._update_job(job_id, end_verdict=verdict, persist=True)
+        # ---- truncated 必须跟着末句判据走，而不是只由停止方式决定 ----
+        #
+        # 2026-12-06 复查 40 个真实任务发现两个方向都错：
+        #
+        # ① 末句是明确道别，`truncated` 却还是 True：
+        #    12-02 / 12-03 / 12-04 共 9 场 `stream_ended_404` 的末句都是
+        #    「拜拜」「明天见」，日志也写了「属正常收工」，但任务字段
+        #    `truncated` 从来没人改 → 网页详情一直挂「录音可能不完整」。
+        #    原因：这里原来只写 `end_verdict`，没有把 `truncated` 归零。
+        #
+        # ② 静音判停切断在正文中间，`truncated` 却是 False：
+        #    `20261204_190756_244f0f` 被 46 秒静音判停，末句「…需要再去冲」
+        #    不是道别，28 分钟后同一场直播才重新开录（见 NasSettings 注释）。
+        #    旧逻辑对 `silence_timeout` 直接 return，连末句都不看。
+        #
+        # 所以：farewell → False；末句不像道别且停止方式属于「可能丢内容」
+        # → True。`stream_ended`（ffmpeg 正常退出）不据此判截断 —— 服务端
+        # 正常收流时最后一句话没有道别很常见，按它判会制造新的噪音。
+        updates: dict[str, Any] = {"end_verdict": verdict}
+        if verdict == "farewell":
+            updates["truncated"] = False
+        elif verdict == "truncated" and stop_code in _TRUNCATION_STOP_CODES:
+            updates["truncated"] = True
+        self._update_job(job_id, persist=True, **updates)
+
         if verdict == "truncated":
-            self._append_log(
-                job_id,
-                f"末句不完整（「{last_text[-30:]}」），疑似话没说完就被掐断")
+            if stop_code == "silence_timeout":
+                self._append_log(
+                    job_id,
+                    f"末句不像下播道别（「{last_text[-30:]}」），而本场是被静音判停"
+                    f"切断的 —— 可能只是主播暂停，后续内容可能没录到；"
+                    f"建议回微信确认是否还在播")
+            else:
+                self._append_log(
+                    job_id,
+                    f"末句不完整（「{last_text[-30:]}」），疑似话没说完就被掐断")
         elif verdict == "farewell":
             self._append_log(job_id, f"末句是下播道别（「{last_text[-20:]}」），属正常收工")
         return verdict

@@ -350,7 +350,12 @@ def check_digest(md_text: str, *, max_numbers: int = 8,
 
     if rep.body_chars:
         rep.ratio = rep.digest_chars / rep.body_chars
-        if rep.ratio > RATIO_HIGH:
+        if rep.ratio > RATIO_HIGH and rep.body_chars >= MIN_BODY_CHARS:
+            # 上限和下限用同一个「短稿豁免」门槛，理由对称：
+            # 2026-12-02 `20261202_204722_9bcd8f`（147 句 / 正文约 4.9k 字）
+            # 摘要 3422 字 = 70%，日志打了「长度比异常（70%）」——
+            # 但一场 15 分钟的直播写出 3.4k 字的结构化要点是正常的，
+            # 短稿的摘要占比天然偏高。只在正文够长时才判「像抄逐字稿」。
             rep.ratio_suspicious = "high"
         elif rep.ratio < RATIO_LOW and rep.body_chars >= MIN_BODY_CHARS:
             # 只在逐字稿本身够长时才判「敷衍」。
