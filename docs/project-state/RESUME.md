@@ -1,6 +1,6 @@
 ---
-updated: 2026-12-03T20:00:00+08:00
-session: S-20261203
+updated: 2026-12-06T02:35:00+08:00
+session: S-20261206
 project_version: v0.5.0
 status: active
 evidence_level: mixed
@@ -12,6 +12,19 @@ evidence_level: mixed
 
 ## Current Contract
 
+- **本轮（S-20261206，无代码改动）**：评估是否引入 **WhisperX**，结论 **不引入**。
+  600s 真实直播录音四方案同台（同音频同切片）：
+  SenseVoice(生产) 汉字 3393 / 繁体 0 / 标点 328 / 131 句 / **RTF 0.087** / **239 MB**；
+  WhisperX-small 3155 / 260 / **0** / 28 / 0.582 / 824 MB；
+  WhisperX-large-v3 3247 / 210 / **0** / 28 / **1.748** / **3.26 GB**。
+  **准确率其实相当**（繁转简后 CER 0.084，而 SenseVoice↔Gemini 两个独立引擎互差 0.067），
+  但 **0 标点 + 20 倍耗时 + 13.6 倍体积** 使它在现有下游（按行纠错/按句摘要）不可用。
+  两个卖点均不成立：词级时间戳 **SenseVoice 原生就有**（逐字差 <0.1s，且产物
+  `ts_source` 全 `exact` 1273/1273，而 Gemini 路径全是 `estimated`）；说话人分离本项目不需要。
+  详见 `docs/ASR对比-WhisperX-vs-SenseVoice-2026-12-06.md`。
+  **两条新增判据**：① 不能用 60s 分桶字数推断漏段（对跨窗口长段落有系统偏差），
+  要用「逐字对齐后 ≥25 字整段删除」；② 跨模型 CER 必须先繁简归一
+  （large-v3 CER 0.178 → 0.084）。
 - **本轮追加二（S-20261203 第三轮，全量 767 passed / 99.85s）**：结构层消费
   `end_verdict`。`normal_stop = stop_reason in NORMAL_STOPS or end_verdict == 'farewell'`。
   **未改 `NORMAL_STOPS`**；`truncated` / `unknown` / 缺失仍严格判可能截断。
@@ -245,8 +258,18 @@ cd /vol1/1000/docker/wxlive-nas/docker && sudo docker compose up -d --build
 
 ## One Next Action
 
-> **2026-12-03 更新**：NAS 容器已重建（镜像 `39c127933791`），
-> `469ca5a` + 审计改动已生效并通过三层验收。下一步只需等下一场真实产物。
+> **2026-12-06 更新**：WhisperX 评估已完结（不引入），ASR 引擎维持 SenseVoice。
+> 引擎选型这条线**本轮结束**，不要再重新论证。真正待办仍是下面 12-03 的真实产物验收。
+
+- **⏭ 下一步（不变，等真实产物）**: 等下一场真实录制落盘后确认
+  `meta.digest_quality` 首次写盘即含 `stitched_numbers`（当前三场仍是旧 schema，
+  验证走的是重算路径）。验收时摘要层必须显示「通过」或明确缺陷项。
+- **🚫 不要再做**: 重新评估 WhisperX / 换本地 ASR 引擎。除非满足以下**之一**：
+  ① 上 GPU（RTF 1.748 → <0.1 才划算）；② 需要多说话人分离；③ 需要多语种。
+  且即使满足，也必须先补 **标点模型 + 繁转简**，否则下游按行纠错/按句摘要直接失效。
+
+> **2026-12-03 历史**：NAS 容器已重建（镜像 `39c127933791`），
+> `469ca5a` + 审计改动已生效并通过三层验收。
 
 - **✅ 已完成（2026-12-03 部署）**: NAS 容器已重建，镜像 `39c127933791`，
   `active_count=0` 时执行；三层验收全过（health/job_count 34→34、

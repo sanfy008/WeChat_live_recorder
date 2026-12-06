@@ -216,8 +216,11 @@
 
 **🗂️ Latest Daily Review（最近一份日复盘）**
 
-- `docs/daily__pipeline_reviews/2026-12-03.md`（**本轮回溯**：年份归一 + 跨段拼接防线、
-  34 份真实产物扫描、判别力验证）← **接手先读这份**
+- `docs/daily__pipeline_reviews/2026-12-06-whisperx-eval.md`（**凌晨评估**：WhisperX 引入可行性评估 → **不引入**；
+  600s 真实录音四方案同台，含两个度量陷阱复盘）← **接手先读这份**
+- `docs/ASR对比-WhisperX-vs-SenseVoice-2026-12-06.md`（完整对比报告 + 原始数据索引）
+- `docs/daily__pipeline_reviews/2026-12-03.md`（年份归一 + 跨段拼接防线、
+  34 份真实产物扫描、判别力验证）
 - `docs/daily__pipeline_reviews/2026-12-01-night-retro.md`（7 个缺陷的共性、
   三条可复用判据、测试工具自身的两个坑、执行层两条经验）
 - `docs/daily__pipeline_reviews/2026-12-01-night.md`（S-20261201-night 过程记录 + 部署细节）
@@ -228,6 +231,27 @@
 
 > 上一版这里有 4 项已完成（DEBT-011 重建、慢 9 倍归因、DEBT-005 长播样本、DEBT-012 文案），
 > 编号还重复了两个 3/4。S-20261201 已清理，只留真正待办的。
+
+**🆕 本轮结论（S-20261206）：WhisperX 评估完毕，不引入**
+
+> 详见 `docs/ASR对比-WhisperX-vs-SenseVoice-2026-12-06.md`。600s 真实直播录音四方案同台：
+>
+> | 方案 | 汉字 | 繁体 | 标点 | 句数 | RTF | 体积 |
+> |---|---|---|---|---|---|---|
+> | Gemini(云端) | 3407 | 0 | 340 | 188 | 0.041 | — |
+> | **SenseVoice(生产)** | **3393** | **0** | **328** | **131** | **0.087** | **239 MB** |
+> | WX-small | 3155 | 260 | 0 | 28 | 0.582 | 824 MB |
+> | WX-large-v3 | 3247 | 210 | 0 | 28 | 1.748 | 3.26 GB |
+>
+> **一句话**：WhisperX 中文水平与 SenseVoice 相当（繁转简后 CER 0.084，
+> 而 SenseVoice↔Gemini 两个独立引擎互差 0.067），但 13.6 倍体积 / 20 倍耗时 / 0 标点。
+> 两个卖点都不成立：词级时间戳 SenseVoice 原生就有（逐字差 <0.1s），说话人分离本项目不需要。
+>
+> **两条新增可复用判据（已写入日复盘）**：
+> 1. 不能用 60s 分桶字数推断「是否漏段」——对跨窗口长段落有系统性偏差。
+>    正确判据是逐字对齐后找 ≥25 字整段删除（实测 small/large-v3 均 0 处）。
+> 2. 跨模型 CER 必须先繁简归一，否则繁体字形会被误算成识别错误
+>    （large-v3 CER 0.178 → 0.084）。
 
 **🆕 本轮新增（S-20261203）**
 
@@ -866,6 +890,27 @@
   - 📌 Evidence: `scripts/audit_nas_job.py#main` 结构层、`wxlive/nas_runner.py#_recheck_stream_end`、
     `tests/test_audit_nas_job.py` 4 条末句判据用例
 
+- **[FAIL-035] 用 60s 分桶字数推断「漏段」，把语速慢误判成丢内容** | Session: S-20261206 | 2026-12-06
+  - 🔧 Approach: 按 60s 窗口统计各引擎汉字数，逐窗对比找「明显偏少」的窗口
+  - 💥 Failure Reason: large-v3 在 300–360s 只有 214 字（SenseVoice 325），据此判定它「漏了一整段」。
+    改用「逐字对齐后找 ≥25 字整段删除」复查：**small 与 large-v3 都是 0 处**。
+    那个窗口只是主播语速慢 + 夹英文（"Hurry to 这个词…"）。
+  - 💡 Lesson: **分桶统计对跨窗口的长段落有系统性偏差**，不能用来判「是否漏内容」。
+    漏段判据要用对齐后的连续删除区间，且阈值要能容忍口语压缩（≥25 字）。
+    这是 §1.7「看到明显不合理的数字先怀疑度量」的又一次现场复现。
+  - 📌 Evidence: `docs/ASR对比-WhisperX-vs-SenseVoice-2026-12-06.md` §4.1、`scripts/asr_bench/evaluate.py`
+
+- **[FAIL-036] 跨模型 CER 未做繁简归一，把字形差异算成识别错误** | Session: S-20261206 | 2026-12-06
+  - 🔧 Approach: 直接对 Whisper 输出与 SenseVoice 输出算字级 CER
+  - 💥 Failure Reason: large-v3 原始 CER 0.178，看起来「明显比 SenseVoice 差一档」。
+    但差异大部分是繁体字形（這個/們/來/時/會），不是识别错。
+    用项目自带 `lexicon.to_simplified` 转简后 CER → **0.084**，
+    与 SenseVoice↔Gemini 两个独立引擎互差 **0.067** 同一量级。
+  - 💡 Lesson: **任何跨模型/跨引擎的文本相似度比较，必须先做字形归一**（繁简、全半角、大小写）。
+    否则度量测的是「输出习惯差异」而不是「准确率差异」。
+    这是 §1.3「结构层 ≠ 内容层」的镜像：**字面差异 ≠ 识别错误**。
+  - 📌 Evidence: `docs/ASR对比-WhisperX-vs-SenseVoice-2026-12-06.md` §4.2、`wxlive/lexicon.py#to_simplified`
+
 ### B4. 🏗️ Technical Debt Register
 
 见 Zone A3 的台账（DEBT-001 ~ DEBT-012）。此处不重复，保持单一事实来源。
@@ -982,6 +1027,24 @@
   - ✅ Decision: `hard`（截断+章节缺失，判失败）/ `soft`（截断但齐全，只提示）/
     不判（无信号）。同 `llm_state()` 的三态思路。
   - 📌 Evidence: `wxlive/digestcheck.py#check_digest`、DEC-022
+
+- **[DEC-028] 本地 ASR 引擎维持 SenseVoice-Small INT8，不引入 WhisperX**
+  | Session: S-20261206 | 2026-12-06
+  - 🔍 Context: King 提出评估 `github.com/m-bain/whisperX`。用 600s 真实直播录音
+    做四方案同台对比（同音频同切片）。
+  - ✅ Decision: **不引入**。理由不是「WhisperX 差」，而是**它解决的问题本项目没有**：
+    ① 准确率其实相当（繁转简后 CER 0.084 vs SenseVoice↔Gemini 互差 0.067）；
+    ② 代价是 13.6 倍体积（3.26 GB）、20 倍耗时（RTF 1.748 vs 0.087）；
+    ③ **0 标点 / 28 个 164 字长块**，下游「按行纠错 + 按句摘要」直接失效；
+    ④ 两个卖点均不成立 —— 词级时间戳 SenseVoice 原生就有（逐字差 <0.1s，
+       产物 `ts_source` 全 `exact` 1273/1273，Gemini 路径反而全 `estimated`）；
+       说话人分离对单人主播零收益（`speaker` 实测 0/1048 非空）。
+  - ❌ Alternatives: ①WhisperX+large-v3+GPU（RTF 会掉到 <0.1，但本项目无 GPU）；
+    ②只借 WhisperX 的对齐能力补时间戳（已证明无收益，SenseVoice 时间戳精度相当）
+  - 🔁 Revisit When: **上 GPU** / 需要**多说话人分离** / 需要**多语种混合**。
+    即使满足，也必须先补**标点模型 + 繁转简**，否则下游不可用。
+  - 📌 Evidence: `docs/ASR对比-WhisperX-vs-SenseVoice-2026-12-06.md`、
+    `scripts/asr_bench/`、FAIL-035、FAIL-036
 
 ---
 
