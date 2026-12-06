@@ -113,6 +113,50 @@ def test_user_stop_is_not_judged(tmp_path: Path):
         runner.shutdown()
 
 
+def _segs(*texts: str) -> list[dict]:
+    return [{"start": float(i), "end": float(i) + 1, "text": t}
+            for i, t in enumerate(texts)]
+
+
+def test_farewell_marker_covers_live_end_phrases():
+    """「直播到这里 / 早点休息」也是下播道别。
+
+    真实末句（`20261130_200205_065a80`）：
+    「好呗，那我们今天就直播到这里啊，各位早点休息哈。」
+    旧词表只有「就到这里」，匹配不到 → 正常收工被判成截断。
+    """
+    from wxlive.nas_runner import classify_stream_end
+
+    assert classify_stream_end("好呗，那我们今天就直播到这里啊，各位早点休息哈。") == "farewell"
+    assert classify_stream_end("今天就到这里，大家晚安。") == "farewell"
+
+
+def test_asr_fragment_at_tail_falls_back_one_sentence():
+    """末句是 `The.` 这类碎片时，往回看一句。
+
+    真实样本 `20261203_190343_fe79a0`：倒数第二句「拜拜。」，最后一句「The.」。
+    """
+    from wxlive.nas_runner import classify_segments_end, verdict_tail_text
+
+    segs = _segs("那今天先讲这么多。", "拜拜。", "The.")
+    assert verdict_tail_text(segs) == "拜拜。"
+    assert classify_segments_end(segs) == "farewell"
+
+
+def test_meaningful_last_sentence_is_not_overridden_by_earlier_farewell():
+    """末句是实义内容时不能因为前一句有「再见」就判正常收工。"""
+    from wxlive.nas_runner import classify_segments_end
+
+    segs = _segs("好，那我们下次再见。", "还有一个家长问天河区的情况。")
+    assert classify_segments_end(segs) == "truncated"
+
+
+def test_punctuation_only_tail_falls_back():
+    from wxlive.nas_runner import classify_segments_end
+
+    assert classify_segments_end(_segs("各位家长拜拜。", "。")) == "farewell"
+
+
 def test_empty_segments_keeps_unknown_and_flag_untouched(tmp_path: Path):
     """没有逐字稿时判不了，不能臆断成正常或截断。"""
     runner, job_id = _runner_and_job(

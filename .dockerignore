@@ -1,12 +1,12 @@
-# 构建上下文排除项（镜像只需要 wxlive/ 与 lexicon/）
+# 构建上下文排除项（仓库根目录，2026-12-06 新增）
 #
-# 注意：docker-compose.yml 里 build.context 是仓库根目录（..），
-# Docker/BuildKit 默认读取**上下文根目录**的 .dockerignore，或与
-# Dockerfile 同名的 `Dockerfile.dockerignore`。本文件放在 docker/ 下，
-# 作为排除清单的维护位置；若要让它在 `context: ..` 下真正生效，
-# 需在仓库根目录放同名文件，或把 Dockerfile 改名为
-# docker/Dockerfile 并同时提供 docker/Dockerfile.dockerignore。
-# 无论用哪种方式，下面这些目录都不该进入构建上下文。
+# 为什么放在根目录：compose 的 build.context 是仓库根（`..`），
+# Docker 只读取**上下文根目录**的 .dockerignore。旧文件放在 docker/ 下，
+# 一直没有生效 —— 实测构建上下文里带着 `docker/data`（1.6 GB 真实录音），
+# 每次重建都要把 1.6 GB 传给 BuildKit。
+#
+# 只排除镜像不需要的东西；下面这些目录都是刻意保留的：
+#   wxlive/  lexicon/  scripts/  docker/requirements-nas.txt  docker/Dockerfile
 
 # 版本库与编辑器
 .git
@@ -45,11 +45,6 @@ venv/
 .~*
 
 # 编辑器/调试留下的备份副本
-#
-# 2026-12-01 实测：容器 `/app/wxlive/` 里躺着 9 个 `.bak-1130*` 文件
-# （`nas_runner.py.bak-1130`、`.bak-1130-1833` 等）。它们不影响运行，
-# 但会随 `COPY wxlive /app/wxlive` 一起进镜像，让「容器里到底是什么代码」
-# 更难判断 —— 排查时不得不逐个确认哪个才是生效版本。
 *.bak
 *.bak-*
 *.orig

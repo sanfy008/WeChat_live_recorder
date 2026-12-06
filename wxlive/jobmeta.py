@@ -30,7 +30,7 @@ from typing import Any, Callable
 
 from .nas_runner import (
     _TRUNCATION_STOP_CODES,
-    classify_stream_end,
+    classify_segments_end,
 )
 
 # `transcript_loader(path) -> dict | None`，便于测试注入。
@@ -69,11 +69,9 @@ def load_transcript(path: str | Path | None) -> dict[str, Any] | None:
     return doc if isinstance(doc, dict) else None
 
 
-def _last_segment_text(doc: dict[str, Any] | None) -> str:
+def _segments(doc: dict[str, Any] | None) -> list[dict]:
     segs = (doc or {}).get("segments") or []
-    if not segs or not isinstance(segs[-1], dict):
-        return ""
-    return str(segs[-1].get("text") or "")
+    return [s for s in segs if isinstance(s, dict)] if isinstance(segs, list) else []
 
 
 def _llm_status_repair(job_id: str, job: dict[str, Any],
@@ -126,7 +124,7 @@ def plan_repairs(jobs: dict[str, Any],
         elif old_verdict:
             new_verdict = old_verdict
         else:
-            new_verdict = classify_stream_end(_last_segment_text(doc))
+            new_verdict = classify_segments_end(_segments(doc))
 
         if new_verdict != old_verdict:
             repairs.append(Repair(

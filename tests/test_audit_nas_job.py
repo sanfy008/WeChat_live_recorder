@@ -186,9 +186,50 @@ def test_residual_hallucination_fails_content(run):
 def test_tail_gap_uses_meta_value_when_present(run):
     """有 meta.tail_gap_seconds 时优先用它，而不是自己算 done_seconds。"""
     meta = {"transcript_complete": True, "tail_gap_seconds": 999.0}
-    code, out = run(_job(done_seconds=3600.0), meta=meta)
+    code, out = run(_job(stop_reason="stream_ended", done_seconds=3600.0), meta=meta)
     assert "tail_gap_seconds=999.0s" in out
     assert "❌ [tail_gap]" in out
+
+
+def test_silence_cut_mid_sentence_fails_structure(run):
+    """静音判停 + 末句没道别 = 我们自己切断了正文，结构层不能打绿。
+
+    真实样本 `20261204_190756_244f0f`：46 秒静音判停，末句「…需要再去冲」，
+    28 分钟后同场直播才续录。旧判据把 `silence_timeout` 一律当正常收工。
+    """
+    code, out = run(_job(stop_reason="silence_timeout", truncated=True,
+                         end_verdict="truncated"))
+    assert code == 1
+    assert "结构层: 未通过" in out
+    assert "末句不完整" in out
+
+
+def test_silence_timeout_tail_silence_is_not_a_content_defect(run):
+    """静音判停的尾静音是规则切出来的，不能按 30s 阈值判内容缺陷。"""
+    meta = {
+        "quality": {"ok": True, "trad_residual": 0, "hallucination_residual": 0},
+        "transcript_complete": True,
+        "tail_gap_seconds": 50.5,
+    }
+    code, out = run(_job(stop_reason="silence_timeout", end_verdict="farewell"),
+                    meta=meta)
+    assert "✅ [tail_gap]" in out
+    assert "静音判停" in out
+    assert "内容层: 通过" in out
+
+
+def test_tail_gap_failure_now_enters_content_summary(run):
+    """tail_gap 的 ❌ 必须进结论 —— 旧代码打了 ❌ 结论仍写「通过」（FAIL-024）。"""
+    meta = {
+        "quality": {"ok": True, "trad_residual": 0, "hallucination_residual": 0},
+        "transcript_complete": True,
+        "tail_gap_seconds": 187.0,
+    }
+    code, out = run(_job(stop_reason="stream_ended_404", end_verdict="farewell"),
+                    meta=meta)
+    assert "❌ [tail_gap]" in out
+    assert "内容层: 未通过" in out
+    assert code == 1
 
 
 def test_llm_partial_fails_structure(run):

@@ -162,6 +162,10 @@ def classify_stop_reason(rec: Any, exit_code: int | None = None) -> tuple[str, s
 FAREWELL_MARKERS = (
     "再见", "拜拜", "不见不散", "明天见", "改天", "下次",
     "下播", "就到这里", "讲到这", "结束了", "到此结束",
+    # 2026-12-06 从真实末句补的两个漏网说法：
+    #   `20261130_200205_065a80` →「好呗，那我们今天就直播到这里啊，各位早点休息哈。」
+    # 旧表只有「就到这里」，匹配不到「直播到这里」，把一场正常收工判成了未道别。
+    "到这里", "早点休息", "晚安",
 )
 
 
@@ -185,6 +189,47 @@ def classify_stream_end(last_text: str) -> str:
     if any(m in tail for m in FAREWELL_MARKERS):
         return "farewell"
     return "truncated"
+
+
+def _looks_like_asr_fragment(text: str) -> bool:
+    """末句是不是「不足以代表收尾」的 ASR 碎片。
+
+    真实样本 `20261203_190343_fe79a0` 的末两句是：
+        倒数第二句：「拜拜。」
+        最后一句  ：「The.」
+    ASR 在尾部吐一个英文碎片，旧判据只看最后一句 → 把正常收工判成截断。
+
+    判据刻意保守（只认这三种），错把真内容当碎片会掩盖真正的截断：
+      - 去掉标点/空白后没有实义字符
+      - 只有一个字符
+      - 纯 ASCII 且长度 <= 4（`The.` / `OK` / `bye`）
+    """
+    core = re.sub(r"[\s\W_]+", "", text or "", flags=re.UNICODE)
+    if not core or len(core) <= 1:
+        return True
+    return all(ord(c) < 128 for c in core) and len(core) <= 4
+
+
+def verdict_tail_text(segments: list[dict] | None) -> str:
+    """返回真正用来判收尾的那一句（末句是 ASR 碎片时回退一句）。"""
+    texts = [str((s or {}).get("text") or "").strip()
+             for s in (segments or [])[-3:]]
+    texts = [t for t in texts if t]
+    if not texts:
+        return ""
+    if len(texts) >= 2 and _looks_like_asr_fragment(texts[-1]):
+        return texts[-2]
+    return texts[-1]
+
+
+def classify_segments_end(segments: list[dict] | None) -> str:
+    """按逐字稿**末尾若干句**判断收尾性质（`classify_stream_end` 的加强版）。
+
+    只有末句是 ASR 碎片时才往回看一句，避免把「道别后又闲聊两句」误判成道别；
+    往回最多看 3 句。
+    """
+    tail = verdict_tail_text(segments)
+    return classify_stream_end(tail) if tail else "unknown"
 
 
 def annotate_stream_loss(stop_code: str, stop_text: str,
@@ -1634,8 +1679,9 @@ class NasJobRunner:
         「录音可能不完整」，它必须跟着末句判据走，不能只由 `stop_reason` 决定。
         """
         segs = segments or []
-        last_text = str(segs[-1].get("text") or "") if segs else ""
-        verdict = classify_stream_end(last_text)
+        # 用「末尾若干句」判，而不是死磕最后一句：ASR 尾部常吐 `The.` 这类碎片。
+        last_text = verdict_tail_text(segs)
+        verdict = classify_segments_end(segs)
 
         with self._lock:
             job = self._jobs.get(job_id)

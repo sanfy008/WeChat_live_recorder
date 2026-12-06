@@ -20,6 +20,9 @@ RUN pip install --no-cache-dir -i https://pypi.tuna.tsinghua.edu.cn/simple -r /a
 
 COPY wxlive /app/wxlive
 COPY lexicon /app/lexicon
+# 运维脚本随镜像走（2026-12-06）：`repair_job_meta.py` / `mine_corrections.py`
+# 都要在容器内直接读 /app/data，之前 scripts/ 没进镜像，只能靠宿主机 scp。
+COPY scripts /app/scripts
 
 RUN mkdir -p /app/data /app/hf_cache
 

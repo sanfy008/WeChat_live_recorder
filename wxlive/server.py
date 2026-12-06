@@ -822,7 +822,7 @@ _DASHBOARD_HTML = r"""<!DOCTYPE html>
           </div>
           <div class="field">
             <label>连续静音判定（秒）</label>
-            <input id="set-silence-seconds" type="number" min="10" max="600" value="40">
+            <input id="set-silence-seconds" type="number" min="10" max="600" value="120">
             <span class="hint">本地实测直播结束通常有约 40 秒连续静音</span>
           </div>
         </div>
@@ -1767,7 +1767,7 @@ async function loadSettingsForm(showToast = false) {
     document.getElementById('set-effort').value = eff;
     document.getElementById('set-auto-stop-silence').checked = s.auto_stop_on_silence !== false;
     document.getElementById('set-min-minutes').value = Math.round(((s.min_record_seconds ?? 300) / 60) * 10) / 10;
-    document.getElementById('set-silence-seconds').value = (s.silence_stop_seconds ?? 40);
+    document.getElementById('set-silence-seconds').value = (s.silence_stop_seconds ?? 120);
     document.getElementById('set-silence-rms').value = (s.silence_rms_threshold ?? 0.002);
     document.getElementById('set-max-hours').value = (s.max_record_hours ?? 8);
     document.getElementById('set-max-gb').value = (s.max_record_gb ?? 2);
@@ -1798,7 +1798,7 @@ async function saveSettings(silent = false) {
     llm_reasoning_effort: document.getElementById('set-effort').value,
     auto_stop_on_silence: document.getElementById('set-auto-stop-silence').checked,
     min_record_seconds: Math.max(0, Math.round(minMins * 60)),
-    silence_stop_seconds: Number(document.getElementById('set-silence-seconds').value || 40),
+    silence_stop_seconds: Number(document.getElementById('set-silence-seconds').value || 120),
     silence_rms_threshold: Number(document.getElementById('set-silence-rms').value || 0.002),
     max_record_hours: Number(document.getElementById('set-max-hours').value || 0),
     max_record_gb: Number(document.getElementById('set-max-gb').value || 0),

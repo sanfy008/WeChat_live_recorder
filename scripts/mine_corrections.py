@@ -75,7 +75,38 @@ def extract_pairs(raw: str, fixed: str) -> list[tuple[str, str]]:
     return pairs
 
 
-def collect(files: list[str], top: int) -> tuple[Counter, dict, dict]:
+def _expand_context(raw: str, fixed: str, i1: int, i2: int,
+                    j1: int, j2: int, span: int = 1) -> tuple[str, str] | None:
+    """把「富→附」扩成「广富→广附」，只在两侧字符确实相同时扩。"""
+    # 只向左扩，不向右扩：右边的字通常是「的/啊」这类虚词，
+    # 扩进来会得到「广富的→广附的」这种没法直接进词表的形态。
+    left = 0
+    while (left < span and i1 - left - 1 >= 0 and j1 - left - 1 >= 0
+           and raw[i1 - left - 1] == fixed[j1 - left - 1]):
+        left += 1
+    if left == 0:
+        return None
+    return raw[i1 - left:i2], fixed[j1 - left:j2]
+
+
+def extract_phrase_pairs(raw: str, fixed: str) -> list[tuple[str, str]]:
+    """带左右各 1 字的词组替换对（单字规则容易误伤，词组才适合进词表）。"""
+    if not raw or not fixed or raw == fixed:
+        return []
+    sm = difflib.SequenceMatcher(None, raw, fixed, autojunk=False)
+    pairs: list[tuple[str, str]] = []
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag != "replace":
+            continue
+        if _is_noise(raw[i1:i2], fixed[j1:j2]):
+            continue
+        pair = _expand_context(raw, fixed, i1, i2, j1, j2)
+        if pair and len(pair[0]) <= 6 and len(pair[1]) <= 6:
+            pairs.append(pair)
+    return pairs
+
+
+def _collect(files: list[str], extractor) -> tuple[Counter, dict, dict]:
     counter: Counter = Counter()
     jobs: dict[tuple[str, str], set[str]] = defaultdict(set)
     example: dict[tuple[str, str], str] = {}
@@ -91,13 +122,21 @@ def collect(files: list[str], top: int) -> tuple[Counter, dict, dict]:
                 continue
             raw = str(seg.get("raw_text") or "")
             fixed = str(seg.get("text") or "")
-            for pair in extract_pairs(raw, fixed):
+            for pair in extractor(raw, fixed):
                 counter[pair] += 1
                 jobs[pair].add(job_key)
                 if pair not in example:
                     text = fixed or raw
                     example[pair] = text[:60]
     return counter, jobs, example
+
+
+def collect(files: list[str], top: int = 40) -> tuple[Counter, dict, dict]:
+    return _collect(files, extract_pairs)
+
+
+def collect_phrases(files: list[str]) -> tuple[Counter, dict, dict]:
+    return _collect(files, extract_phrase_pairs)
 
 
 def format_report(counter: Counter, jobs: dict, example: dict, top: int) -> str:
@@ -126,8 +165,13 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     counter, jobs, example = collect(files, args.top)
-    print(f"扫描 {len(files)} 份逐字稿，得到 {len(counter)} 种替换\n")
+    print(f"扫描 {len(files)} 份逐字稿，得到 {len(counter)} 种字符级替换\n")
     print(format_report(counter, jobs, example, args.top))
+
+    phrases, pjobs, pexample = collect_phrases(files)
+    print(f"\n## 带上下文词组（适合进 `corrections_asr_only`）\n")
+    print(f"共 {len(phrases)} 种；下面是前 {args.top}：\n")
+    print(format_report(phrases, pjobs, pexample, args.top))
 
     if args.json_out:
         rows = [

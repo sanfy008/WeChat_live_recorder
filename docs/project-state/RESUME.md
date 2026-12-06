@@ -1,6 +1,6 @@
 ---
-updated: 2026-12-03T20:00:00+08:00
-session: S-20261203
+updated: 2026-12-06T09:55:00+08:00
+session: S-20261206
 project_version: v0.5.0
 status: active
 evidence_level: mixed
@@ -11,6 +11,19 @@ evidence_level: mixed
 > 一分钟确认当前契约，再按证据继续工作。历史细节见 `Handover Book.md` 与日复盘。
 
 ## Current Contract
+
+- **本轮（S-20261206，全量 799 passed / 74.6s）**：最近一周（11-30~12-04）17 场真实任务复盘，
+  修掉两类「判据算出来却没落到字段」的问题，并把静音阈值从 40s 放宽到 120s：
+  ① `truncated` 不再只由 `stop_reason` 决定，改为跟随 `end_verdict`
+     （farewell → False；silence_timeout/watchdog + 末句未道别 → True）——
+     此前 9 场末句是「拜拜」的任务一直挂「录音可能不完整」。
+  ② `20261204_190756_244f0f` 在正文中间被 46s 静音切断，28 分钟后同场直播才重录
+     （`20261204_193852_356e35` 开头直接续讲）→ 默认阈值 120s，且静音收尾也要判末句。
+  另：道别词补「到这里/早点休息/晚安」，末句是 `The.` 这类 ASR 碎片时回退一句；
+  摘要标题规整（丢模型自带 H1、去 prompt 括号说明）；短稿不再报「长度比异常」；
+  新增 `scripts/repair_job_meta.py`（历史回填 61 条，已执行 + 重启）与
+  `scripts/mine_corrections.py`；compose 加日志轮转，根目录新增 `.dockerignore`
+  把构建上下文从 1.6 GB 降下来。镜像 `02568e8d237c`，健康检查 200。
 
 - **本轮追加二（S-20261203 第三轮，全量 767 passed / 99.85s）**：结构层消费
   `end_verdict`。`normal_stop = stop_reason in NORMAL_STOPS or end_verdict == 'farewell'`。
@@ -245,8 +258,34 @@ cd /vol1/1000/docker/wxlive-nas/docker && sudo docker compose up -d --build
 
 ## One Next Action
 
-> **2026-12-03 更新**：NAS 容器已重建（镜像 `39c127933791`），
-> `469ca5a` + 审计改动已生效并通过三层验收。下一步只需等下一场真实产物。
+> **2026-12-06 更新**：最近一周 17 场任务复盘完毕，判据已修并部署
+> （镜像 `02568e8d237c`，全量 799 passed）。下一步不是再改代码，是让真实数据验证。
+
+- **action（P1）**: 把 `docs/词表候选-2026-12-06.md` 里 20 条「可安全进」的同音词组
+  交给 09-WeChat_analysis 主表的 `corrections_asr_only`，走 `scripts/sync_lexicon.py`
+  门禁同步到本项目。
+- **为什么**: 40 份逐字稿里挖出 6889 种字符级替换，Top 20 全是学校名同音字
+  （`华富→华附` 187 次 / 21 场、`广富→广附` 176 次 / 21 场、`省时→省实` 117 次 / 18 场）。
+  这些本可以确定性纠正，不该依赖 LLM；LLM 某批失败时它们就整段漏掉。
+- **completion check**: 同步后跑一场真实直播，再跑
+  `docker exec wxlive-nas python scripts/mine_corrections.py --data-dir /app/data --top 40`，
+  这 20 条候选的 count 应降到 0（新产物不再出现）——不是「词表里已经有了」。
+
+- **action（P1，独立）**: 录音分段 + 合并。静音判停后若签名 URL 仍有效，续录到分段文件，
+  收尾合并。根治 `20261204_190756_244f0f` 那种「一场直播被切成两段、中间 18 分钟丢失」。
+- **blocker**: 先确认签名 URL 的 `ctt` 有效期与续录是否会被 CDN 拒绝（参考
+  `playbooks/proxy-network.md` 与 `docs/同类项目借鉴-2026-12-06.md`）。
+- **completion check**: 合成一场「中途静音 150 秒再恢复」的测试流，产物应为**一个**任务，
+  句数与音频时长覆盖连续，且 `end_verdict=farewell`。
+
+- **action（P2）**: 下一场真实直播后跑
+  `docker exec wxlive-nas python scripts/repair_job_meta.py --data-dir /app/data`
+  → 应输出「没有需要修复的字段」。这是 `truncated` 新判据在新产物上生效的验收。
+  **注意：任何直接改 `jobs.json` 的操作之后都必须重启容器**，否则运行中的进程
+  会用内存副本覆盖回旧值（本轮实测）。
+
+> 历史（2026-12-03）：NAS 容器已重建（镜像 `39c127933791`），
+> `469ca5a` + 审计改动已生效并通过三层验收。
 
 - **✅ 已完成（2026-12-03 部署）**: NAS 容器已重建，镜像 `39c127933791`，
   `active_count=0` 时执行；三层验收全过（health/job_count 34→34、
@@ -286,7 +325,11 @@ cd /vol1/1000/docker/wxlive-nas/docker && sudo docker compose up -d --build
 
 ## Read First
 
-- `docs/daily__pipeline_reviews/2026-12-03.md`（**先读这份**：年份/单位归一、跨段拼接防线、
+- `docs/daily__pipeline_reviews/2026-12-06.md`（**先读这份**：最近一周 17 场复盘、
+  `truncated` 跟随末句判据、静音 40→120s 的真实切段证据、失效率清单）
+- `docs/词表候选-2026-12-06.md`（6889 种纠错对里可安全进词表的 20 条）
+- `docs/同类项目借鉴-2026-12-06.md`（stream-rec / olive / finesub / FunASR 等 9 个项目）
+- `docs/daily__pipeline_reviews/2026-12-03.md`（年份/单位归一、跨段拼接防线、
   34 份真实产物扫描、判别力验证；追加节：审计消费 `digest_quality`、旧 schema 重算；
   追加二：结构层消费 `end_verdict`，404 + farewell 判正常收工）
 - `docs/daily__pipeline_reviews/2026-12-01-night-retro.md`（7 个缺陷的共性、

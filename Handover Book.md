@@ -70,6 +70,20 @@
   已补 `meta.text`（含 `elapsed_seconds` / `seconds_per_line` / `retry_count` / 失败批）。
   全量 **618 passed**（591 → 618）。
 
+- **[S-20261206] 最近一周 17 场运行复盘：收尾判据两个方向都在骗人**：
+  ① 9 场末句「拜拜/明天见」`end_verdict=farewell`，但 `truncated` 从未回写 →
+  网页一直挂「录音可能不完整」。改为 `truncated` 跟随末句判据
+  （farewell→False；silence_timeout/watchdog + 未道别→True）。
+  ② `20261204_190756_244f0f` 在正文中间被 46 秒静音切断，28 分钟后
+  `20261204_193852_356e35` 才续录，**中间约 18 分钟内容丢失**，两段都显示 completed
+  → 默认阈值 40s→120s，静音收尾也要判末句。
+  另：道别词补「到这里/早点休息/晚安」；末句是 `The.` 碎片时回退一句；
+  摘要标题规整（重复 H1 + prompt 括号说明）；短稿不再报长度比异常；
+  历史回填 61 条（`scripts/repair_job_meta.py`）；新增纠错对挖掘
+  （6889 种替换，20 条安全候选见 `docs/词表候选-2026-12-06.md`）；
+  compose 日志轮转 3×10MB；根 `.dockerignore` 把构建上下文从 1.6 GB 降下来。
+  镜像 `02568e8d237c`，全量 **799 passed**（767 → 799）。
+
 **🚧 Work In Progress（进行中）**
 
 - **[S-20261128] v0.5.0 已交付并可用**：NAS 令牌可见/可存、体检能鉴别令牌对错、版本号收口单一真相源 + 标题栏源码指纹。全量 **591 passed**。
@@ -216,8 +230,12 @@
 
 **🗂️ Latest Daily Review（最近一份日复盘）**
 
-- `docs/daily__pipeline_reviews/2026-12-03.md`（**本轮回溯**：年份归一 + 跨段拼接防线、
-  34 份真实产物扫描、判别力验证）← **接手先读这份**
+- `docs/daily__pipeline_reviews/2026-12-06.md`（**本轮回溯**：最近一周 17 场任务复盘、
+  `truncated` 跟随 `end_verdict`、静音 40→120s 的切段证据、历史回填 61 条）← **接手先读这份**
+- `docs/词表候选-2026-12-06.md`（40 份真实逐字稿挖出的 6889 种纠错对，20 条安全候选）
+- `docs/同类项目借鉴-2026-12-06.md`（stream-rec / olive / LiveRecorder / finesub / FunASR）
+- `docs/daily__pipeline_reviews/2026-12-03.md`（年份归一 + 跨段拼接防线、
+  34 份真实产物扫描、判别力验证）
 - `docs/daily__pipeline_reviews/2026-12-01-night-retro.md`（7 个缺陷的共性、
   三条可复用判据、测试工具自身的两个坑、执行层两条经验）
 - `docs/daily__pipeline_reviews/2026-12-01-night.md`（S-20261201-night 过程记录 + 部署细节）
@@ -229,7 +247,17 @@
 > 上一版这里有 4 项已完成（DEBT-011 重建、慢 9 倍归因、DEBT-005 长播样本、DEBT-012 文案），
 > 编号还重复了两个 3/4。S-20261201 已清理，只留真正待办的。
 
-**🆕 本轮新增（S-20261203）**
+**🆕 本轮新增（S-20261206）**
+
+1. **🔴 词表候选回流（P1）**：`docs/词表候选-2026-12-06.md` 的 20 条同音词组
+   交给 09-WeChat_analysis 主表 → `corrections_asr_only` → `sync_lexicon.py` 门禁同步。
+   验收：同步后跑一场真实直播，`mine_corrections.py` 里这些候选 count 归零。
+2. **🔴 录音分段 + 合并（P1）**：静音判停后若 URL 仍有效，续录到分段文件再合并，
+   根治「一场直播被切成两段、中间十几分钟丢失」。先确认 `ctt` 有效期。
+3. **🟡 下一场后跑一次 `repair_job_meta.py`（P2）**：应输出「没有需要修复的字段」。
+   **改 `jobs.json` 后必须重启容器**，否则内存副本会覆盖回旧值。
+
+**🆕 上一轮新增（S-20261203）**
 
 - **✅ 部署本轮 `digestcheck` 到 NAS（2026-12-03 已完成）**：容器重建为
   镜像 `39c127933791`，三层验收全过；容器内 `_attach_digest_quality`
@@ -866,6 +894,42 @@
   - 📌 Evidence: `scripts/audit_nas_job.py#main` 结构层、`wxlive/nas_runner.py#_recheck_stream_end`、
     `tests/test_audit_nas_job.py` 4 条末句判据用例
 
+- **[FAIL-035] `end_verdict` 算出来却不回写 `truncated`，UI 一直挂假警告** | Session: S-20261206 | 2026-12-06
+  - 🔧 Approach: `_recheck_stream_end()` 只 `_update_job(end_verdict=verdict)`；
+    `truncated` 在录制收尾时按 `stop_reason` 定死，之后没人改。UI 只看 `truncated`。
+  - 💥 Failure Reason: 9 场 `stream_ended_404` 的末句都是「拜拜 / 明天见」，
+    日志已经打印「属正常收工」，详情页仍显示「录音可能不完整」。
+    **判据、日志、展示字段三个地方各说各话。**
+  - 💡 Lesson: **谁消费哪个字段，就必须把那个字段改对**。做判据时问一句
+    「这个结论最终由哪个字段展示给用户？」，而不是「我算出来了就算完成」。
+  - 📌 Evidence: 12-02~12-04 共 9 场 `farewell + truncated=True`；
+    `tests/test_stream_end_verdict.py` 6 条；修复后全库 `farewell=32 / truncated 标记=3`
+
+- **[FAIL-036] 静音判停默认值拍自单次测试，在真实数据上把正文切断** | Session: S-20261206 | 2026-12-06
+  - 🔧 Approach: `silence_stop_seconds=40`，依据是「2026-11-17 那场末尾正好 40.0 秒静音」。
+  - 💥 Failure Reason: `20261204_190756_244f0f` 在 19:20:31 因 46 秒静音停止，
+    末句「…还有哪一些需要再去冲」正在讲华附/广外；19:38 的下一场开头
+    「情况下的这些路径呢…」直接续讲 —— 同一场直播被切成两段，
+    **中间约 18 分钟没录到，两段都标 completed**。
+  - 💡 Lesson: **默认值要按「误判代价」定，不是按「上次观察到的边界值」定**。
+    少录 18 分钟的代价远大于多录 2 分钟静音；代价不对称就往安全侧偏。
+    另外 `silence_timeout` 一直被当成「正常收工」跳过末句判据，等于关掉了一道保险。
+  - 📌 Evidence: `20261204_190756_244f0f` + `20261204_193852_356e35` 的末句/首句；
+    `docs/daily__pipeline_reviews/2026-12-06.md`
+
+- **[FAIL-037] 审计对「被自己切断」的场次打绿灯，且 `tail_gap` 的 ❌ 不进结论** | Session: S-20261206 | 2026-12-06
+  - 🔧 Approach: `NORMAL_STOPS = {user_stop, silence_timeout, stream_ended}`，
+    `silence_timeout` 一律算正常收工；`tail_gap` 的判定打印在明细里，
+    但 `content_ok` 的布尔式没读它。
+  - 💥 Failure Reason: `20261204_190756_244f0f` 被 46 秒静音切断、末句正在讲华附，
+    审计仍 `结构层: 通过`；同时 `tail_gap=50.5s` 打了 ❌，结论仍写 `内容层: 通过`。
+    这正是本轮要抓的缺陷，**审计自己却看不见**。
+  - 💡 Lesson: ①「我们主动切的」不能算「正常收工」—— 必须结合末句判据；
+    ② 明细里出现 ❌ 就要回答「它进没进最终布尔式」（FAIL-024 第三次复发）。
+  - 📌 Evidence: `scripts/audit_nas_job.py#main`；修复后三场复验
+    `3970f3 → exit 0`、`244f0f / 6460dc → exit 1`；
+    `tests/test_audit_nas_job.py` 新增 4 条（41 passed）
+
 ### B4. 🏗️ Technical Debt Register
 
 见 Zone A3 的台账（DEBT-001 ~ DEBT-012）。此处不重复，保持单一事实来源。
@@ -873,6 +937,57 @@
 ---
 
 ## Zone C — Session Archive（冻结区，新快照在最上方）
+
+---
+
+### 📸 Session Snapshot: S-20261206 | v0.5.0 | 2026-12-06 09:55
+
+**Session Summary**: King 要求「对最近一周的运行做全面复盘」。直接查 NAS 上 40 个真实任务
+（17 场在 11-30~12-04），发现**收尾判据两个方向都在骗人**：
+
+1. **9 场末句是「拜拜 / 明天见」，网页却一直挂「录音可能不完整」** ——
+   `_recheck_stream_end()` 算了 `end_verdict=farewell`，但从不回写 `truncated`，
+   而 UI 只看 `truncated`。
+2. **12-04 19:07 那场在正文中间被 46 秒静音切断**：末句「…还有哪一些需要再去冲」，
+   19:38 的下一场开头「情况下的这些路径呢…」—— 同一场直播被切成两段，
+   中间约 18 分钟没录到，两段都显示 completed。默认阈值 40s 太短。
+
+修复：`truncated` 跟随末句判据；静音默认 120s；道别词补「到这里/早点休息/晚安」；
+末句是 `The.` 这类 ASR 碎片时回退一句；摘要标题规整（重复 H1 + prompt 括号说明）；
+短稿不再报长度比异常。新增 `scripts/repair_job_meta.py`（历史回填 61 条）与
+`scripts/mine_corrections.py`（6889 种纠错对，20 条安全候选）。同类项目调研见
+`docs/同类项目借鉴-2026-12-06.md`（stream-rec / olive / LiveRecorder / finesub / FunASR）。
+
+**Delta from Previous Save (增量变化)**
+
+- 📁 New files:
+  - `wxlive/jobmeta.py`（历史元数据修复的纯函数层）
+  - `scripts/repair_job_meta.py`（dry-run 默认，写前备份）
+  - `scripts/mine_corrections.py`（字符级 + 词组级纠错对挖掘）
+  - `tests/test_stream_end_verdict.py`（13 条）、`tests/test_jobmeta.py`（8 条）、
+    `tests/test_mine_corrections.py`（7 条）
+  - `.dockerignore`（根目录，构建上下文 1.6 GB → 几 MB）
+  - `docs/daily__pipeline_reviews/2026-12-06.md`
+  - `docs/词表候选-2026-12-06.md`、`docs/同类项目借鉴-2026-12-06.md`
+- ✏️ Modified files:
+  - `wxlive/nas_runner.py`：`_recheck_stream_end` 回写 `truncated`；
+    `_TRUNCATION_STOP_CODES`；`classify_segments_end` / `verdict_tail_text`；
+    静音默认 120s；道别词 +3
+  - `wxlive/mdview.py`：`normalize_digest()`，`compose_md` 统一走它
+  - `wxlive/digestcheck.py`：长度比上限加短稿豁免
+  - `wxlive/server.py`：详情页「末句: 已正常收工」chip；网页静音默认值 120
+  - `docker/Dockerfile`：`COPY scripts /app/scripts`
+  - `docker/docker-compose.yml`：日志轮转 3×10MB
+
+**Lessons**
+
+- 💡 **「判据算出来了」和「字段被改了」是两件事**：`end_verdict` 写了三个月，
+  `truncated` 一次都没跟着动。UI 消费哪个字段，就必须把那个字段改对。
+- 💡 **代价不对称时，默认值往安全侧偏**：误停丢 18 分钟内容，晚停只多几十 KB 静音。
+- 💡 **改 `jobs.json` 后必须重启容器**：运行中的进程持有内存副本，
+  下一次写盘会把回填结果覆盖回去（本轮实测过这个风险）。
+- 📌 Evidence: `20261204_190756_244f0f` / `20261204_193852_356e35` 的末句与首句可直接拼接；
+  `docs/词表候选-2026-12-06.md` 的复现命令。
 
 ---
 

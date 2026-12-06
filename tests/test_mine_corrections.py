@@ -31,6 +31,14 @@ def test_ignores_identical_text():
     assert M.extract_pairs("一样", "一样") == []
 
 
+def test_phrase_pairs_add_one_char_context():
+    """单字规则会误伤（富→附 会毁掉「富裕」），词组才适合进词表。"""
+    assert M.extract_phrase_pairs("南沙广富的择优", "南沙广附的择优") == [("广富", "广附")]
+    assert M.extract_phrase_pairs("天河华师", "天河华附") == [("华师", "华附")]
+    # 两侧都没有共同字符可扩 → 不产出，避免造出跨句规则
+    assert M.extract_phrase_pairs("甲", "乙") == []
+
+
 def test_collect_counts_jobs_and_examples(tmp_path: Path):
     d = tmp_path / "transcripts"
     for i, name in enumerate(("jobA", "jobB")):
