@@ -12,6 +12,11 @@
 - `llm_status`：`ok` 但 `meta.text.fix.failed_batches` 非空 → partial
 
 `--apply` 写盘前会把原文件备份成 `jobs.json.bak-<时间戳>`。
+
+⚠ **`--apply` 之后必须重启容器**：服务进程在内存里持有一份 jobs 副本，
+下一次任何写操作都会把整份副本落盘，把修复覆盖回去（2026-12-06 实测过这个风险）。
+
+    docker restart wxlive-nas
 """
 
 from __future__ import annotations
@@ -83,6 +88,7 @@ def main(argv: list[str] | None = None) -> int:
     changed = apply_repairs(jobs, repairs)
     _atomic_write_json(jobs_path, jobs)
     print(f"\n已写盘：{changed} 条；备份 {backup.name}")
+    print("⚠ 请重启容器让新值生效：docker restart wxlive-nas")
     return 0
 
 
