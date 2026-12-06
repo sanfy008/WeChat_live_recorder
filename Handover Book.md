@@ -82,7 +82,9 @@
   历史回填 61 条（`scripts/repair_job_meta.py`）；新增纠错对挖掘
   （6889 种替换，20 条安全候选见 `docs/词表候选-2026-12-06.md`）；
   compose 日志轮转 3×10MB；根 `.dockerignore` 把构建上下文从 1.6 GB 降下来。
-  镜像 `02568e8d237c`，全量 **799 passed**（767 → 799）。
+  审查收口补充：已合入 `main` 并统一凌晨 WhisperX 评估与上午运行复盘的文档/FAIL 编号；
+  补齐 `jobmeta` 有稿必重算、连续多碎片回退、`user_stop` 落盘与设置页提示文案。
+  镜像 `1f0eecd070a1`，全量 **804 passed**（767 → 804）。
 
 **🚧 Work In Progress（进行中）**
 
