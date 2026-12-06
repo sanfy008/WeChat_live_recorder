@@ -823,7 +823,7 @@ _DASHBOARD_HTML = r"""<!DOCTYPE html>
           <div class="field">
             <label>连续静音判定（秒）</label>
             <input id="set-silence-seconds" type="number" min="10" max="600" value="120">
-            <span class="hint">本地实测直播结束通常有约 40 秒连续静音</span>
+            <span class="hint">默认 120 秒（避免主播中途短暂停顿误判停播）</span>
           </div>
         </div>
         <div class="form-2col">

@@ -119,20 +119,30 @@ def plan_repairs(jobs: dict[str, Any],
         # 一个不依赖 json_path 的 loader，而生产路径行为不变。
         doc = loader(str(job.get("json_path") or ""))
 
+        segs = _segments(doc)
         if stop == "user_stop":
             new_verdict = "user_stopped"
+        elif segs:
+            # 有逐字稿时始终按当前最新判据重算，避免旧词表/碎片规则留下的错误 verdict 永远修不到。
+            new_verdict = classify_segments_end(segs)
         elif old_verdict:
             new_verdict = old_verdict
         else:
-            new_verdict = classify_segments_end(_segments(doc))
+            new_verdict = "unknown"
 
         if new_verdict != old_verdict:
+            if stop == "user_stop":
+                verdict_reason = "主动停止归一"
+            elif not old_verdict:
+                verdict_reason = "按末句补判"
+            else:
+                verdict_reason = "按最新末句判据重算"
             repairs.append(Repair(
                 job_id=job_id,
                 field="end_verdict",
                 old=old_verdict,
                 new=new_verdict,
-                reason="按末句补判" if not old_verdict else "主动停止归一",
+                reason=verdict_reason,
             ))
 
         old_trunc = job.get("truncated")

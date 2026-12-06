@@ -211,14 +211,15 @@ def _looks_like_asr_fragment(text: str) -> bool:
 
 
 def verdict_tail_text(segments: list[dict] | None) -> str:
-    """返回真正用来判收尾的那一句（末句是 ASR 碎片时回退一句）。"""
+    """返回真正用来判收尾的那一句（末句是 ASR 碎片时往回跳过，最多看 3 句）。"""
     texts = [str((s or {}).get("text") or "").strip()
              for s in (segments or [])[-3:]]
     texts = [t for t in texts if t]
     if not texts:
         return ""
-    if len(texts) >= 2 and _looks_like_asr_fragment(texts[-1]):
-        return texts[-2]
+    for t in reversed(texts):
+        if not _looks_like_asr_fragment(t):
+            return t
     return texts[-1]
 
 
@@ -1688,10 +1689,11 @@ class NasJobRunner:
             if not job:
                 return verdict
             stop_code = str(job.get("stop_reason") or "")
-            # 主动停止：记录判据但不改文案（用户已经明确表示不需要这场）。
-            if stop_code == "user_stop":
-                job["end_verdict"] = "user_stopped"
-                return "user_stopped"
+
+        # 主动停止：记录判据并落盘，但不改 truncated、不打扰人（用户已经明确表示不需要这场）。
+        if stop_code == "user_stop":
+            self._update_job(job_id, end_verdict="user_stopped", persist=True)
+            return "user_stopped"
 
         # ---- truncated 必须跟着末句判据走，而不是只由停止方式决定 ----
         #

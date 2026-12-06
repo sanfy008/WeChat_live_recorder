@@ -123,3 +123,26 @@ def test_loader_reads_real_file(tmp_path: Path):
     assert _fields(repairs, "J1")["end_verdict"] == "farewell"
     assert _fields(repairs, "J2")["end_verdict"] == "unknown"
     assert _fields(repairs, "J3")["end_verdict"] == "unknown"
+
+
+def test_stale_truncated_verdict_recomputed_when_doc_present():
+    """旧版判据已写过 end_verdict='truncated' 时，有逐字稿仍应按新判据重算。"""
+    doc = {
+        "segments": [
+            {"start": 0.0, "end": 1.0, "text": "那我们今天就直播到这里，拜拜。"},
+            {"start": 1.0, "end": 1.5, "text": "The."},
+        ],
+        "meta": {"text": {"fix": {}}},
+    }
+    jobs = {"J1": _job(stop_reason="stream_ended_404", end_verdict="truncated", truncated=True)}
+    repairs = plan_repairs(jobs, transcript_loader=lambda p: doc)
+    got = _fields(repairs)
+    assert got["end_verdict"] == "farewell"
+    assert got["truncated"] is False
+
+
+def test_missing_doc_preserves_existing_end_verdict():
+    """逐字稿不存在时，不应把已有的 end_verdict 覆盖成 unknown。"""
+    jobs = {"J1": _job(stop_reason="stream_ended_404", end_verdict="farewell", truncated=False)}
+    repairs = plan_repairs(jobs, transcript_loader=lambda p: None)
+    assert repairs == []

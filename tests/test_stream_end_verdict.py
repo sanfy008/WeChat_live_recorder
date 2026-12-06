@@ -99,7 +99,7 @@ def test_stream_ended_does_not_create_new_truncation_noise(tmp_path: Path):
 
 
 def test_user_stop_is_not_judged(tmp_path: Path):
-    """用户主动停止：只记 user_stopped，不改 truncated、不打扰人。"""
+    """用户主动停止：记 user_stopped 并落盘，不改 truncated、不打扰人。"""
     runner, job_id = _runner_and_job(
         tmp_path, stop_reason="user_stop", truncated=False)
     try:
@@ -109,6 +109,8 @@ def test_user_stop_is_not_judged(tmp_path: Path):
         assert got["end_verdict"] == "user_stopped"
         assert got["truncated"] is False
         assert "主播可能还在播" not in "".join(got["logs"])
+        saved = json.loads((tmp_path / "jobs.json").read_text(encoding="utf-8"))
+        assert saved[job_id]["end_verdict"] == "user_stopped"
     finally:
         runner.shutdown()
 
@@ -155,6 +157,15 @@ def test_punctuation_only_tail_falls_back():
     from wxlive.nas_runner import classify_segments_end
 
     assert classify_segments_end(_segs("各位家长拜拜。", "。")) == "farewell"
+
+
+def test_multiple_asr_fragments_at_tail_all_skipped():
+    """尾部连续多个碎片（如 `The.` + `。`）应全部跳过，落回前一句道别。"""
+    from wxlive.nas_runner import classify_segments_end, verdict_tail_text
+
+    segs = _segs("各位家长拜拜。", "The.", "。")
+    assert verdict_tail_text(segs) == "各位家长拜拜。"
+    assert classify_segments_end(segs) == "farewell"
 
 
 def test_empty_segments_keeps_unknown_and_flag_untouched(tmp_path: Path):
