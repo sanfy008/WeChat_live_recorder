@@ -1,0 +1,1035 @@
+"""NAS Web Console 跨场 AI 智能整理分析（insights）后端服务。
+
+以独立服务类 `InsightsService(runner)` 封装后台构建、块级进度、模型自动切换、
+人工核实裁决、视图读取、一致性复核与知识库 ZIP 导出，避免膨胀 `nas_runner.py`
+或 `server.py`。
+"""
+
+from __future__ import annotations
+
+import io
+import json
+import threading
+import time
+import zipfile
+from collections import Counter, defaultdict
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+from . import blocks as blocks_mod
+from . import extract, profile, registry, schema, store, verify, views
+
+_VALID_MODES = ("incremental", "full", "no_fetch")
+_VALID_CATEGORIES = ("quick", "topics", "schools")
+_QUICK_DOCS: tuple[tuple[str, str], ...] = (
+    ("INDEX", "总览导航"),
+    ("calendar", "招生动作与时间节点日历"),
+    ("weekly_diff", "增量情报速览"),
+)
+_QUICK_NAMES = frozenset(name for name, _ in _QUICK_DOCS)
+_MAX_LOGS = 200
+_EXPORT_MAX_BYTES = 128 * 1024 * 1024
+
+
+def _now_iso() -> str:
+    return datetime.now().isoformat(timespec="seconds")
+
+
+def _now_hms() -> str:
+    return datetime.now().strftime("%H:%M:%S")
+
+
+def _default_run_state() -> dict[str, Any]:
+    return {
+        "status": "idle",
+        "mode": "",
+        "started_at": "",
+        "finished_at": "",
+        "sessions_total": 0,
+        "sessions_done": 0,
+        "current_session": "",
+        "chunks_total": 0,
+        "chunks_done": 0,
+        "chunks_cached": 0,
+        "chunks_fetched": 0,
+        "chunks_failed": 0,
+        "active_model": "",
+        "switched_events": [],
+        "logs": [],
+        "error": "",
+    }
+
+
+def _copy_state(state: dict[str, Any]) -> dict[str, Any]:
+    out = dict(state)
+    out["switched_events"] = [dict(ev) for ev in (state.get("switched_events") or [])]
+    out["logs"] = list(state.get("logs") or [])
+    return out
+
+
+def _read_json_dict(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _dedupe_entity_rows(rows: list[dict], prefix: str) -> tuple[list[dict], int]:
+    kept, merged = profile.dedupe_similar(rows)
+    seen: set[tuple[str, str]] = set()
+    deduped: list[dict] = []
+    for r in kept:
+        k = (str((r.get("anchor") or {}).get("session") or ""), str(r.get("claim") or ""))
+        if k in seen:
+            continue
+        seen.add(k)
+        deduped.append(r)
+    return profile.assign_ids(deduped, prefix), len(merged)
+
+
+class InsightsService:
+    """跨场知识库后端服务。"""
+
+    def __init__(self, runner: Any) -> None:
+        self.runner = runner
+        base_dir = getattr(runner, "data_dir", None) or getattr(runner, "output_dir", None)
+        self.data_dir = Path(base_dir)
+        self.transcripts_dir = Path(
+            getattr(runner, "transcripts_dir", None) or (self.data_dir / "transcripts")
+        )
+        self._lock = threading.Lock()
+        self._cancel_event = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._state: dict[str, Any] = self._load_initial_state()
+        if hasattr(runner, "set_on_job_completed"):
+            runner.set_on_job_completed(self.on_session_completed)
+
+    def _run_state_path(self) -> Path:
+        return store.root(self.data_dir) / "run_state.json"
+
+    def _load_initial_state(self) -> dict[str, Any]:
+        base = _default_run_state()
+        raw = _read_json_dict(self._run_state_path())
+        if not raw:
+            return base
+
+        for key in (
+            "status", "mode", "started_at", "finished_at",
+            "current_session", "active_model", "error",
+        ):
+            if raw.get(key) is not None:
+                base[key] = str(raw[key])
+        for key in (
+            "sessions_total", "sessions_done",
+            "chunks_total", "chunks_done", "chunks_cached",
+            "chunks_fetched", "chunks_failed",
+        ):
+            if raw.get(key) is not None:
+                try:
+                    base[key] = int(raw[key])
+                except (TypeError, ValueError):
+                    pass
+        if isinstance(raw.get("switched_events"), list):
+            base["switched_events"] = [
+                dict(ev) for ev in raw["switched_events"] if isinstance(ev, dict)
+            ]
+        if isinstance(raw.get("logs"), list):
+            base["logs"] = [str(x) for x in raw["logs"]][-_MAX_LOGS:]
+
+        if base["status"] == "running":
+            base["status"] = "interrupted"
+            if not base["finished_at"]:
+                base["finished_at"] = _now_iso()
+            base["logs"] = (base["logs"] + [f"[{_now_hms()}] 检测到上次任务未正常结束，状态已重置为 interrupted"])[-_MAX_LOGS:]
+            try:
+                store.atomic_write_json(self._run_state_path(), base)
+            except OSError:
+                pass
+        return base
+
+    def _persist_state_locked(self) -> None:
+        try:
+            store.atomic_write_json(self._run_state_path(), self._state)
+        except OSError:
+            pass
+
+    def _append_log_locked(self, msg: str) -> None:
+        logs = self._state.setdefault("logs", [])
+        logs.append(f"[{_now_hms()}] {msg}")
+        if len(logs) > _MAX_LOGS:
+            del logs[:-_MAX_LOGS]
+
+    def _is_running_locked(self) -> bool:
+        return bool(self._thread is not None and self._thread.is_alive())
+
+    def get_run_state(self) -> dict[str, Any]:
+        with self._lock:
+            return _copy_state(self._state)
+
+    def _get_llm_raw_config(self) -> dict[str, Any]:
+        if hasattr(self.runner, "get_insights_llm_config"):
+            raw = self.runner.get_insights_llm_config() or {}
+            if isinstance(raw, dict):
+                return raw
+        return {}
+
+    def get_overview(self) -> dict[str, Any]:
+        root_dir = store.root(self.data_dir)
+        report_dict = _read_json_dict(root_dir / "full_report.json")
+        disk_sessions = store.scan_transcripts(self.transcripts_dir)
+        overrides = store.load_overrides(self.data_dir)
+        cfg = self._get_llm_raw_config()
+        health = report_dict.get("health") if isinstance(report_dict.get("health"), dict) else {}
+
+        return {
+            "run": self.get_run_state(),
+            "report": report_dict,
+            "summary": {
+                "has_data": bool(report_dict) or (root_dir / "INDEX.md").exists(),
+                "schools_count": int(report_dict.get("schools_count") or 0),
+                "topics_count": int(report_dict.get("topics_count") or 0),
+                "assertions_count": int(report_dict.get("assertions_count") or 0),
+                "calendar_count": int(report_dict.get("calendar_count") or 0),
+                "sessions_total": len(disk_sessions),
+                "sessions_complete": int(health.get("sessions_complete") or 0),
+                "problems_count": len(health.get("problems") or []),
+                "generated_at": str(report_dict.get("generated_at") or ""),
+            },
+            "config": {
+                "model": str(cfg.get("model") or ""),
+                "fallback_models": list(cfg.get("fallback_models") or []),
+                "effort": str(cfg.get("effort") or "low"),
+                "auto_switch": bool(cfg.get("auto_switch", True)),
+                "auto_run": bool(cfg.get("auto_run", False)),
+            },
+            "overrides_count": len(overrides),
+        }
+
+    def list_documents(self) -> dict[str, Any]:
+        root_dir = store.root(self.data_dir)
+        report_dict = _read_json_dict(root_dir / "full_report.json")
+
+        quick: list[dict[str, Any]] = []
+        for name, title in _QUICK_DOCS:
+            p = root_dir / f"{name}.md"
+            exists = p.is_file()
+            size_bytes = 0
+            if exists:
+                try:
+                    size_bytes = p.stat().st_size
+                except OSError:
+                    size_bytes = 0
+            quick.append({
+                "category": "quick",
+                "name": name,
+                "title": title,
+                "exists": exists,
+                "size_bytes": size_bytes,
+            })
+
+        def _collect_category(category: str) -> list[dict[str, Any]]:
+            by_stem: dict[str, dict[str, Any]] = {}
+            raw_list = report_dict.get(category)
+            if isinstance(raw_list, list):
+                for item in raw_list:
+                    if not isinstance(item, dict):
+                        continue
+                    title = str(item.get("key") or item.get("filename") or "").strip()
+                    stem_raw = str(item.get("filename") or schema.safe_filename(title)).strip()
+                    if stem_raw.endswith(".md"):
+                        stem_raw = stem_raw[:-3]
+                    if not stem_raw:
+                        continue
+                    by_stem[stem_raw] = {
+                        "category": category,
+                        "name": stem_raw,
+                        "title": title or stem_raw,
+                        "sessions": int(item.get("sessions") or 0),
+                        "rows": int(item.get("rows") or 0),
+                        "conflicts": int(item.get("conflicts") or 0),
+                    }
+
+            folder = root_dir / category
+            if folder.is_dir():
+                for p in sorted(folder.glob("*.md")):
+                    if not p.is_file():
+                        continue
+                    stem = p.stem
+                    if stem not in by_stem:
+                        by_stem[stem] = {
+                            "category": category,
+                            "name": stem,
+                            "title": stem,
+                            "sessions": 0,
+                            "rows": 0,
+                            "conflicts": 0,
+                        }
+            items = list(by_stem.values())
+            if category == "schools":
+                items.sort(key=lambda x: (-x["sessions"], -x["rows"], x["title"]))
+            else:
+                items.sort(key=lambda x: (-x["rows"], x["title"]))
+            return items
+
+        return {
+            "quick": quick,
+            "topics": _collect_category("topics"),
+            "schools": _collect_category("schools"),
+        }
+
+    def read_document(self, category: str, name: str) -> dict[str, Any]:
+        if category not in _VALID_CATEGORIES:
+            raise ValueError(f"非法的文档分类：{category}")
+        if (
+            not isinstance(name, str)
+            or not name
+            or "\x00" in name
+            or "/" in name
+            or "\\" in name
+            or ".." in name
+        ):
+            raise ValueError("非法的文档名称")
+
+        root_dir = store.root(self.data_dir)
+        if category == "quick":
+            if name not in _QUICK_NAMES:
+                raise ValueError("非法的文档名称")
+            clean_name = name
+            base = root_dir
+            target = base / f"{clean_name}.md"
+        else:
+            clean_name = name[:-3] if name.endswith(".md") else name
+            if (
+                not clean_name
+                or clean_name in (".", "..")
+                or "/" in clean_name
+                or "\\" in clean_name
+                or ".." in clean_name
+                or "\x00" in clean_name
+            ):
+                raise ValueError("非法的文档名称")
+            base = root_dir / category
+            target = base / f"{clean_name}.md"
+
+        try:
+            resolved_target = target.resolve()
+            resolved_target.relative_to(base.resolve())
+        except (OSError, ValueError) as exc:
+            raise ValueError("非法的文档名称") from exc
+
+        if not resolved_target.is_file():
+            raise FileNotFoundError(f"文档不存在：{category}/{clean_name}.md")
+
+        text = resolved_target.read_text(encoding="utf-8")
+        return {
+            "category": category,
+            "name": clean_name,
+            "filename": target.name,
+            "content": text,
+            "size_bytes": len(text.encode("utf-8")),
+        }
+
+    def start_build(
+        self,
+        *,
+        mode: str = "incremental",
+        limit: int = 0,
+        sessions: list[str] | None = None,
+        force: bool = False,
+        gap_seconds: float = 1.0,
+    ) -> dict[str, Any]:
+        if mode not in _VALID_MODES:
+            raise ValueError(f"不支持的构建模式：{mode}")
+
+        raw_cfg = self._get_llm_raw_config()
+        endpoint = str(raw_cfg.get("endpoint") or "").strip()
+        api_key = str(raw_cfg.get("api_key") or "").strip()
+        model = str(raw_cfg.get("model") or "").strip()
+        effort = str(raw_cfg.get("effort") or "low").strip() or "low"
+        fallbacks = [
+            str(m).strip()
+            for m in (raw_cfg.get("fallback_models") or [])
+            if str(m).strip()
+        ]
+        auto_switch = bool(raw_cfg.get("auto_switch", True))
+
+        if mode in ("incremental", "full"):
+            if not endpoint:
+                raise ValueError("缺少 LLM Endpoint，请先在设置中配置")
+            if not model:
+                raise ValueError("缺少主模型名称，请先在设置中配置")
+
+        llm_cfg = extract.LlmConfig(
+            endpoint=endpoint,
+            api_key=api_key,
+            model=model,
+            effort=effort,
+            fallback_models=fallbacks,
+            auto_switch=auto_switch,
+        )
+
+        disk_sessions = store.scan_transcripts(self.transcripts_dir)
+        target_sessions = list(disk_sessions)
+        if sessions:
+            wanted = {str(s).strip() for s in sessions if str(s).strip()}
+            target_sessions = [s for s in target_sessions if s.session in wanted]
+        if limit and limit > 0:
+            target_sessions = target_sessions[-limit:]
+
+        chunks_total = sum(
+            len(blocks_mod.chunk_digest_for_full(sd.digest, extract.CHUNK_CHARS))
+            for sd in target_sessions
+            if sd.digest.strip()
+        )
+
+        with self._lock:
+            if self._is_running_locked():
+                raise RuntimeError("已有智能分析任务正在运行中")
+
+            self._cancel_event.clear()
+            self._state = _default_run_state()
+            self._state.update({
+                "status": "running",
+                "mode": mode,
+                "started_at": _now_iso(),
+                "sessions_total": len(target_sessions),
+                "chunks_total": chunks_total,
+                "active_model": llm_cfg.model,
+            })
+            self._append_log_locked(
+                f"启动分析（模式={mode}，场次={len(target_sessions)}，分块={chunks_total}"
+                + (f"，模型={llm_cfg.model}" if llm_cfg.model else "")
+                + "）"
+            )
+            self._persist_state_locked()
+
+            if mode == "no_fetch":
+                self._thread = threading.current_thread()
+            else:
+                t = threading.Thread(
+                    target=self._run_build,
+                    args=(mode, target_sessions, llm_cfg, bool(force), float(gap_seconds)),
+                    daemon=True,
+                    name="insights-build",
+                )
+                self._thread = t
+                t.start()
+                return {
+                    "ok": True,
+                    "started": True,
+                    "run": _copy_state(self._state),
+                }
+
+        self._run_build(mode, target_sessions, llm_cfg, bool(force), float(gap_seconds))
+        return {
+            "ok": True,
+            "started": False,
+            "run": self.get_run_state(),
+        }
+
+    def _run_build(
+        self,
+        mode: str,
+        target_sessions: list[store.SessionDigest],
+        llm_cfg: extract.LlmConfig,
+        force: bool,
+        gap_seconds: float,
+    ) -> None:
+        no_fetch = mode == "no_fetch"
+        active_model_holder = [llm_cfg.model] if llm_cfg.model else []
+        problems_by_session: dict[str, list[str]] = {}
+        has_missing_or_failed = False
+
+        try:
+            resolver = registry.build_resolver(store.root(self.data_dir) / "entities.json")
+            school_hints = [e.key for e in registry.curated_schools()]
+            topic_names = [t.key for t in resolver.topics()]
+
+            for sd in target_sessions:
+                if self._cancel_event.is_set():
+                    break
+
+                with self._lock:
+                    self._state["current_session"] = sd.session
+                    self._append_log_locked(f"处理场次：{sd.session}")
+                    self._persist_state_locked()
+
+                if not sd.digest.strip():
+                    problems_by_session[sd.session] = [f"{sd.session}:no_digest"]
+                    with self._lock:
+                        self._state["sessions_done"] += 1
+                        self._append_log_locked(f"跳过空要点场次：{sd.session}")
+                        self._persist_state_locked()
+                    continue
+
+                def _on_chunk(ev: dict[str, Any]) -> None:
+                    st = ev.get("status")
+                    ev_model = str(ev.get("model") or "")
+                    switched_from = list(ev.get("switched_from") or [])
+                    c_idx = int(ev.get("chunk_idx") or 0) + 1
+                    c_total = int(ev.get("chunks") or 1)
+                    sess_name = str(ev.get("session") or sd.session)
+
+                    with self._lock:
+                        self._state["chunks_done"] += 1
+                        if st == "cached":
+                            self._state["chunks_cached"] += 1
+                        elif st == "fetched":
+                            self._state["chunks_fetched"] += 1
+                        elif st == "error":
+                            self._state["chunks_fetched"] += 1
+                            self._state["chunks_failed"] += 1
+                        elif st == "missing":
+                            self._state["chunks_failed"] += 1
+
+                        if switched_from and ev_model:
+                            self._state["switched_events"].append({
+                                "session": sess_name,
+                                "chunk_idx": int(ev.get("chunk_idx") or 0),
+                                "from": switched_from,
+                                "to": ev_model,
+                                "ok": st != "error",
+                                "at": _now_iso(),
+                            })
+                            self._append_log_locked(
+                                f"模型自动切换：{' -> '.join(switched_from)} => {ev_model}"
+                                f"（{sess_name} #{c_idx}）"
+                            )
+                        if ev_model and st in ("fetched", "cached"):
+                            self._state["active_model"] = ev_model
+
+                        if st == "fetched":
+                            self._append_log_locked(
+                                f"{sess_name} 块 {c_idx}/{c_total} 完成（{ev_model}，+{int(ev.get('rows') or 0)} 条）"
+                            )
+                        elif st == "error":
+                            self._append_log_locked(
+                                f"{sess_name} 块 {c_idx}/{c_total} 失败：{str(ev.get('error') or '')[:120]}"
+                            )
+                        if st in ("fetched", "error"):
+                            self._persist_state_locked()
+
+                res = extract.extract_session_full(
+                    sd,
+                    llm_cfg,
+                    data_dir=self.data_dir,
+                    force=force,
+                    no_fetch=no_fetch,
+                    school_hints=school_hints,
+                    topic_names=topic_names,
+                    gap_seconds=gap_seconds,
+                    cancel_event=self._cancel_event,
+                    on_chunk=_on_chunk,
+                    active_model_holder=active_model_holder if active_model_holder else None,
+                )
+
+                # no_fetch 下若本地无 chunk 缓存但已有落盘断言，保留原断言避免被清空
+                existing_rows_file = store.full_session_dir(self.data_dir, sd.session) / "assertions.jsonl"
+                if no_fetch and res.cached_chunks == 0 and res.missing_chunks > 0 and existing_rows_file.is_file():
+                    has_missing_or_failed = True
+                    with self._lock:
+                        self._state["sessions_done"] += 1
+                        self._persist_state_locked()
+                    continue
+
+                if res.cancelled and res.fetched_chunks == 0 and res.cached_chunks == 0:
+                    break
+
+                kept, dropped = verify.check_full_rows(res.rows, sd.digest, resolver)
+                segments = store.load_session_segments(sd.md_path) if kept else []
+                smeta = schema.parse_session_meta(sd.session)
+                for row in kept:
+                    anc = dict(row.get("anchor") or {})
+                    anc["session"] = sd.session
+                    if smeta["date"]:
+                        anc.setdefault("date", smeta["date"])
+                    if smeta["channel"]:
+                        anc.setdefault("channel", smeta["channel"])
+                    if segments and not anc.get("transcript_ts"):
+                        ts = store.locate_transcript_ts(
+                            str(anc.get("quote") or ""),
+                            [str(n) for n in (row.get("numbers") or [])],
+                            segments,
+                        )
+                        if ts:
+                            anc["transcript_ts"] = ts
+                    row["anchor"] = anc
+
+                meta = {
+                    "session": sd.session,
+                    "digest_sha": sd.sha,
+                    "model": res.models_used[-1] if res.models_used else llm_cfg.model,
+                    "models_used": list(res.models_used),
+                    "prompt_version": extract.FULL_PROMPT_VERSION,
+                    "chunks": res.chunks,
+                    "cached_chunks": res.cached_chunks,
+                    "fetched_chunks": res.fetched_chunks,
+                    "missing_chunks": res.missing_chunks,
+                    "truncated_chunks": res.truncated_chunks,
+                    "parse_errors": res.parse_errors,
+                    "llm_retries": res.llm_retries,
+                    "usage": res.usage,
+                    "raw": len(res.rows),
+                    "kept": len(kept),
+                    "dropped": len(dropped),
+                    "drop_reasons": dict(Counter(d["reason"] for d in dropped)),
+                    "dropped_samples": dropped[:20],
+                    "error_samples": res.error_samples[:5],
+                    "cancelled": res.cancelled,
+                }
+                store.write_full_session_rows(self.data_dir, sd.session, kept)
+                store.write_full_session_meta(self.data_dir, sd.session, meta)
+
+                if res.parse_errors or res.truncated_chunks or res.missing_chunks:
+                    has_missing_or_failed = True
+
+                with self._lock:
+                    self._state["sessions_done"] += 1
+                    self._persist_state_locked()
+
+                if res.cancelled:
+                    break
+
+            # 无论是否提前取消或部分失败，均跨磁盘全量场次汇总渲染，确保增量构建不会抹掉历史场次
+            self._aggregate_and_render(resolver, problems_by_session)
+
+            cancelled = self._cancel_event.is_set()
+            with self._lock:
+                self._state["current_session"] = ""
+                self._state["finished_at"] = _now_iso()
+                if cancelled:
+                    self._state["status"] = "cancelled"
+                    self._append_log_locked("任务已安全停止，已完成部分已汇总落盘")
+                elif has_missing_or_failed or self._state["chunks_failed"] > 0:
+                    self._state["status"] = "partial"
+                    self._append_log_locked("任务完成（部分分块失败或未缓存，已保存可用结果）")
+                else:
+                    self._state["status"] = "completed"
+                    self._append_log_locked("任务完成")
+                self._persist_state_locked()
+        except Exception as exc:  # noqa: BLE001
+            with self._lock:
+                self._state["current_session"] = ""
+                self._state["finished_at"] = _now_iso()
+                self._state["status"] = "error"
+                self._state["error"] = f"{type(exc).__name__}: {exc}"
+                self._append_log_locked(f"构建异常：{self._state['error']}")
+                self._persist_state_locked()
+        finally:
+            with self._lock:
+                if self._thread is threading.current_thread():
+                    self._thread = None
+
+    def _aggregate_and_render(
+        self,
+        resolver: registry.EntityResolver,
+        extra_problems: dict[str, list[str]] | None = None,
+    ) -> None:
+        root_dir = store.root(self.data_dir)
+        disk_sessions = store.scan_transcripts(self.transcripts_dir)
+        disk_names = [sd.session for sd in disk_sessions]
+
+        full_sessions_dir = root_dir / "full_sessions"
+        persisted_names: list[str] = []
+        if full_sessions_dir.is_dir():
+            for d in sorted(full_sessions_dir.iterdir()):
+                if d.is_dir() and ((d / "assertions.jsonl").is_file() or (d / "meta.json").is_file()):
+                    persisted_names.append(d.name)
+
+        all_session_names = sorted(set(disk_names) | set(persisted_names))
+
+        grouped: dict[tuple[str, str], list[dict]] = defaultdict(list)
+        problems_by_session: dict[str, list[str]] = {
+            k: list(v) for k, v in (extra_problems or {}).items()
+        }
+        total_dropped = 0
+        drop_reasons_all: Counter = Counter()
+        total_chunks = 0
+        cached_chunks_total = 0
+        fetched_chunks_total = 0
+        failed_chunks_total = 0
+        missing_chunks_total = 0
+        sessions_complete = 0
+
+        loaded_any_session_rows = False
+        for sess in all_session_names:
+            rows = store.read_full_session_rows(self.data_dir, sess)
+            meta = store.read_full_session_meta(self.data_dir, sess)
+            if rows:
+                loaded_any_session_rows = True
+            for row in rows:
+                kind = str(row.get("kind") or "school")
+                ent_key = str(row.get("entity") or row.get("entity_raw") or "").strip()
+                if ent_key:
+                    grouped[(kind, ent_key)].append(row)
+
+            if meta:
+                total_chunks += int(meta.get("chunks") or 0)
+                cached_chunks_total += int(meta.get("cached_chunks") or 0)
+                fetched_chunks_total += int(meta.get("fetched_chunks") or 0)
+                pe = int(meta.get("parse_errors") or 0)
+                tc = int(meta.get("truncated_chunks") or 0)
+                mc = int(meta.get("missing_chunks") or 0)
+                failed_chunks_total += pe
+                missing_chunks_total += mc
+                total_dropped += int(meta.get("dropped") or 0)
+                drop_reasons_all.update(meta.get("drop_reasons") or {})
+
+                probs: list[str] = []
+                if pe:
+                    probs.append(f"{sess}:partial({pe}块失败)")
+                if tc:
+                    probs.append(f"{sess}:truncated({tc})")
+                if mc:
+                    probs.append(f"{sess}:not_fetched({mc}块未抽)")
+                if probs:
+                    problems_by_session[sess] = probs
+                elif sess not in problems_by_session and not meta.get("cancelled"):
+                    sessions_complete += 1
+
+        # 兜底：若尚无 full_sessions 目录但存在 all_assertions.jsonl（如最小测试夹具）
+        all_assertions_file = root_dir / "all_assertions.jsonl"
+        if not loaded_any_session_rows and all_assertions_file.is_file():
+            for line in all_assertions_file.read_text(encoding="utf-8").splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    row = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(row, dict):
+                    kind = str(row.get("kind") or "school")
+                    ent_key = str(row.get("entity") or row.get("entity_raw") or "").strip()
+                    if ent_key:
+                        grouped[(kind, ent_key)].append(row)
+
+        overrides = store.load_overrides(self.data_dir)
+        all_assigned_rows: list[dict] = []
+        school_summaries: list[dict] = []
+        topic_summaries: list[dict] = []
+
+        for (kind, ent_key), rows in sorted(grouped.items()):
+            ent = resolver.get(ent_key)
+            if ent is None:
+                ent = registry.Entity(
+                    key=ent_key,
+                    type="专题" if kind == "topic" else "学校",
+                    kind=kind,
+                    aliases=[ent_key],
+                )
+            assigned, _merged = _dedupe_entity_rows(rows, ent.id_prefix())
+            all_assigned_rows.extend(assigned)
+
+            sess_set = {
+                str((r.get("anchor") or {}).get("session") or "")
+                for r in assigned
+                if (r.get("anchor") or {}).get("session")
+            }
+            conflicts = profile.find_conflicts(assigned)
+            stats = profile.ProfileStats(
+                sessions=len(sess_set),
+                rows=len(assigned),
+                dropped=0,
+                drop_reasons={},
+            )
+            md_text = profile.render(ent, assigned, stats, overrides=overrides or None)
+            rel_dir = "topics" if kind == "topic" else "schools"
+            store.write_named_markdown(self.data_dir, f"{rel_dir}/{ent.filename}.md", md_text)
+
+            summary_item = {
+                "key": ent.key,
+                "filename": ent.filename,
+                "kind": kind,
+                "sessions": len(sess_set),
+                "rows": len(assigned),
+                "conflicts": len(conflicts),
+            }
+            if kind == "topic":
+                topic_summaries.append(summary_item)
+            else:
+                school_summaries.append(summary_item)
+
+        all_assigned_rows.sort(
+            key=lambda r: (
+                str(r.get("kind") or ""),
+                str(r.get("entity") or ""),
+                str(r.get("id") or ""),
+            )
+        )
+        jsonl_body = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in all_assigned_rows)
+        store.atomic_write_text(all_assertions_file, jsonl_body)
+
+        cal_rows = [r for r in all_assigned_rows if r.get("attr") in views.ACTION_ATTRS]
+        store.write_named_markdown(self.data_dir, "calendar.md", views.render_calendar(all_assigned_rows))
+
+        cur_label = datetime.now().strftime("%Y%m%d")
+        prev_snap = store.read_latest_snapshot(self.data_dir, exclude_label=cur_label)
+        prev_label = prev_snap[0] if prev_snap else ""
+        prev_rows = (prev_snap[1].get("rows") or []) if prev_snap else []
+        diff = views.compute_diff(prev_rows, all_assigned_rows)
+        store.write_named_markdown(
+            self.data_dir,
+            "weekly_diff.md",
+            views.render_diff(diff, prev_label=prev_label, cur_label=cur_label),
+        )
+
+        store.write_snapshot(
+            self.data_dir,
+            cur_label,
+            {
+                "label": cur_label,
+                "generated_at": _now_iso(),
+                "sessions_total": len(disk_sessions),
+                "rows_count": len(all_assigned_rows),
+                "rows": all_assigned_rows,
+            },
+        )
+
+        problems = sorted(p for plist in problems_by_session.values() for p in plist)
+        extracted_chunks = cached_chunks_total + fetched_chunks_total
+        verify_status = "通过（0 异常）" if not problems else f"需注意（{len(problems)} 项）"
+        health = {
+            "total_sessions": len(disk_sessions),
+            "sessions_total": len(disk_sessions),
+            "sessions_complete": sessions_complete,
+            "extracted_chunks": extracted_chunks,
+            "chunks_total": total_chunks,
+            "chunks_cached": cached_chunks_total,
+            "failed_chunks": failed_chunks_total + missing_chunks_total,
+            "chunks_failed": failed_chunks_total,
+            "chunks_missing": missing_chunks_total,
+            "kept_rows": len(all_assigned_rows),
+            "dropped_rows": total_dropped,
+            "dropped_total": total_dropped,
+            "drop_reasons": dict(drop_reasons_all),
+            "verify_status": verify_status,
+            "problems": problems,
+        }
+        index_md = views.render_index(
+            school_summaries,
+            topic_summaries,
+            calendar_count=len(cal_rows),
+            diff_summary=diff.get("stats"),
+            health=health,
+        )
+        store.write_named_markdown(self.data_dir, "INDEX.md", index_md)
+
+        store.atomic_write_json(
+            root_dir / "full_report.json",
+            {
+                "generated_at": _now_iso(),
+                "schools_count": len(school_summaries),
+                "topics_count": len(topic_summaries),
+                "assertions_count": len(all_assigned_rows),
+                "calendar_count": len(cal_rows),
+                "diff_stats": diff.get("stats"),
+                "health": health,
+                "schools": sorted(school_summaries, key=lambda x: (-x["sessions"], -x["rows"], x["key"])),
+                "topics": sorted(topic_summaries, key=lambda x: (-x["rows"], x["key"])),
+            },
+        )
+
+    def stop_build(self) -> dict[str, Any]:
+        self._cancel_event.set()
+        with self._lock:
+            is_running = self._is_running_locked()
+            self._append_log_locked("收到停止请求，将在当前分块完成后安全停止…")
+            self._persist_state_locked()
+            state_copy = _copy_state(self._state)
+        return {
+            "ok": True,
+            "stopping": is_running,
+            "run": state_copy,
+        }
+
+    def verify_all(self) -> dict[str, Any]:
+        root_dir = store.root(self.data_dir)
+        path = root_dir / "all_assertions.jsonl"
+        if not path.is_file():
+            return {"ok": True, "total": 0, "bad": 0, "problems": {}, "samples": []}
+
+        by_session = {sd.session: sd for sd in store.scan_transcripts(self.transcripts_dir)}
+        resolver = registry.build_resolver(root_dir / "entities.json")
+
+        rows: list[dict] = []
+        problems: Counter = Counter()
+        samples: list[str] = []
+
+        for line in path.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError:
+                problems["json_error"] += 1
+                samples.append("invalid json line")
+                continue
+            if not isinstance(row, dict):
+                continue
+            rows.append(row)
+            sess = str((row.get("anchor") or {}).get("session") or "")
+            sd = by_session.get(sess)
+            if sd is None:
+                problems["session_missing"] += 1
+                samples.append(f"{row.get('id')} 场次不存在 {sess}")
+                continue
+            res = verify.check_full_row(row, sd.digest, resolver)
+            if not res.ok:
+                problems[res.reason] += 1
+                samples.append(f"{row.get('id')} ({row.get('entity')}) {res.reason}")
+
+        bad = sum(problems.values())
+        return {
+            "ok": bad == 0,
+            "total": len(rows),
+            "bad": bad,
+            "problems": dict(problems),
+            "samples": samples[:20],
+        }
+
+    def _maybe_refresh_views(self) -> bool:
+        root_dir = store.root(self.data_dir)
+        has_persisted = (root_dir / "all_assertions.jsonl").is_file() or (root_dir / "full_sessions").is_dir()
+        if not has_persisted:
+            return False
+        with self._lock:
+            if self._is_running_locked():
+                return False
+        try:
+            self.start_build(mode="no_fetch")
+            return True
+        except RuntimeError:
+            return False
+
+    def list_overrides(self) -> dict[str, Any]:
+        overrides = store.load_overrides(self.data_dir)
+        return {
+            "ok": True,
+            "count": len(overrides),
+            "items": overrides,
+            "overrides": overrides,
+        }
+
+    def set_override(self, assertion_id: str, status: str, note: str = "") -> dict[str, Any]:
+        aid = str(assertion_id or "").strip()
+        if not aid:
+            raise ValueError("assertion_id 不能为空")
+        st = str(status or "").strip().lower()
+        if st not in ("confirmed", "refuted"):
+            raise ValueError("status 必须为 confirmed 或 refuted")
+
+        overrides = store.load_overrides(self.data_dir)
+        entry = {
+            "status": st,
+            "note": str(note or "").strip(),
+            "updated_at": _now_iso(),
+        }
+        overrides[aid] = entry
+        store.save_overrides(self.data_dir, overrides)
+        refreshed = self._maybe_refresh_views()
+        return {
+            "ok": True,
+            "id": aid,
+            "override": entry,
+            "count": len(overrides),
+            "refreshed": refreshed,
+        }
+
+    def delete_override(self, assertion_id: str) -> dict[str, Any]:
+        aid = str(assertion_id or "").strip()
+        if not aid:
+            raise ValueError("assertion_id 不能为空")
+
+        overrides = store.load_overrides(self.data_dir)
+        removed = overrides.pop(aid, None)
+        store.save_overrides(self.data_dir, overrides)
+        refreshed = self._maybe_refresh_views() if removed is not None else False
+        return {
+            "ok": True,
+            "id": aid,
+            "deleted": removed is not None,
+            "count": len(overrides),
+            "refreshed": refreshed,
+        }
+
+    def export_zip(self) -> tuple[bytes, str]:
+        root_dir = store.root(self.data_dir)
+        if not root_dir.is_dir():
+            raise FileNotFoundError("知识库是空的，没有可导出的内容")
+
+        resolved_root = root_dir.resolve()
+        core_candidates: list[Path] = []
+        for fname in (
+            "INDEX.md",
+            "calendar.md",
+            "weekly_diff.md",
+            "full_report.json",
+            "all_assertions.jsonl",
+        ):
+            core_candidates.append(root_dir / fname)
+
+        for subdir in ("schools", "topics"):
+            sub_path = root_dir / subdir
+            if sub_path.is_dir() and not sub_path.is_symlink():
+                core_candidates.extend(sorted(sub_path.glob("*.md")))
+
+        has_core = any(p.exists() and not p.is_symlink() and p.is_file() for p in core_candidates)
+        if not has_core:
+            raise FileNotFoundError("知识库是空的，没有可导出的内容")
+
+        candidates = [*core_candidates, root_dir / "overrides.json"]
+
+        files: list[tuple[Path, str]] = []
+        total_bytes = 0
+        for p in candidates:
+            try:
+                if not p.exists() or p.is_symlink() or not p.is_file():
+                    continue
+                resolved = p.resolve()
+                rel = resolved.relative_to(resolved_root)
+                size = resolved.stat().st_size
+            except (OSError, ValueError):
+                continue
+            total_bytes += size
+            if total_bytes > _EXPORT_MAX_BYTES:
+                raise ValueError("知识库超过导出上限（128 MB）")
+            files.append((resolved, rel.as_posix()))
+
+        if not files:
+            raise FileNotFoundError("知识库是空的，没有可导出的内容")
+
+        buf = io.BytesIO()
+        count = 0
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+            for p, arcname in files:
+                try:
+                    zf.write(p, arcname=arcname)
+                    count += 1
+                except OSError:
+                    continue
+
+        if count == 0:
+            raise FileNotFoundError("知识库是空的，没有可导出的内容")
+
+        stamp = time.strftime("%Y%m%d_%H%M%S")
+        return buf.getvalue(), f"wxlive_insights_{stamp}.zip"
+
+    def on_session_completed(self, session_name: str) -> None:
+        if not session_name:
+            return
+        with self._lock:
+            if self._is_running_locked():
+                return
+        cfg = self._get_llm_raw_config()
+        if not str(cfg.get("endpoint") or "").strip() or not str(cfg.get("model") or "").strip():
+            return
+        try:
+            self.start_build(mode="incremental", sessions=[session_name])
+        except (RuntimeError, ValueError):
+            pass

@@ -16,9 +16,10 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.responses import FileResponse, HTMLResponse, Response
 from pydantic import BaseModel
 
+from .insights.service import InsightsService
 from .nas_runner import NasJobRunner
 from .stream_capture import extract_url, find_ffmpeg, is_url, probe_url
 
@@ -68,6 +69,11 @@ class SettingsUpdateReq(BaseModel):
     clear_api_key: bool = False
     llm_model: str | None = None
     llm_reasoning_effort: str | None = None
+    insights_model: str | None = None
+    insights_fallback_models: list[str] | str | None = None
+    insights_reasoning_effort: str | None = None
+    insights_auto_switch: bool | None = None
+    insights_auto_run: bool | None = None
     auto_transcribe: bool | None = None
     keep_audio: bool | None = None
     # 直播静音自动停止与录制保护
@@ -85,6 +91,19 @@ class SettingsUpdateReq(BaseModel):
 
 class CleanupReq(BaseModel):
     dry_run: bool = True
+
+
+class InsightsBuildReq(BaseModel):
+    mode: str = "incremental"
+    limit: int = 0
+    sessions: list[str] | None = None
+    force: bool = False
+
+
+class InsightsOverrideReq(BaseModel):
+    id: str
+    status: str = "confirmed"
+    note: str = ""
 
 
 _DASHBOARD_HTML = r"""<!DOCTYPE html>
@@ -419,9 +438,12 @@ _DASHBOARD_HTML = r"""<!DOCTYPE html>
   .md-prose h1 { font-size: 18px; font-weight: 700; margin: 0 0 12px; color: #fff; padding-bottom: 8px; border-bottom: 1px solid var(--border); }
   .md-prose h2 { font-size: 15px; font-weight: 700; margin: 20px 0 8px; color: var(--accent); }
   .md-prose h3 { font-size: 13.5px; font-weight: 700; margin: 14px 0 6px; color: #e2e8f0; }
+  .md-prose h4 { font-size: 13px; font-weight: 700; margin: 12px 0 5px; color: var(--text-2); }
   .md-prose p { margin: 0 0 9px; }
-  .md-prose ul { margin: 4px 0 12px; padding-left: 20px; }
+  .md-prose ul, .md-prose ol { margin: 4px 0 12px; padding-left: 20px; }
   .md-prose li { margin: 4px 0; }
+  .md-prose a { color: var(--accent); text-decoration: none; border-bottom: 1px dashed rgba(56,189,248,0.45); }
+  .md-prose a:hover { color: #7dd3fc; border-bottom-style: solid; }
   .md-prose blockquote {
     margin: 10px 0; padding: 8px 14px; border-left: 3px solid var(--accent);
     background: rgba(56,189,248,0.06); border-radius: 0 8px 8px 0; color: var(--text-2);
@@ -444,7 +466,9 @@ _DASHBOARD_HTML = r"""<!DOCTYPE html>
   .stats-row {
     display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin-bottom: 16px;
   }
-  @media (max-width: 720px) { .stats-row { grid-template-columns: 1fr; } }
+  .stats-row.cols-4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  @media (max-width: 1080px) { .stats-row.cols-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  @media (max-width: 720px) { .stats-row, .stats-row.cols-4 { grid-template-columns: 1fr; } }
   .stat-tile {
     background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius-lg);
     padding: 15px 18px; display: flex; flex-direction: column; gap: 4px;
@@ -481,7 +505,17 @@ _DASHBOARD_HTML = r"""<!DOCTYPE html>
   .settings-grid {
     display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; align-items: start;
   }
+  .settings-grid .span-2 { grid-column: 1 / -1; }
   @media (max-width: 920px) { .settings-grid { grid-template-columns: 1fr; } }
+  .chip-btn {
+    font-size: 11.5px; color: var(--text-2); background: var(--surface-1);
+    border: 1px solid var(--border-strong); padding: 3px 10px; border-radius: 999px;
+    cursor: pointer; transition: 0.14s; font-family: var(--font-mono);
+  }
+  .chip-btn:hover { border-color: var(--accent); color: var(--accent); background: var(--accent-dim); }
+  .ins-run-card { margin-bottom: 16px; border-color: rgba(56,189,248,0.28); }
+  .badge-conflict { background: var(--rose-dim); color: #fca5a5; }
+  .badge-switched { background: var(--amber-dim); color: #fde68a; border: 1px solid rgba(251,191,36,0.35); }
   .form-stack { display: flex; flex-direction: column; gap: 12px; }
   .form-2col { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
   @media (max-width: 540px) { .form-2col { grid-template-columns: 1fr; } }
@@ -552,6 +586,11 @@ _DASHBOARD_HTML = r"""<!DOCTYPE html>
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
         文件库
         <span id="nav-lib-badge" class="nav-count">0</span>
+      </button>
+      <button class="nav-tab" data-tab="insights" onclick="switchTab('insights')">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a4 4 0 0 1 4 4v1a3 3 0 0 1 2 2.83V12a4 4 0 0 1-2.5 3.7V19a2 2 0 0 1-2 2h-3a2 2 0 0 1-2-2v-3.3A4 4 0 0 1 6 12V9.83A3 3 0 0 1 8 7V6a4 4 0 0 1 4-4z"/></svg>
+        智能分析
+        <span id="nav-ins-badge" class="nav-count">0</span>
       </button>
       <button class="nav-tab" data-tab="storage" onclick="switchTab('storage')">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/><path d="M3 12c0 1.66 4 3 9 3s9-1.34 9-3"/></svg>
@@ -749,6 +788,109 @@ _DASHBOARD_HTML = r"""<!DOCTYPE html>
     </div>
   </section>
 
+  <!-- ==================== TAB 2.5: 智能分析 ==================== -->
+  <section id="view-insights" class="view-pane">
+    <div class="stats-row cols-4">
+      <div class="stat-tile">
+        <span class="stat-label">知识库档案</span>
+        <span id="ins-stat-archive" class="stat-val" style="font-size:20px;">--</span>
+        <span id="ins-stat-assertions" class="stat-sub">读取中…</span>
+      </div>
+      <div class="stat-tile">
+        <span class="stat-label">语料覆盖</span>
+        <span id="ins-stat-coverage" class="stat-val">-- / --</span>
+        <span id="ins-stat-problems" class="stat-sub">核验状态加载中…</span>
+      </div>
+      <div class="stat-tile">
+        <span class="stat-label">分析模型与自动切换</span>
+        <span id="ins-stat-model" class="stat-val" style="font-size:15px;word-break:break-all;">--</span>
+        <div class="row" style="justify-content:space-between;gap:6px;margin-top:2px;">
+          <span id="ins-stat-switch" class="stat-sub">--</span>
+          <button class="sm ghost" style="padding:2px 7px;" onclick="switchTab('settings')">调整模型</button>
+        </div>
+      </div>
+      <div class="stat-tile">
+        <span class="stat-label">快捷操作</span>
+        <div id="ins-actions-idle" class="row" style="margin-top:4px;gap:6px;">
+          <button class="primary sm" onclick="startInsightsBuild('incremental')">增量分析新场次</button>
+          <button class="sm" onclick="startInsightsBuild('no_fetch')">秒级重算档案</button>
+          <button class="sm" onclick="verifyInsights()">核验断言</button>
+          <a id="ins-export-link" href="/api/insights/export" class="btn sm">导出 ZIP</a>
+        </div>
+        <div id="ins-actions-running" class="row" style="margin-top:4px;gap:6px;display:none;">
+          <button class="danger sm" onclick="stopInsightsBuild()">停止分析</button>
+          <button class="sm" onclick="refreshInsights()">刷新进度</button>
+        </div>
+        <span id="ins-action-sub" class="stat-sub">基于跨场 L1 断言自动聚合并交叉校验</span>
+      </div>
+    </div>
+
+    <div id="ins-run-panel" class="card ins-run-card" style="display:none;">
+      <div class="card-header" style="margin-bottom:10px;">
+        <div class="row" style="gap:8px;">
+          <span id="ins-run-badge" class="badge st-transcribing pulse"><span class="sdot"></span>分析运行中</span>
+          <span id="ins-run-title" class="card-title" style="font-size:14px;">跨场档案构建</span>
+          <span id="ins-run-model-pill" class="chip mono"></span>
+        </div>
+        <div class="row" style="gap:8px;">
+          <span id="ins-run-progress-text" class="chip num">0 / 0</span>
+        </div>
+      </div>
+      <div class="progress-bar" style="margin-top:0;margin-bottom:10px;height:6px;">
+        <div id="ins-run-progress-fill" class="progress-fill" style="width:0%"></div>
+      </div>
+      <div id="ins-run-switched" style="margin-bottom:8px;"></div>
+      <div id="ins-run-error" style="margin-bottom:8px;"></div>
+      <pre id="ins-run-logs" class="raw-viewer" style="max-height:140px;overflow-y:auto;background:var(--surface-1);padding:10px 12px;border-radius:8px;border:1px solid var(--border);"></pre>
+    </div>
+
+    <div class="lib-split">
+      <div class="card" style="padding:14px;">
+        <div class="row" style="margin-bottom:10px;gap:8px;justify-content:space-between;">
+          <div class="seg" style="padding:2px;">
+            <button class="seg-btn active" data-ins-cat="quick" onclick="setInsCategory('quick')">总览与日历</button>
+            <button class="seg-btn" data-ins-cat="topics" onclick="setInsCategory('topics')">政策专题</button>
+            <button class="seg-btn" data-ins-cat="schools" onclick="setInsCategory('schools')">学校档案</button>
+          </div>
+          <button class="sm ghost" onclick="refreshInsights()" title="刷新">↻</button>
+        </div>
+        <div style="margin-bottom:10px;">
+          <input id="ins-search" type="text" placeholder="按名称或专题搜索…" oninput="renderInsightsDocList()">
+        </div>
+        <div id="ins-doc-list" class="lib-list">
+          <div class="empty-stage" style="min-height:220px;">加载中…</div>
+        </div>
+      </div>
+
+      <div class="card stage">
+        <div id="ins-reader-empty" class="empty-stage">
+          <div class="empty-icon">
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"/><path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"/></svg>
+          </div>
+          <div style="font-size:14px;color:var(--text-2);font-weight:600;">在左侧选择分析档案阅读</div>
+          <div style="font-size:12.5px;">支持查看总览索引、政策专题、学校档案、升学日历及冲突核验裁决。</div>
+        </div>
+        <div id="ins-reader-body" style="display:none;">
+          <div class="det-head">
+            <div style="min-width:0;flex:1;">
+              <h2 id="ins-det-title" class="det-title"></h2>
+              <div id="ins-det-meta" class="chips"></div>
+            </div>
+            <div class="row" style="gap:6px;">
+              <button id="ins-md-mode-btn" class="sm" onclick="toggleInsMdMode()">查看源码</button>
+              <button class="sm" onclick="copyInsightsMd()">复制全文</button>
+              <button class="sm primary" onclick="openOverrideModal()">记录人工裁决</button>
+            </div>
+          </div>
+          <div class="reader-box" style="margin-top:12px;">
+            <div id="ins-md-rendered" class="md-prose"></div>
+            <pre id="ins-md-raw" class="raw-viewer" style="display:none;"></pre>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
   <!-- ==================== TAB 3: 存储与清理 ==================== -->
   <section id="view-storage" class="view-pane">
     <div class="stats-row">
@@ -910,7 +1052,7 @@ _DASHBOARD_HTML = r"""<!DOCTYPE html>
         <div class="form-2col">
           <div class="field">
             <label>文本模型</label>
-            <input id="set-model" type="text" placeholder="group/deepseek">
+            <input id="set-model" type="text" list="gateway-models-list" placeholder="group/deepseek">
           </div>
           <div class="field">
             <label>思考强度</label>
@@ -921,6 +1063,7 @@ _DASHBOARD_HTML = r"""<!DOCTYPE html>
             </select>
           </div>
         </div>
+        <datalist id="gateway-models-list"></datalist>
         <div id="llm-test-feedback"></div>
       </div>
 
@@ -950,6 +1093,57 @@ _DASHBOARD_HTML = r"""<!DOCTYPE html>
           </div>
           <span class="switch"><input id="set-clean-transcripts" type="checkbox"><span class="slider"></span></span>
         </label>
+      </div>
+
+      <!-- Card 5 -->
+      <div class="card form-stack span-2">
+        <div class="card-header" style="margin-bottom:4px;">
+          <div>
+            <div class="card-title">AI 智能整理分析与模型自动切换</div>
+            <div class="card-sub">跨场多维档案解构独立模型配置，支持多模型容灾切换与网关模型动态拉取</div>
+          </div>
+          <div class="row" style="gap:8px;">
+            <button class="sm" onclick="fetchGatewayModels()">拉取可用模型</button>
+            <button class="sm primary" onclick="testInsightsLlm()">测试模型链</button>
+          </div>
+        </div>
+        <div class="form-2col">
+          <label class="switch-row">
+            <div class="switch-info">
+              <span class="switch-title">模型异常自动切换（502 / 429 / 超时自动切备用）</span>
+              <span class="switch-desc">主模型连续异常时自动顺延至备用模型链，保障长任务不断档</span>
+            </div>
+            <span class="switch"><input id="set-insights-auto-switch" type="checkbox"><span class="slider"></span></span>
+          </label>
+          <label class="switch-row">
+            <div class="switch-info">
+              <span class="switch-title">转写完成后自动增量入库</span>
+              <span class="switch-desc">单场转写与整理完成后自动触发一次跨场增量分析</span>
+            </div>
+            <span class="switch"><input id="set-insights-auto-run" type="checkbox"><span class="slider"></span></span>
+          </label>
+        </div>
+        <div class="form-2col">
+          <div class="field">
+            <label>跨场分析主模型</label>
+            <input id="set-insights-model" type="text" list="gateway-models-list" placeholder="留空则沿用上方文本模型，推荐 auto/gemini-4-hydrogen">
+          </div>
+          <div class="field">
+            <label>跨场分析思考强度</label>
+            <select id="set-insights-effort">
+              <option value="none">none（无推理）</option>
+              <option value="low">low（推荐：均衡稳妥）</option>
+              <option value="high">high（深度推理）</option>
+            </select>
+          </div>
+        </div>
+        <div class="field">
+          <label>备用模型链（逗号分隔，按优先级依次降级）</label>
+          <input id="set-insights-fallbacks" type="text" placeholder="google/gemini-4-hydrogen, agy-cli/gemini-4-hydrogen, workbuddy/deepseek-v4.1-flash">
+          <span class="hint">点击下方拉取的网关模型标签可直接追加到备用模型链</span>
+          <div id="gateway-model-chips" class="row" style="gap:6px;margin-top:4px;"></div>
+        </div>
+        <div id="insights-test-feedback"></div>
       </div>
     </div>
   </section>
@@ -996,6 +1190,40 @@ _DASHBOARD_HTML = r"""<!DOCTYPE html>
   </div>
 </div>
 
+<!-- Override Modal -->
+<div id="override-modal" class="modal-bg" onclick="if(event.target===this)closeOverrideModal()">
+  <div class="modal" style="max-width:500px;">
+    <div style="font-size:16px;font-weight:700;margin-bottom:6px;">记录人工核实裁决</div>
+    <div style="font-size:12.5px;color:var(--text-2);line-height:1.5;margin-bottom:12px;">
+      针对冲突断言（如 HS-001）标注最终人工结论，将持久化并在秒级重算时生效。
+    </div>
+    <div class="form-stack">
+      <div class="form-2col">
+        <div class="field">
+          <label>断言 ID</label>
+          <input id="ov-id" type="text" placeholder="例如：HS-001">
+        </div>
+        <div class="field">
+          <label>裁决结论</label>
+          <select id="ov-status">
+            <option value="confirmed">已证实（confirmed）</option>
+            <option value="refuted">已辟谣（refuted）</option>
+          </select>
+        </div>
+      </div>
+      <div class="field">
+        <label>核实依据 / 备注（可选）</label>
+        <input id="ov-note" type="text" placeholder="如：官网 2026-12 公告已确认">
+      </div>
+      <div id="ov-existing-list" style="max-height:140px;overflow-y:auto;"></div>
+    </div>
+    <div class="row" style="justify-content:flex-end;margin-top:14px;">
+      <button onclick="closeOverrideModal()">关闭</button>
+      <button class="primary" onclick="submitOverride()">保存裁决</button>
+    </div>
+  </div>
+</div>
+
 <div id="toast-wrap" class="toast-wrap"></div>
 
 <script>
@@ -1022,6 +1250,13 @@ let currentMdText = '';
 let libItems = [];
 let selectedLibStem = null;
 let libCache = {};
+let insOverview = null;
+let insDocs = {quick: [], topics: [], schools: []};
+let insCategory = 'quick';
+let selectedInsDoc = null; // {category, name}
+let insCurrentMd = '';
+let insMdRawMode = false;
+let insPollTimer = null;
 let settingsLoaded = false;
 let clearKeyPending = false;
 let pollTimer = null;
@@ -1117,6 +1352,8 @@ function updateAuthUI() {
   }
   const exp = document.getElementById('lib-export-link');
   if (exp) exp.href = withToken('/api/library/export');
+  const insExp = document.getElementById('ins-export-link');
+  if (insExp) insExp.href = withToken('/api/insights/export');
 }
 function openTokenModal(reason = '') {
   tokenPromptShown = true;
@@ -1166,42 +1403,88 @@ function renderMarkdownSafe(md) {
   const lines = String(md).replace(/\r\n/g, '\n').split('\n');
   let html = '';
   let inUl = false;
+  let inOl = false;
+  let tableRows = [];
   const closeUl = () => { if (inUl) { html += '</ul>'; inUl = false; } };
+  const closeOl = () => { if (inOl) { html += '</ol>'; inOl = false; } };
+  const closeLists = () => { closeUl(); closeOl(); };
   const inlineFmt = raw => {
     let s = esc(raw);
     s = s.replace(/`([^`]+)`/g, '<code>$1</code>');
     s = s.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+    s = s.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_, label, href) => {
+      const cleanHref = String(href || '').trim();
+      if (/^(javascript|data|vbscript):/i.test(cleanHref)) return label;
+      if (/^https?:\/\//i.test(cleanHref)) {
+        return `<a href="${cleanHref}" target="_blank" rel="noopener noreferrer">${label}</a>`;
+      }
+      return `<a href="#" class="ins-doc-link" data-doc-href="${cleanHref}">${label}</a>`;
+    });
     s = s.replace(/\[(\d{1,2}:\d{2}(?::\d{2})?)\]/g, '<span class="ts">$1</span>');
     return s;
   };
+  const flushTable = () => {
+    if (!tableRows.length) return;
+    const parseRow = r => r.replace(/^\|/, '').replace(/\|$/, '').split('|').map(c => c.trim());
+    const isSep = r => /^\|?[\s:|-]+\|?$/.test(r) && r.includes('-');
+    const head = parseRow(tableRows[0]);
+    const startIdx = (tableRows.length > 1 && isSep(tableRows[1])) ? 2 : 1;
+    let tbl = '<div class="table-wrap"><table class="clean"><thead><tr>' +
+      head.map(c => `<th>${inlineFmt(c)}</th>`).join('') + '</tr></thead><tbody>';
+    for (let i = startIdx; i < tableRows.length; i++) {
+      if (isSep(tableRows[i])) continue;
+      const cells = parseRow(tableRows[i]);
+      tbl += '<tr>' + cells.map(c => `<td>${inlineFmt(c)}</td>`).join('') + '</tr>';
+    }
+    tbl += '</tbody></table></div>';
+    html += tbl;
+    tableRows = [];
+  };
   for (const line of lines) {
     const t = line.trim();
-    if (!t) { closeUl(); continue; }
-    if (/^---+$/.test(t)) { closeUl(); html += '<hr>'; continue; }
-    if (t.startsWith('### ')) { closeUl(); html += `<h3>${inlineFmt(t.slice(4))}</h3>`; continue; }
-    if (t.startsWith('## '))  { closeUl(); html += `<h2>${inlineFmt(t.slice(3))}</h2>`; continue; }
-    if (t.startsWith('# '))   { closeUl(); html += `<h1>${inlineFmt(t.slice(2))}</h1>`; continue; }
-    if (t.startsWith('> '))   { closeUl(); html += `<blockquote>${inlineFmt(t.slice(2))}</blockquote>`; continue; }
+    if (/^\|.*\|$/.test(t)) {
+      closeLists();
+      tableRows.push(t);
+      continue;
+    }
+    flushTable();
+    if (!t) { closeLists(); continue; }
+    if (/^---+$/.test(t)) { closeLists(); html += '<hr>'; continue; }
+    if (t.startsWith('#### ')) { closeLists(); html += `<h4>${inlineFmt(t.slice(5))}</h4>`; continue; }
+    if (t.startsWith('### ')) { closeLists(); html += `<h3>${inlineFmt(t.slice(4))}</h3>`; continue; }
+    if (t.startsWith('## '))  { closeLists(); html += `<h2>${inlineFmt(t.slice(3))}</h2>`; continue; }
+    if (t.startsWith('# '))   { closeLists(); html += `<h1>${inlineFmt(t.slice(2))}</h1>`; continue; }
+    if (t.startsWith('> '))   { closeLists(); html += `<blockquote>${inlineFmt(t.slice(2))}</blockquote>`; continue; }
     if (/^[-*]\s+/.test(t)) {
+      closeOl();
       if (!inUl) { html += '<ul>'; inUl = true; }
       html += `<li>${inlineFmt(t.replace(/^[-*]\s+/, ''))}</li>`;
       continue;
     }
-    closeUl();
+    if (/^\d+\.\s+/.test(t)) {
+      closeUl();
+      if (!inOl) { html += '<ol>'; inOl = true; }
+      html += `<li>${inlineFmt(t.replace(/^\d+\.\s+/, ''))}</li>`;
+      continue;
+    }
+    closeLists();
     html += `<p>${inlineFmt(line)}</p>`;
   }
-  closeUl();
+  flushTable();
+  closeLists();
   return html;
 }
+function renderMarkdown(md) { return renderMarkdownSafe(md); }
 
 /* ---------- Top Tab Navigation ---------- */
 function switchTab(tab, pushHash = true) {
-  if (!['workspace', 'library', 'storage', 'settings'].includes(tab)) tab = 'workspace';
+  if (!['workspace', 'library', 'insights', 'storage', 'settings'].includes(tab)) tab = 'workspace';
   activeTab = tab;
   document.querySelectorAll('.nav-tab').forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
   document.querySelectorAll('.view-pane').forEach(p => p.classList.toggle('active', p.id === 'view-' + tab));
   if (pushHash && location.hash !== '#' + tab) history.replaceState(null, '', '#' + tab);
   if (tab === 'library') refreshLibrary();
+  if (tab === 'insights') refreshInsights();
   if (tab === 'storage') refreshCleanup();
   if (tab === 'settings' && !settingsLoaded) loadSettingsForm(false);
 }
@@ -1656,6 +1939,328 @@ async function copyLibMd(stem) {
   toast('已复制全文到剪贴板');
 }
 
+/* ---------- Insights Tab ---------- */
+async function refreshInsights() {
+  clearTimeout(insPollTimer);
+  try {
+    const [ov, docs] = await Promise.all([
+      api('/api/insights/overview'),
+      api('/api/insights/documents'),
+    ]);
+    insOverview = ov;
+    insDocs = {
+      quick: docs.quick || [],
+      topics: docs.topics || [],
+      schools: docs.schools || [],
+    };
+    renderInsightsStats(ov);
+    renderInsightsRunPanel(ov.run || {});
+    renderInsightsDocList();
+
+    if (!selectedInsDoc) {
+      const idx = insDocs.quick.find(d => d.exists) || insDocs.topics[0] || insDocs.schools[0];
+      if (idx) await openInsightsDoc(idx.category || insCategory, idx.name);
+    }
+    if ((ov.run || {}).status === 'running') {
+      insPollTimer = setTimeout(refreshInsights, 3000);
+    }
+  } catch (e) {
+    const box = document.getElementById('ins-doc-list');
+    if (box) box.innerHTML = `<div class="notice err">读取智能分析失败：${esc(e.message)}</div>`;
+  }
+}
+
+function renderInsightsStats(ov) {
+  const sum = ov.summary || {};
+  const cfg = ov.config || {};
+  const run = ov.run || {};
+  const ovCnt = ov.overrides_count || 0;
+  const schoolsCnt = sum.schools_count || 0;
+  const topicsCnt = sum.topics_count || 0;
+  const badge = document.getElementById('nav-ins-badge');
+  if (badge) {
+    badge.textContent = String(schoolsCnt + topicsCnt);
+    badge.className = 'nav-count' + (run.status === 'running' ? ' live' : '');
+  }
+  document.getElementById('ins-stat-archive').textContent =
+    sum.has_data ? `${schoolsCnt} 校 · ${topicsCnt} 专题` : '尚未构建';
+  document.getElementById('ins-stat-assertions').textContent =
+    `${sum.assertions_count || 0} 条可核验断言` + (ovCnt ? ` · ${ovCnt} 条人工裁决` : '');
+
+  document.getElementById('ins-stat-coverage').textContent =
+    `${sum.sessions_complete || 0} / ${sum.sessions_total || 0}`;
+  const prob = sum.problems_count || 0;
+  document.getElementById('ins-stat-problems').textContent =
+    prob > 0
+      ? `发现 ${prob} 处待核验/问题`
+      : (sum.generated_at ? `更新于 ${sum.generated_at} · 日历 ${sum.calendar_count || 0} 条` : '等待首次分析');
+
+  document.getElementById('ins-stat-model').textContent = cfg.model || '沿用文本模型';
+  const fbLen = (cfg.fallback_models || []).length;
+  document.getElementById('ins-stat-switch').textContent =
+    (cfg.auto_switch ? '自动切换：开启' : '自动切换：关闭') + (fbLen ? `（${fbLen} 个备用）` : '');
+
+  const isRunning = run.status === 'running';
+  document.getElementById('ins-actions-idle').style.display = isRunning ? 'none' : 'flex';
+  document.getElementById('ins-actions-running').style.display = isRunning ? 'flex' : 'none';
+}
+
+function renderInsightsRunPanel(run) {
+  const panel = document.getElementById('ins-run-panel');
+  const switched = run.switched_events || [];
+  const hasErr = !!run.error;
+  const isRunning = run.status === 'running';
+  if (!isRunning && !switched.length && !hasErr) {
+    panel.style.display = 'none';
+    return;
+  }
+  panel.style.display = '';
+  const badge = document.getElementById('ins-run-badge');
+  if (isRunning) {
+    badge.className = 'badge st-transcribing pulse';
+    badge.innerHTML = '<span class="sdot"></span>分析运行中';
+  } else if (hasErr) {
+    badge.className = 'badge st-recording';
+    badge.innerHTML = '<span class="sdot"></span>分析异常';
+  } else {
+    badge.className = 'badge st-completed';
+    badge.innerHTML = '<span class="sdot"></span>已完成';
+  }
+
+  const sess = run.current_session ? ` · 当前：${run.current_session}` : '';
+  document.getElementById('ins-run-title').textContent =
+    `模式：${run.mode || 'incremental'}${sess}`;
+
+  const activeModel = run.active_model || run.model || '';
+  const pill = document.getElementById('ins-run-model-pill');
+  if (activeModel) {
+    pill.textContent = switched.length ? `⚡ 已切换: ${activeModel}` : activeModel;
+    pill.className = switched.length ? 'badge badge-switched mono' : 'chip mono';
+    pill.style.display = '';
+  } else {
+    pill.style.display = 'none';
+  }
+
+  const cDone = run.chunks_done || 0;
+  const cTot = run.chunks_total || 0;
+  const sDone = run.sessions_done || 0;
+  const sTot = run.sessions_total || 0;
+  document.getElementById('ins-run-progress-text').textContent =
+    `场次 ${sDone}/${sTot} · 分块 ${cDone}/${cTot}`;
+  const pct = cTot > 0 ? Math.min(100, Math.round((cDone / cTot) * 100))
+    : (sTot > 0 ? Math.min(100, Math.round((sDone / sTot) * 100)) : (isRunning ? 12 : 100));
+  document.getElementById('ins-run-progress-fill').style.width = pct + '%';
+
+  const swBox = document.getElementById('ins-run-switched');
+  swBox.innerHTML = switched.length
+    ? `<div class="notice warn" style="margin-top:0;">模型自动切换记录：${esc(switched.map(ev => typeof ev === 'string' ? ev : `${ev.from || '?'} → ${ev.to || '?'} (${ev.reason || '异常'})`).join('；'))}</div>`
+    : '';
+  const errBox = document.getElementById('ins-run-error');
+  errBox.innerHTML = hasErr
+    ? `<div class="notice err" style="margin-top:0;">${esc(run.error)}</div>`
+    : '';
+  document.getElementById('ins-run-logs').textContent =
+    (run.logs || []).slice(-30).join('\n') || '（暂无运行日志）';
+}
+
+function setInsCategory(cat) {
+  insCategory = cat;
+  document.querySelectorAll('[data-ins-cat]').forEach(b => b.classList.toggle('active', b.dataset.insCat === cat));
+  renderInsightsDocList();
+}
+
+function renderInsightsDocList() {
+  const box = document.getElementById('ins-doc-list');
+  const q = (document.getElementById('ins-search').value || '').trim().toLowerCase();
+  const list = insDocs[insCategory] || [];
+  const filtered = q
+    ? list.filter(d => (d.title || '').toLowerCase().includes(q) || (d.name || '').toLowerCase().includes(q))
+    : list;
+  if (!filtered.length) {
+    box.innerHTML = `<div class="empty-stage" style="min-height:220px;">${
+      list.length ? '没有匹配的档案条目。' : '当前分类暂无内容，请先点击「增量分析新场次」。'
+    }</div>`;
+    return;
+  }
+  box.innerHTML = filtered.map(d => {
+    const cat = d.category || insCategory;
+    const isSel = selectedInsDoc && selectedInsDoc.category === cat && selectedInsDoc.name === d.name;
+    const meta = [];
+    if (d.sessions !== undefined) meta.push(`${d.sessions} 场`);
+    if (d.rows !== undefined) meta.push(`${d.rows} 条`);
+    if (d.size_bytes !== undefined) meta.push(fmtKB(d.size_bytes));
+    if (d.exists === false) meta.push('未生成');
+    const conflictBadge = (d.conflicts || 0) > 0
+      ? `<span class="badge badge-conflict">冲突 ${d.conflicts}</span>` : '';
+    return `<div class="job-card ${isSel ? 'selected' : ''}" onclick="openInsightsDoc('${esc(cat)}', '${esc(d.name)}')">
+      <div class="job-top">
+        <span class="job-title">${esc(d.title || d.name)}</span>
+        ${conflictBadge}
+      </div>
+      <div class="job-meta">${meta.map(m => `<span>${esc(m)}</span>`).join('')}</div>
+    </div>`;
+  }).join('');
+}
+
+async function openInsightsDoc(category, name) {
+  selectedInsDoc = {category, name};
+  if (insCategory !== category && ['quick', 'topics', 'schools'].includes(category)) {
+    insCategory = category;
+    document.querySelectorAll('[data-ins-cat]').forEach(b => b.classList.toggle('active', b.dataset.insCat === category));
+  }
+  renderInsightsDocList();
+  document.getElementById('ins-reader-empty').style.display = 'none';
+  document.getElementById('ins-reader-body').style.display = '';
+  document.getElementById('ins-det-title').textContent = name;
+  document.getElementById('ins-md-rendered').innerHTML = '<p style="color:var(--muted);">正在加载档案…</p>';
+  try {
+    const doc = await api(`/api/insights/documents/${encodeURIComponent(category)}/${encodeURIComponent(name)}`);
+    insCurrentMd = doc.content || '';
+    const item = (insDocs[category] || []).find(d => d.name === name);
+    document.getElementById('ins-det-title').textContent = (item && item.title) || doc.filename || name;
+    const chips = [category, doc.filename || name, fmtKB(doc.size_bytes || 0)];
+    if (item && item.conflicts > 0) chips.push(`待核验冲突: ${item.conflicts}`);
+    document.getElementById('ins-det-meta').innerHTML = chips.map(c => `<span class="chip">${esc(c)}</span>`).join('');
+    document.getElementById('ins-md-rendered').innerHTML = renderMarkdown(insCurrentMd);
+    document.getElementById('ins-md-raw').textContent = insCurrentMd || '（文件为空）';
+  } catch (e) {
+    insCurrentMd = '';
+    document.getElementById('ins-md-rendered').innerHTML = `<div class="notice err">加载失败：${esc(e.message)}</div>`;
+    document.getElementById('ins-md-raw').textContent = e.message;
+  }
+}
+
+document.addEventListener('click', e => {
+  const link = e.target && e.target.closest ? e.target.closest('#ins-md-rendered a.ins-doc-link') : null;
+  if (!link) return;
+  e.preventDefault();
+  handleInsightsMdLink(link.getAttribute('data-doc-href') || '');
+});
+
+function handleInsightsMdLink(rawHref) {
+  let clean = decodeURIComponent(String(rawHref || '').split('#')[0].split('?')[0]).replace(/^\.\//, '');
+  if (!clean) return;
+  let cat = insCategory;
+  let target = clean;
+  if (clean.startsWith('schools/')) { cat = 'schools'; target = clean.slice('schools/'.length); }
+  else if (clean.startsWith('topics/')) { cat = 'topics'; target = clean.slice('topics/'.length); }
+  else if (['calendar.md', 'weekly_diff.md', 'INDEX.md', 'calendar', 'weekly_diff', 'INDEX'].includes(clean)) {
+    cat = 'quick';
+    target = clean;
+  }
+  const stem = target.replace(/\.md$/i, '');
+  const list = insDocs[cat] || [];
+  const hit = list.find(d => d.name === target || d.name === stem || (d.name + '.md') === target);
+  openInsightsDoc(cat, hit ? hit.name : stem);
+}
+
+function toggleInsMdMode() {
+  insMdRawMode = !insMdRawMode;
+  document.getElementById('ins-md-rendered').style.display = insMdRawMode ? 'none' : '';
+  document.getElementById('ins-md-raw').style.display = insMdRawMode ? '' : 'none';
+  document.getElementById('ins-md-mode-btn').textContent = insMdRawMode ? '阅读视图' : '查看源码';
+}
+
+async function copyInsightsMd() {
+  if (!insCurrentMd) return toast('当前没有可复制的内容', 'err');
+  await navigator.clipboard.writeText(insCurrentMd);
+  toast('已复制档案全文到剪贴板');
+}
+
+async function startInsightsBuild(mode = 'incremental') {
+  try {
+    await api('/api/insights/build', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({mode}),
+    });
+    toast(mode === 'no_fetch' ? '已启动秒级重算档案' : '已启动跨场增量分析');
+    await refreshInsights();
+  } catch (e) { toast(e.message, 'err'); }
+}
+
+async function stopInsightsBuild() {
+  try {
+    await api('/api/insights/stop', {method: 'POST'});
+    toast('已发送停止信号');
+    await refreshInsights();
+  } catch (e) { toast(e.message, 'err'); }
+}
+
+async function verifyInsights() {
+  try {
+    const r = await api('/api/insights/verify', {method: 'POST'});
+    if (r.ok) {
+      toast(`断言校验通过：共 ${r.total || 0} 条，0 条异常`);
+    } else {
+      toast(`校验发现 ${r.bad || 0} 条异常（共 ${r.total || 0} 条）`, 'err');
+    }
+    await refreshInsights();
+  } catch (e) { toast(e.message, 'err'); }
+}
+
+async function openOverrideModal(presetId = '') {
+  document.getElementById('ov-id').value = presetId || '';
+  document.getElementById('ov-status').value = 'confirmed';
+  document.getElementById('ov-note').value = '';
+  document.getElementById('override-modal').classList.add('open');
+  await loadOverridesList();
+  setTimeout(() => document.getElementById('ov-id').focus(), 30);
+}
+function closeOverrideModal() {
+  document.getElementById('override-modal').classList.remove('open');
+}
+async function loadOverridesList() {
+  const box = document.getElementById('ov-existing-list');
+  try {
+    const r = await api('/api/insights/overrides');
+    const items = r.items || [];
+    if (!items.length) {
+      box.innerHTML = '<div style="font-size:12px;color:var(--muted);">暂无历史人工裁决记录。</div>';
+      return;
+    }
+    box.innerHTML = items.map(it => {
+      const aid = it.id || it.assertion_id || '';
+      const st = it.status === 'refuted' ? '已辟谣' : '已证实';
+      return `<div class="row" style="justify-content:space-between;padding:6px 8px;border:1px solid var(--border);border-radius:7px;margin-top:6px;background:var(--surface-1);">
+        <div style="font-size:12px;">
+          <span class="mono" style="color:var(--accent);">${esc(aid)}</span> · ${esc(st)}
+          ${it.note ? `<span style="color:var(--muted);">(${esc(it.note)})</span>` : ''}
+        </div>
+        <button class="sm danger" style="padding:2px 8px;" onclick="deleteOverride('${esc(aid)}')">撤销</button>
+      </div>`;
+    }).join('');
+  } catch (e) {
+    box.innerHTML = `<div class="notice err">${esc(e.message)}</div>`;
+  }
+}
+async function submitOverride() {
+  const id = document.getElementById('ov-id').value.trim();
+  const status = document.getElementById('ov-status').value;
+  const note = document.getElementById('ov-note').value.trim();
+  if (!id) return toast('请输入断言 ID', 'err');
+  try {
+    await api('/api/insights/overrides', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({id, status, note}),
+    });
+    toast(`已保存人工裁决：${id}`);
+    closeOverrideModal();
+    await refreshInsights();
+    if (selectedInsDoc) await openInsightsDoc(selectedInsDoc.category, selectedInsDoc.name);
+  } catch (e) { toast(e.message, 'err'); }
+}
+async function deleteOverride(aid) {
+  try {
+    await api(`/api/insights/overrides/${encodeURIComponent(aid)}`, {method: 'DELETE'});
+    toast(`已撤销裁决：${aid}`);
+    await loadOverridesList();
+    await refreshInsights();
+    if (selectedInsDoc) await openInsightsDoc(selectedInsDoc.category, selectedInsDoc.name);
+  } catch (e) { toast(e.message, 'err'); }
+}
+
 /* ---------- Storage & Cleanup Tab ---------- */
 async function refreshCleanup() {
   try {
@@ -1765,6 +2370,15 @@ async function loadSettingsForm(showToast = false) {
     document.getElementById('set-model').value = s.llm_model || '';
     const eff = ['none', 'low', 'high'].includes(s.llm_reasoning_effort) ? s.llm_reasoning_effort : 'low';
     document.getElementById('set-effort').value = eff;
+    document.getElementById('set-insights-auto-switch').checked = s.insights_auto_switch !== false;
+    document.getElementById('set-insights-auto-run').checked = !!s.insights_auto_run;
+    document.getElementById('set-insights-model').value = s.insights_model || '';
+    const insEff = ['none', 'low', 'high'].includes(s.insights_reasoning_effort) ? s.insights_reasoning_effort : 'low';
+    document.getElementById('set-insights-effort').value = insEff;
+    const fbs = Array.isArray(s.insights_fallback_models)
+      ? s.insights_fallback_models.join(', ')
+      : (s.insights_fallback_models || '');
+    document.getElementById('set-insights-fallbacks').value = fbs;
     document.getElementById('set-auto-stop-silence').checked = s.auto_stop_on_silence !== false;
     document.getElementById('set-min-minutes').value = Math.round(((s.min_record_seconds ?? 300) / 60) * 10) / 10;
     document.getElementById('set-silence-seconds').value = (s.silence_stop_seconds ?? 120);
@@ -1796,6 +2410,11 @@ async function saveSettings(silent = false) {
     llm_endpoint: document.getElementById('set-endpoint').value.trim(),
     llm_model: document.getElementById('set-model').value.trim(),
     llm_reasoning_effort: document.getElementById('set-effort').value,
+    insights_model: document.getElementById('set-insights-model').value.trim(),
+    insights_fallback_models: document.getElementById('set-insights-fallbacks').value.trim(),
+    insights_reasoning_effort: document.getElementById('set-insights-effort').value,
+    insights_auto_switch: document.getElementById('set-insights-auto-switch').checked,
+    insights_auto_run: document.getElementById('set-insights-auto-run').checked,
     auto_stop_on_silence: document.getElementById('set-auto-stop-silence').checked,
     min_record_seconds: Math.max(0, Math.round(minMins * 60)),
     silence_stop_seconds: Number(document.getElementById('set-silence-seconds').value || 120),
@@ -1817,7 +2436,7 @@ async function saveSettings(silent = false) {
     });
     clearKeyPending = false;
     await loadSettingsForm(false);
-    await Promise.all([refreshLibrary(), refreshCleanup(), refreshHealth()]);
+    await Promise.all([refreshLibrary(), refreshInsights(), refreshCleanup(), refreshHealth()]);
     if (!silent) toast('全部设置已保存');
   } catch (e) {
     toast('保存失败：' + e.message, 'err');
@@ -1833,13 +2452,70 @@ async function testLlm() {
     else showNotice('llm-test-feedback', false, `测试失败（${r.seconds}s）：${r.error}`);
   } catch (e) { showNotice('llm-test-feedback', false, e.message); }
 }
+function appendFallbackModel(modelId) {
+  const inp = document.getElementById('set-insights-fallbacks');
+  const cur = inp.value.split(/[,;\n，；]+/).map(x => x.trim()).filter(Boolean);
+  if (!cur.includes(modelId)) {
+    cur.push(modelId);
+    inp.value = cur.join(', ');
+    document.getElementById('settings-dirty-hint').textContent = '有未保存的更改，记得点击「保存全部设置」';
+    toast(`已追加备用模型：${modelId}`);
+  } else {
+    toast(`备用链已包含：${modelId}`);
+  }
+}
+async function fetchGatewayModels() {
+  try {
+    await saveSettings(true);
+    showNotice('insights-test-feedback', 'warn', '正在从网关拉取可用模型列表…');
+    const r = await api('/api/settings/models', {method: 'POST'});
+    if (!r.ok) {
+      showNotice('insights-test-feedback', false, `拉取失败：${r.error || '未知错误'}`);
+      return;
+    }
+    const models = r.models || [];
+    const dl = document.getElementById('gateway-models-list');
+    dl.innerHTML = models.map(m => `<option value="${esc(m)}"></option>`).join('');
+    const chips = document.getElementById('gateway-model-chips');
+    chips.innerHTML = models.slice(0, 40).map(m =>
+      `<button type="button" class="chip-btn" onclick="appendFallbackModel('${esc(m)}')">+ ${esc(m)}</button>`
+    ).join('');
+    showNotice('insights-test-feedback', true, `已拉取 ${models.length} 个网关模型（耗时 ${r.seconds || 0}s），可用于下拉补全或点击追加备用链`);
+  } catch (e) {
+    showNotice('insights-test-feedback', false, e.message);
+  }
+}
+async function testInsightsLlm() {
+  try {
+    await saveSettings(true);
+    showNotice('insights-test-feedback', 'warn', '正在逐个探测跨场分析模型链（主模型 + 备用链）…');
+    const r = await api('/api/settings/test-insights-llm', {method: 'POST'});
+    const rows = r.results || [];
+    if (!rows.length) {
+      showNotice('insights-test-feedback', false, r.error || '无可探测的模型');
+      return;
+    }
+    const lines = rows.map(item => {
+      const status = item.ok ? `✅ ${item.seconds}s` : `❌ ${item.error || '失败'}`;
+      return `<div class="mono" style="font-size:12px;margin-top:4px;">[${esc(item.role || '')}] ${esc(item.model || '')} → ${esc(status)}</div>`;
+    }).join('');
+    const cls = r.ok ? 'ok' : 'err';
+    const summary = r.ok
+      ? `模型链探测通过，首选健康模型：${r.healthy_model}`
+      : (r.error || '模型链全部不可用');
+    document.getElementById('insights-test-feedback').innerHTML =
+      `<div class="notice ${cls}" style="flex-direction:column;align-items:flex-start;"><div><b>${esc(summary)}</b></div>${lines}</div>`;
+  } catch (e) {
+    showNotice('insights-test-feedback', false, e.message);
+  }
+}
 
 document.getElementById('view-settings').addEventListener('input', () => {
   document.getElementById('settings-dirty-hint').textContent = '有未保存的更改，记得点击「保存全部设置」';
 });
 
 async function refreshAll() {
-  await Promise.all([refreshHealth(), refreshJobs(), refreshLibrary(), refreshCleanup()]);
+  await Promise.all([refreshHealth(), refreshJobs(), refreshLibrary(), refreshInsights(), refreshCleanup()]);
 }
 (function init() {
   updateAuthUI();
@@ -1914,6 +2590,7 @@ def create_app(
     另外始终校验 `Host` 头，挡住 DNS rebinding（只放行 IP 字面量、localhost 与配置白名单）。
     """
     job_runner = runner or NasJobRunner(data_dir=data_dir)
+    insights_svc = InsightsService(job_runner)
     _token = (require_token if require_token is not None
               else os.environ.get("WXLIVE_TOKEN", "")).strip()
     if require_read_auth is not None:
@@ -1933,6 +2610,7 @@ def create_app(
 
     app = FastAPI(title="WXLive NAS Service", version="0.1.0", lifespan=lifespan)
     app.state.runner = job_runner
+    app.state.insights_service = insights_svc
 
     @app.middleware("http")
     async def _guard(request, call_next):
@@ -2215,6 +2893,82 @@ def create_app(
     @app.post("/api/settings/test-llm")
     def api_test_llm():
         return job_runner.test_llm()
+
+    @app.post("/api/settings/models")
+    def api_list_llm_models():
+        return job_runner.list_llm_models()
+
+    @app.post("/api/settings/test-insights-llm")
+    def api_test_insights_llm():
+        return job_runner.test_insights_llm()
+
+    # ---------------- 跨场 AI 智能整理分析 ----------------
+
+    @app.get("/api/insights/overview")
+    def api_insights_overview():
+        return insights_svc.get_overview()
+
+    @app.get("/api/insights/documents")
+    def api_insights_documents():
+        return insights_svc.list_documents()
+
+    @app.get("/api/insights/documents/{category}/{name}")
+    def api_insights_read_document(category: str, name: str):
+        try:
+            return insights_svc.read_document(category, name)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+
+    @app.post("/api/insights/build")
+    def api_insights_build(req: InsightsBuildReq | None = None):
+        r = req or InsightsBuildReq()
+        try:
+            return insights_svc.start_build(
+                mode=r.mode, limit=r.limit, sessions=r.sessions, force=r.force
+            )
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post("/api/insights/stop")
+    def api_insights_stop():
+        return insights_svc.stop_build()
+
+    @app.post("/api/insights/verify")
+    def api_insights_verify():
+        return insights_svc.verify_all()
+
+    @app.get("/api/insights/overrides")
+    def api_insights_list_overrides():
+        return insights_svc.list_overrides()
+
+    @app.post("/api/insights/overrides")
+    def api_insights_set_override(req: InsightsOverrideReq):
+        try:
+            return insights_svc.set_override(req.id, req.status, req.note)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.delete("/api/insights/overrides/{assertion_id}")
+    def api_insights_delete_override(assertion_id: str):
+        return insights_svc.delete_override(assertion_id)
+
+    @app.get("/api/insights/export")
+    def api_insights_export():
+        try:
+            payload, filename = insights_svc.export_zip()
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except ValueError as exc:
+            raise HTTPException(status_code=413, detail=str(exc))
+        return Response(
+            content=payload,
+            media_type="application/zip",
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
 
     # ---------------- 磁盘保留策略 ----------------
 

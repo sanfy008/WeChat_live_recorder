@@ -36,6 +36,28 @@ class LlmConfig:
     model: str
     effort: str = "low"
     timeout: int = 180
+    fallback_models: list[str] = field(default_factory=list)
+    auto_switch: bool = True
+
+    def candidate_models(self, preferred: str = "") -> list[str]:
+        """返回按优先级排列的候选模型列表（去重）。未启用自动切换时只返回主模型。"""
+        raw: list[str] = []
+        if preferred and preferred.strip():
+            raw.append(preferred.strip())
+        if self.model and self.model.strip():
+            raw.append(self.model.strip())
+        if self.auto_switch:
+            for fb in self.fallback_models or []:
+                s = str(fb).strip()
+                if s:
+                    raw.append(s)
+        seen: set[str] = set()
+        out: list[str] = []
+        for m in raw:
+            if m not in seen:
+                seen.add(m)
+                out.append(m)
+        return out
 
 
 @dataclass
@@ -45,6 +67,8 @@ class ChunkResult:
     retries: int = 0
     parse_error: str = ""
     usage: dict | None = None
+    model_used: str = ""
+    switched_from: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -71,6 +95,26 @@ class FullSessionResult:
     llm_retries: int = 0
     error_samples: list[str] = field(default_factory=list)
     usage: dict = field(default_factory=dict)
+    models_used: list[str] = field(default_factory=list)
+    switch_events: list[dict] = field(default_factory=list)
+    cancelled: bool = False
+
+
+_SWITCHABLE_TOKENS = (
+    "502", "503", "504", "500", "429", "404", "403",
+    "bad gateway", "service unavailable", "gateway timeout",
+    "timeout", "timed out", "rate limit", "rate_limit", "quota",
+    "too many requests", "connection", "remote end closed",
+    "model_not_found", "not found", "overloaded", "unavailable",
+)
+
+
+def is_switchable_error(err: str) -> bool:
+    """判断错误是否适合自动切换至备用模型（网关 5xx/429/超时/模型不可用）。"""
+    low = (err or "").lower()
+    if not low:
+        return False
+    return any(tok in low for tok in _SWITCHABLE_TOKENS)
 
 
 def chunk_text(text: str, limit: int = CHUNK_CHARS) -> list[str]:
@@ -250,31 +294,54 @@ def extract_chunk_raw(
     *,
     label: str = "insights:full",
     max_tokens: int = 3000,
+    preferred_model: str = "",
 ) -> ChunkResult:
-    """按原始 prompt 调用 LLM 抽取单块并解析 JSON 数组，保留截断与错误信息。"""
+    """按原始 prompt 调用 LLM 抽取单块并解析 JSON 数组，支持异常时按备用链自动切换模型。"""
     messages = [{"role": "user", "content": prompt}]
-    out = ChunkResult()
-    try:
-        text, meta, retries = postprocess._complete_multi_with_retry(
-            messages,
-            model=cfg.model,
-            endpoint=cfg.endpoint,
-            api_key=cfg.api_key,
-            max_tokens=max_tokens,
-            timeout=cfg.timeout,
-            reasoning_effort=cfg.effort,
-            max_continuations=1,
-            retry_delays=(3.0, 8.0),
-            label=label,
-        )
-    except Exception as exc:  # noqa: BLE001 - 网络/限流失败要带出去，不能吞
-        out.parse_error = f"llm_error:{type(exc).__name__}:{str(exc)[:120]}"
+    candidates = cfg.candidate_models(preferred=preferred_model) or [cfg.model]
+    switched_from: list[str] = []
+    last_out = ChunkResult()
+
+    for idx, model_name in enumerate(candidates):
+        out = ChunkResult(model_used=model_name, switched_from=list(switched_from))
+        has_next = idx + 1 < len(candidates)
+        # 有备用模型时少等一次重试，快速切换；最后一个候选才完整退避
+        delays = (2.0,) if has_next else (3.0, 8.0)
+        try:
+            text, meta, retries = postprocess._complete_multi_with_retry(
+                messages,
+                model=model_name,
+                endpoint=cfg.endpoint,
+                api_key=cfg.api_key,
+                max_tokens=max_tokens,
+                timeout=cfg.timeout,
+                reasoning_effort=cfg.effort,
+                max_continuations=1,
+                retry_delays=delays,
+                label=f"{label}[{model_name}]",
+            )
+        except Exception as exc:  # noqa: BLE001 - 网络/限流失败要带出去，不能吞
+            err_msg = f"llm_error:{type(exc).__name__}:{str(exc)[:120]}"
+            out.parse_error = err_msg
+            last_out = out
+            if has_next and is_switchable_error(err_msg):
+                switched_from.append(f"{model_name}({err_msg[:60]})")
+                continue
+            return out
+
+        out.retries = retries
+        out.truncated = bool(meta.get("truncated"))
+        out.usage = meta.get("usage")
+        out.rows, out.parse_error = _parse_array(text)
+        if not out.parse_error:
+            return out
+        last_out = out
+        if has_next and is_switchable_error(out.parse_error):
+            switched_from.append(f"{model_name}({out.parse_error[:60]})")
+            continue
         return out
-    out.retries = retries
-    out.truncated = bool(meta.get("truncated"))
-    out.usage = meta.get("usage")
-    out.rows, out.parse_error = _parse_array(text)
-    return out
+
+    return last_out
 
 
 def extract_chunk(entity: Entity, chunk: str, cfg: LlmConfig) -> ChunkResult:
@@ -354,8 +421,11 @@ def extract_session_full(
     school_hints: list[str] | None = None,
     topic_names: list[str] | None = None,
     gap_seconds: float = CHUNK_GAP_SECONDS,
+    cancel_event=None,
+    on_chunk=None,
+    active_model_holder: list[str] | None = None,
 ) -> FullSessionResult:
-    """单遍全量抽取一场要点，支持 chunk 级持久化缓存与断点续抽。"""
+    """单遍全量抽取一场要点，支持 chunk 级持久化缓存、模型自动切换、进度回调与安全取消。"""
     chunks = blocks_mod.chunk_digest_for_full(sd.digest, CHUNK_CHARS)
     res = FullSessionResult(chunks=len(chunks))
     if not chunks:
@@ -363,8 +433,13 @@ def extract_session_full(
 
     session_meta = schema.parse_session_meta(sd.session)
     did_network_call = False
+    allowed = cfg.candidate_models() if (cfg.model or cfg.fallback_models) else None
 
     for chunk in chunks:
+        if cancel_event is not None and cancel_event.is_set():
+            res.cancelled = True
+            break
+
         chunk_idx = chunk["chunk_idx"]
         chunk_sha = chunk["chunk_sha"]
         chunk_text_str = chunk["text"]
@@ -376,22 +451,49 @@ def extract_session_full(
                 chunk_sha,
                 model=cfg.model,
                 prompt_version=FULL_PROMPT_VERSION,
+                allowed_models=allowed if not no_fetch else (allowed or None),
             )
             if cached is not None:
                 res.cached_chunks += 1
+                cm = str(cached.get("model") or "")
+                if cm and cm not in res.models_used:
+                    res.models_used.append(cm)
                 for row in cached.get("rows") or []:
                     if isinstance(row, dict):
                         res.rows.append(_attach_anchor(row, session_meta))
+                if on_chunk is not None:
+                    on_chunk({
+                        "session": sd.session,
+                        "chunk_idx": chunk_idx,
+                        "chunks": len(chunks),
+                        "status": "cached",
+                        "model": cm or cfg.model,
+                        "rows": len(cached.get("rows") or []),
+                    })
                 continue
 
         if no_fetch:
             res.missing_chunks += 1
+            if on_chunk is not None:
+                on_chunk({
+                    "session": sd.session,
+                    "chunk_idx": chunk_idx,
+                    "chunks": len(chunks),
+                    "status": "missing",
+                    "model": cfg.model,
+                    "rows": 0,
+                })
             continue
 
         if did_network_call and gap_seconds > 0:
             time.sleep(gap_seconds)
         did_network_call = True
 
+        preferred = (
+            active_model_holder[0]
+            if (active_model_holder and active_model_holder[0])
+            else cfg.model
+        )
         prompt = build_full_prompt(
             chunk_text_str,
             sd.session,
@@ -403,7 +505,26 @@ def extract_session_full(
             cfg,
             label=f"insights:full:{sd.session}:{chunk_idx}",
             max_tokens=3000,
+            preferred_model=preferred,
         )
+        used_model = r.model_used or preferred or cfg.model
+        if used_model and used_model not in res.models_used:
+            res.models_used.append(used_model)
+        if r.switched_from:
+            ev = {
+                "session": sd.session,
+                "chunk_idx": chunk_idx,
+                "from": list(r.switched_from),
+                "to": used_model,
+                "ok": not bool(r.parse_error),
+            }
+            res.switch_events.append(ev)
+            if not r.parse_error and active_model_holder is not None:
+                if active_model_holder:
+                    active_model_holder[0] = used_model
+                else:
+                    active_model_holder.append(used_model)
+
         res.fetched_chunks += 1
         res.truncated_chunks += 1 if r.truncated else 0
         res.parse_errors += 1 if r.parse_error else 0
@@ -422,7 +543,7 @@ def extract_session_full(
                     "chunk_idx": chunk_idx,
                     "chunk_sha": chunk_sha,
                     "headings": chunk.get("headings") or [],
-                    "model": cfg.model,
+                    "model": used_model,
                     "prompt_version": FULL_PROMPT_VERSION,
                     "truncated": r.truncated,
                     "parse_error": r.parse_error,
@@ -435,5 +556,17 @@ def extract_session_full(
         for row in r.rows:
             if isinstance(row, dict):
                 res.rows.append(_attach_anchor(row, session_meta))
+
+        if on_chunk is not None:
+            on_chunk({
+                "session": sd.session,
+                "chunk_idx": chunk_idx,
+                "chunks": len(chunks),
+                "status": "error" if r.parse_error else "fetched",
+                "model": used_model,
+                "switched_from": list(r.switched_from),
+                "error": r.parse_error,
+                "rows": len(r.rows),
+            })
 
     return res

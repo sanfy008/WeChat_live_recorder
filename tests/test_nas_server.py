@@ -1730,3 +1730,269 @@ def test_llm_status_partial_when_digest_failed(tmp_path: Path, monkeypatch):
     status = _run_postprocess_with(
         tmp_path, monkeypatch, digest_ok=False, failed_batches=[])
     assert status.startswith("partial"), status
+
+
+# ---------------- 智能分析（Insights）Web UI & API 集成 ----------------
+
+def test_dashboard_html_contains_insights_and_model_chain_ui(tmp_path: Path):
+    """首页 HTML 必须包含智能分析标签页、模型自动切换配置与拉取模型入口。"""
+    runner = _mk_runner(tmp_path)
+    try:
+        app = create_app(runner=runner)
+        with TestClient(app) as client:
+            html = client.get("/").text
+            for marker in (
+                'data-tab="insights"',
+                "view-insights",
+                "set-insights-model",
+                "set-insights-fallbacks",
+                "set-insights-auto-switch",
+                "set-insights-auto-run",
+                "fetchGatewayModels",
+                "gateway-models-list",
+                "override-modal",
+            ):
+                assert marker in html, f"缺少 UI 标记: {marker}"
+    finally:
+        runner.shutdown()
+
+
+def test_settings_insights_fields_roundtrip(tmp_path: Path):
+    """PUT /api/settings 支持 list 与逗号分隔字符串两种备用模型格式并持久化。"""
+    runner = _mk_runner(tmp_path)
+    try:
+        app = create_app(runner=runner)
+        with TestClient(app) as client:
+            # 1) 传 list
+            r1 = client.put(
+                "/api/settings",
+                json={
+                    "insights_model": "auto/gemini-4-hydrogen",
+                    "insights_fallback_models": [
+                        "google/gemini-4-hydrogen",
+                        "workbuddy/deepseek-v4.1-flash",
+                        "google/gemini-4-hydrogen",
+                    ],
+                    "insights_reasoning_effort": "high",
+                    "insights_auto_switch": False,
+                    "insights_auto_run": True,
+                },
+            )
+            assert r1.status_code == 200, r1.text
+            d1 = r1.json()
+            assert d1["insights_model"] == "auto/gemini-4-hydrogen"
+            assert d1["insights_fallback_models"] == [
+                "google/gemini-4-hydrogen",
+                "workbuddy/deepseek-v4.1-flash",
+            ]
+            assert d1["insights_reasoning_effort"] == "high"
+            assert d1["insights_auto_switch"] is False
+            assert d1["insights_auto_run"] is True
+
+            # 2) 传逗号/分号分隔字符串
+            r2 = client.put(
+                "/api/settings",
+                json={
+                    "insights_fallback_models": "agy-cli/gemini-4-hydrogen, deepseek-chat；agy-cli/gemini-4-hydrogen",
+                    "insights_auto_switch": True,
+                },
+            )
+            assert r2.status_code == 200, r2.text
+            d2 = r2.json()
+            assert d2["insights_fallback_models"] == [
+                "agy-cli/gemini-4-hydrogen",
+                "deepseek-chat",
+            ]
+            assert d2["insights_auto_switch"] is True
+
+            # GET /api/settings 返回最新持久化状态
+            g = client.get("/api/settings")
+            assert g.status_code == 200
+            gd = g.json()
+            assert gd["insights_model"] == "auto/gemini-4-hydrogen"
+            assert gd["insights_fallback_models"] == [
+                "agy-cli/gemini-4-hydrogen",
+                "deepseek-chat",
+            ]
+            assert gd["insights_auto_run"] is True
+    finally:
+        runner.shutdown()
+
+
+def test_settings_models_and_test_insights_llm_endpoints(tmp_path: Path, monkeypatch):
+    """POST /api/settings/models 与 POST /api/settings/test-insights-llm 透传 runner 方法。"""
+    runner = _mk_runner(tmp_path)
+    try:
+        monkeypatch.setattr(
+            runner,
+            "list_llm_models",
+            lambda: {"ok": True, "models": ["m1", "m2"], "count": 2, "seconds": 0.12},
+        )
+        monkeypatch.setattr(
+            runner,
+            "test_insights_llm",
+            lambda: {
+                "ok": True,
+                "healthy_model": "m1",
+                "auto_switch": True,
+                "results": [{"model": "m1", "role": "主模型", "ok": True, "seconds": 0.25}],
+            },
+        )
+        app = create_app(runner=runner)
+        with TestClient(app) as client:
+            r_m = client.post("/api/settings/models")
+            assert r_m.status_code == 200
+            assert r_m.json()["models"] == ["m1", "m2"]
+
+            r_t = client.post("/api/settings/test-insights-llm")
+            assert r_t.status_code == 200
+            assert r_t.json()["healthy_model"] == "m1"
+    finally:
+        runner.shutdown()
+
+
+def test_insights_api_routes_contract(tmp_path: Path, monkeypatch):
+    """覆盖 /api/insights/* 全部路由、状态码映射与人工裁决 CRUD。"""
+    import io as _io
+    import zipfile
+
+    runner = _mk_runner(tmp_path)
+    try:
+        app = create_app(runner=runner)
+        svc = app.state.insights_service
+        assert svc is not None
+
+        with TestClient(app) as client:
+            # 1) overview & documents & verify（真实 service 空库态）
+            ov = client.get("/api/insights/overview")
+            assert ov.status_code == 200, ov.text
+            ov_j = ov.json()
+            assert "summary" in ov_j and "config" in ov_j and "run" in ov_j
+
+            docs = client.get("/api/insights/documents")
+            assert docs.status_code == 200, docs.text
+            docs_j = docs.json()
+            assert "quick" in docs_j and "topics" in docs_j and "schools" in docs_j
+
+            ver = client.post("/api/insights/verify")
+            assert ver.status_code == 200, ver.text
+            assert "ok" in ver.json()
+
+            # 2) documents 异常映射（400 非法路径/分类 & 404 缺失）
+            assert client.get("/api/insights/documents/badcat/foo").status_code == 400
+            assert client.get("/api/insights/documents/schools/..%2Fsecret").status_code in (400, 404)
+            assert client.get("/api/insights/documents/schools/foo..bar").status_code == 400
+            assert client.get("/api/insights/documents/schools/foo%5Cbar").status_code == 400
+            assert client.get("/api/insights/documents/schools/不存在的学校").status_code == 404
+
+            # 正常读取文档
+            monkeypatch.setattr(
+                svc,
+                "read_document",
+                lambda cat, name: {
+                    "category": cat,
+                    "name": name,
+                    "filename": f"{name}.md",
+                    "content": "# 测试学校\n\n内容。",
+                    "size_bytes": 24,
+                },
+            )
+            doc_ok = client.get("/api/insights/documents/schools/华附")
+            assert doc_ok.status_code == 200
+            assert "测试学校" in doc_ok.json()["content"]
+
+            # 3) overrides CRUD
+            r_ov_bad = client.post(
+                "/api/insights/overrides",
+                json={"id": "HS-001", "status": "invalid_status"},
+            )
+            assert r_ov_bad.status_code == 400
+
+            r_ov_set = client.post(
+                "/api/insights/overrides",
+                json={"id": "HS-001", "status": "confirmed", "note": "官网已确认"},
+            )
+            assert r_ov_set.status_code == 200, r_ov_set.text
+
+            r_ov_list = client.get("/api/insights/overrides")
+            assert r_ov_list.status_code == 200
+            assert r_ov_list.json()["count"] >= 1
+
+            r_ov_del = client.delete("/api/insights/overrides/HS-001")
+            assert r_ov_del.status_code == 200
+
+            # 4) build & stop 错误码（409 冲突、400 参数非法）
+            def _fake_build(*, mode="incremental", limit=0, sessions=None, force=False):
+                if mode == "busy":
+                    raise RuntimeError("已有分析任务正在运行")
+                if mode == "bad":
+                    raise ValueError("不支持的构建模式")
+                return {"status": "running", "mode": mode}
+
+            monkeypatch.setattr(svc, "start_build", _fake_build)
+            monkeypatch.setattr(svc, "stop_build", lambda: {"status": "stopping"})
+
+            assert client.post("/api/insights/build", json={"mode": "incremental"}).status_code == 200
+            assert client.post("/api/insights/build", json={"mode": "busy"}).status_code == 409
+            assert client.post("/api/insights/build", json={"mode": "bad"}).status_code == 400
+            assert client.post("/api/insights/stop").status_code == 200
+
+            # 5) export（404 空库 / 413 超限 / 200 ZIP）
+            assert client.get("/api/insights/export").status_code == 404
+
+            buf = _io.BytesIO()
+            with zipfile.ZipFile(buf, "w") as zf:
+                zf.writestr("INDEX.md", "# 索引\n")
+            monkeypatch.setattr(svc, "export_zip", lambda: (buf.getvalue(), "insights.zip"))
+            r_zip = client.get("/api/insights/export")
+            assert r_zip.status_code == 200
+            assert r_zip.headers["content-type"] == "application/zip"
+            assert "insights.zip" in r_zip.headers["content-disposition"]
+
+            def _too_big():
+                raise ValueError("超出导出上限")
+
+            monkeypatch.setattr(svc, "export_zip", _too_big)
+            assert client.get("/api/insights/export").status_code == 413
+    finally:
+        runner.shutdown()
+
+
+def test_insights_and_settings_protected_by_token(tmp_path: Path, monkeypatch):
+    """开启 WXLIVE_TOKEN 后，/api/insights/* 与 /api/settings/* 写操作必须携带令牌。"""
+    runner = _mk_runner(tmp_path)
+    try:
+        monkeypatch.setattr(runner, "list_llm_models", lambda: {"ok": True, "models": []})
+        monkeypatch.setattr(runner, "test_insights_llm", lambda: {"ok": True, "results": []})
+        app = create_app(runner=runner, require_token="top-secret", require_read_auth=True)
+        svc = app.state.insights_service
+        monkeypatch.setattr(svc, "start_build", lambda **kw: {"status": "running"})
+
+        with TestClient(app) as client:
+            # 无令牌均应 401
+            for method, path, kwargs in (
+                ("POST", "/api/settings/models", {}),
+                ("POST", "/api/settings/test-insights-llm", {}),
+                ("POST", "/api/insights/build", {"json": {"mode": "incremental"}}),
+                ("POST", "/api/insights/stop", {}),
+                ("POST", "/api/insights/verify", {}),
+                ("POST", "/api/insights/overrides", {"json": {"id": "HS-1", "status": "confirmed"}}),
+                ("DELETE", "/api/insights/overrides/HS-1", {}),
+                ("GET", "/api/insights/overview", {}),
+                ("GET", "/api/insights/documents", {}),
+                ("GET", "/api/insights/export", {}),
+            ):
+                r = getattr(client, method.lower())(path, **kwargs)
+                assert r.status_code == 401, f"{method} {path} 未鉴权应 401，实际 {r.status_code}"
+
+            # 携带令牌后放行（不再 401）
+            hdr = {"X-WXLIVE-Token": "top-secret"}
+            assert client.post("/api/settings/models", headers=hdr).status_code == 200
+            assert client.post("/api/settings/test-insights-llm", headers=hdr).status_code == 200
+            assert client.post("/api/insights/build", json={"mode": "incremental"}, headers=hdr).status_code == 200
+            assert client.post("/api/insights/overrides", json={"id": "HS-1", "status": "confirmed"}, headers=hdr).status_code == 200
+            assert client.delete("/api/insights/overrides/HS-1", headers=hdr).status_code == 200
+            assert client.get("/api/insights/overview", headers=hdr).status_code == 200
+    finally:
+        runner.shutdown()
+

@@ -194,15 +194,28 @@ def read_chunk_cache(
     *,
     model: str,
     prompt_version: str,
+    allowed_models: list[str] | set[str] | tuple[str, ...] | None = None,
 ) -> dict | None:
-    """读取 chunk 级缓存；仅当模型、prompt 版本一致且无解析错误或截断时命中。"""
+    """读取 chunk 级缓存；仅当模型匹配、prompt 版本一致且无解析错误或截断时命中。
+
+    - 若传入 `allowed_models`（自动切换模型链），则缓存模型在集合内即视为有效；
+    - 若 `model` 为空且未指定 `allowed_models`（如无模型参数的 `--no-fetch`），
+      只要 prompt 版本匹配且无错误即复用。
+    """
     p = chunk_cache_path(data_dir, session, chunk_sha)
     data = _read_json_dict(p)
     if not data:
         return None
     if data.get("parse_error") or data.get("truncated"):
         return None
-    if data.get("model") != model or data.get("prompt_version") != prompt_version:
+    if data.get("prompt_version") != prompt_version:
+        return None
+    cached_model = str(data.get("model") or "")
+    if allowed_models:
+        valid = {str(m).strip() for m in allowed_models if str(m).strip()}
+        if valid and cached_model not in valid:
+            return None
+    elif model and cached_model != model:
         return None
     return data
 

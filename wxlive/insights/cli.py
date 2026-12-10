@@ -71,16 +71,21 @@ def _load_llm(
     mdl = (
         model
         or os.environ.get("WXLIVE_INSIGHTS_LLM_MODEL", "")
+        or str(raw.get("insights_model") or "")
         or str(raw.get("llm_model") or "")
         or os.environ.get("WXLIVE_LLM_MODEL", "")
     ).strip()
     eff = (
         effort
         or os.environ.get("WXLIVE_INSIGHTS_LLM_EFFORT", "")
+        or str(raw.get("insights_reasoning_effort") or "")
         or str(raw.get("llm_reasoning_effort") or "")
         or os.environ.get("WXLIVE_LLM_EFFORT", "")
         or "low"
     ).strip()
+    fb_raw = raw.get("insights_fallback_models") or []
+    fallbacks = [str(x).strip() for x in fb_raw if str(x).strip()] if isinstance(fb_raw, list) else []
+    auto_switch = raw.get("insights_auto_switch", True) is not False
 
     has_override = bool(endpoint or os.environ.get("WXLIVE_INSIGHTS_LLM_ENDPOINT"))
     if not has_override and raw.get("enable_llm") is False:
@@ -89,7 +94,14 @@ def _load_llm(
         raise SystemExit("缺少 llm_endpoint / llm_api_key（settings.json、WXLIVE_INSIGHTS_LLM_* 或命令行参数）")
     if not mdl:
         raise SystemExit("缺少 llm_model")
-    return extract.LlmConfig(endpoint=ep, api_key=key, model=mdl, effort=eff)
+    return extract.LlmConfig(
+        endpoint=ep,
+        api_key=key,
+        model=mdl,
+        effort=eff,
+        fallback_models=fallbacks,
+        auto_switch=auto_switch,
+    )
 
 
 def _load_llm_optional(data_dir: Path, args) -> extract.LlmConfig:

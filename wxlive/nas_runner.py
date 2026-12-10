@@ -20,7 +20,7 @@ import shutil
 import threading
 import time
 import uuid
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import IO, Any, Callable
 
@@ -325,6 +325,26 @@ def _attach_digest_quality(runner, job_id: str, doc: dict, json_p: Path,
         return {}
 
 
+def _normalize_fallback_models(raw: Any) -> list[str]:
+    """把备用模型列表（list 或逗号/换行分隔字符串）规范为去重字符串列表。"""
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        parts = re.split(r"[,;\n，；]+", raw)
+    elif isinstance(raw, (list, tuple)):
+        parts = [str(x) for x in raw]
+    else:
+        return []
+    seen: set[str] = set()
+    out: list[str] = []
+    for p in parts:
+        s = p.strip()
+        if s and s not in seen:
+            seen.add(s)
+            out.append(s)
+    return out
+
+
 @dataclass
 class NasSettings:
     """NAS 运行时可持久化配置。"""
@@ -336,6 +356,12 @@ class NasSettings:
     llm_api_key: str = ""
     llm_model: str = DEFAULT_TEXT_MODEL
     llm_reasoning_effort: str = DEFAULT_REASONING_EFFORT
+    # ---- 跨场 AI 智能整理分析（insights）独立模型与自动切换 ----
+    insights_model: str = ""
+    insights_fallback_models: list[str] = field(default_factory=list)
+    insights_reasoning_effort: str = DEFAULT_REASONING_EFFORT
+    insights_auto_switch: bool = True
+    insights_auto_run: bool = False
     auto_transcribe: bool = True
     keep_audio: bool = True
     # ---- 直播静音自动停止（2026-11-23 新增，2026-12-06 改默认值）----
@@ -433,6 +459,22 @@ class NasSettings:
             min_secs = 300
         auto_title_env = os.environ.get("WXLIVE_AUTO_TITLE", "").strip().lower()
         auto_title = auto_title_env not in ("0", "false", "no", "off")
+        ins_model = os.environ.get("WXLIVE_INSIGHTS_LLM_MODEL", "").strip()
+        ins_fallbacks = _normalize_fallback_models(
+            os.environ.get("WXLIVE_INSIGHTS_FALLBACK_MODELS", "")
+        )
+        ins_effort_raw = (
+            os.environ.get("WXLIVE_INSIGHTS_LLM_EFFORT", "").strip()
+            or effort
+        )
+        try:
+            ins_effort = validate_reasoning_effort(ins_effort_raw)
+        except ValueError:
+            ins_effort = DEFAULT_REASONING_EFFORT
+        ins_switch_env = os.environ.get("WXLIVE_INSIGHTS_AUTO_SWITCH", "").strip().lower()
+        ins_auto_switch = ins_switch_env not in ("0", "false", "no", "off")
+        ins_run_env = os.environ.get("WXLIVE_INSIGHTS_AUTO_RUN", "").strip().lower()
+        ins_auto_run = ins_run_env in ("1", "true", "yes", "on")
         return cls(
             local_threads=threads,
             use_lexicon=True,
@@ -441,6 +483,11 @@ class NasSettings:
             llm_api_key=api_key,
             llm_model=model,
             llm_reasoning_effort=effort,
+            insights_model=ins_model,
+            insights_fallback_models=ins_fallbacks,
+            insights_reasoning_effort=ins_effort,
+            insights_auto_switch=ins_auto_switch,
+            insights_auto_run=ins_auto_run,
             auto_transcribe=True,
             keep_audio=True,
             auto_stop_on_silence=auto_stop_silence,
@@ -463,6 +510,11 @@ class NasSettings:
             "has_api_key": bool(self.llm_api_key),
             "llm_model": self.llm_model,
             "llm_reasoning_effort": self.llm_reasoning_effort,
+            "insights_model": self.insights_model,
+            "insights_fallback_models": list(self.insights_fallback_models),
+            "insights_reasoning_effort": self.insights_reasoning_effort,
+            "insights_auto_switch": self.insights_auto_switch,
+            "insights_auto_run": self.insights_auto_run,
             "auto_transcribe": self.auto_transcribe,
             "keep_audio": self.keep_audio,
             "auto_stop_on_silence": self.auto_stop_on_silence,
@@ -523,7 +575,12 @@ class NasJobRunner:
         # 保留策略状态（供 UI 展示"上次清理时间/释放了多少"）
         self._last_cleanup: dict[str, Any] = {}
         self._cleanup_thread: threading.Thread | None = None
+        self._on_job_completed: Any = None
         self._start_cleanup_loop()
+
+    def set_on_job_completed(self, callback: Any) -> None:
+        """注册单场转写完成后的异步钩子（供 insights 增量入库订阅，解耦录制主链路）。"""
+        self._on_job_completed = callback
 
     # ---------------- 配置持久化 ----------------
 
@@ -538,6 +595,9 @@ class NasJobRunner:
                     "local_threads", "use_lexicon", "enable_llm",
                     "llm_endpoint", "llm_api_key", "llm_model",
                     "llm_reasoning_effort", "auto_transcribe", "keep_audio",
+                    "auto_title",
+                    "insights_model", "insights_reasoning_effort",
+                    "insights_auto_switch", "insights_auto_run",
                     "retention_days", "cleanup_delete_transcripts",
                     "cleanup_interval_hours",
                     "auto_stop_on_silence", "silence_stop_seconds",
@@ -546,11 +606,21 @@ class NasJobRunner:
                 ):
                     if key in raw and raw[key] is not None:
                         setattr(cfg, key, raw[key])
+                if "insights_fallback_models" in raw and raw["insights_fallback_models"] is not None:
+                    cfg.insights_fallback_models = _normalize_fallback_models(
+                        raw["insights_fallback_models"]
+                    )
                 cfg.local_threads = max(1, min(16, int(cfg.local_threads)))
                 try:
                     cfg.llm_reasoning_effort = validate_reasoning_effort(cfg.llm_reasoning_effort)
                 except ValueError:
                     cfg.llm_reasoning_effort = DEFAULT_REASONING_EFFORT
+                try:
+                    cfg.insights_reasoning_effort = validate_reasoning_effort(
+                        cfg.insights_reasoning_effort
+                    )
+                except ValueError:
+                    cfg.insights_reasoning_effort = DEFAULT_REASONING_EFFORT
                 cfg.retention_days = max(0, int(cfg.retention_days))
                 cfg.cleanup_interval_hours = max(1, int(cfg.cleanup_interval_hours))
                 cfg.silence_stop_seconds = max(10, int(cfg.silence_stop_seconds))
@@ -571,7 +641,8 @@ class NasJobRunner:
                 s.local_threads = max(1, min(16, int(patch["local_threads"])))
             for bool_key in ("use_lexicon", "enable_llm", "auto_transcribe",
                              "keep_audio", "cleanup_delete_transcripts",
-                             "auto_stop_on_silence", "auto_title"):
+                             "auto_stop_on_silence", "auto_title",
+                             "insights_auto_switch", "insights_auto_run"):
                 if bool_key in patch and patch[bool_key] is not None:
                     setattr(s, bool_key, bool(patch[bool_key]))
             if "retention_days" in patch and patch["retention_days"] is not None:
@@ -600,6 +671,16 @@ class NasJobRunner:
                     s.llm_model = val
             if "llm_reasoning_effort" in patch and patch["llm_reasoning_effort"] is not None:
                 s.llm_reasoning_effort = validate_reasoning_effort(str(patch["llm_reasoning_effort"]))
+            if "insights_model" in patch and patch["insights_model"] is not None:
+                s.insights_model = str(patch["insights_model"]).strip()
+            if "insights_fallback_models" in patch and patch["insights_fallback_models"] is not None:
+                s.insights_fallback_models = _normalize_fallback_models(
+                    patch["insights_fallback_models"]
+                )
+            if "insights_reasoning_effort" in patch and patch["insights_reasoning_effort"] is not None:
+                s.insights_reasoning_effort = validate_reasoning_effort(
+                    str(patch["insights_reasoning_effort"])
+                )
             if patch.get("clear_api_key"):
                 s.llm_api_key = ""
             elif "llm_api_key" in patch and patch["llm_api_key"] is not None:
@@ -648,6 +729,118 @@ class NasJobRunner:
                 "seconds": round(time.monotonic() - t0, 2),
                 "error": str(e)[:200],
             }
+
+    def get_insights_llm_config(self) -> dict[str, Any]:
+        """返回跨场 AI 智能分析使用的完整 LLM 参数（内部调用，含真实 Key，绝不透传前端）。"""
+        with self._lock:
+            s = self._settings
+            primary = s.insights_model.strip() or s.llm_model.strip() or DEFAULT_TEXT_MODEL
+            fallbacks = [m for m in s.insights_fallback_models if m and m != primary]
+            return {
+                "endpoint": s.llm_endpoint.strip(),
+                "api_key": s.llm_api_key.strip(),
+                "model": primary,
+                "fallback_models": fallbacks,
+                "effort": s.insights_reasoning_effort or s.llm_reasoning_effort or DEFAULT_REASONING_EFFORT,
+                "auto_switch": bool(s.insights_auto_switch),
+                "auto_run": bool(s.insights_auto_run),
+            }
+
+    def list_llm_models(self) -> dict[str, Any]:
+        """从已配置的 OpenAI 兼容网关拉取可用模型列表（`/v1/models`）。"""
+        import urllib.request
+
+        with self._lock:
+            endpoint = self._settings.llm_endpoint.strip()
+            api_key = self._settings.llm_api_key.strip()
+        if not endpoint:
+            return {"ok": False, "models": [], "error": "未配置 LLM Endpoint"}
+        base = endpoint.rstrip("/")
+        if base.endswith("/chat/completions"):
+            models_url = base[: -len("/chat/completions")] + "/models"
+        elif base.endswith("/v1"):
+            models_url = base + "/models"
+        else:
+            models_url = base + "/models"
+
+        headers = {"Accept": "application/json"}
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        t0 = time.monotonic()
+        try:
+            req = urllib.request.Request(models_url, headers=headers)
+            with urllib.request.urlopen(req, timeout=15) as r:  # noqa: S310
+                payload = json.loads(r.read().decode("utf-8", errors="replace"))
+            items = payload.get("data") if isinstance(payload, dict) else payload
+            ids: list[str] = []
+            seen: set[str] = set()
+            if isinstance(items, list):
+                for item in items:
+                    mid = str(item.get("id") if isinstance(item, dict) else item or "").strip()
+                    if mid and mid not in seen:
+                        seen.add(mid)
+                        ids.append(mid)
+            return {
+                "ok": True,
+                "models": ids,
+                "count": len(ids),
+                "seconds": round(time.monotonic() - t0, 2),
+                "models_url": models_url,
+            }
+        except Exception as e:  # noqa: BLE001
+            return {
+                "ok": False,
+                "models": [],
+                "count": 0,
+                "seconds": round(time.monotonic() - t0, 2),
+                "error": str(e)[:200],
+            }
+
+    def test_insights_llm(self) -> dict[str, Any]:
+        """逐个探测跨场分析模型链（主模型 + 备用模型），返回可用状态与首选健康模型。"""
+        cfg = self.get_insights_llm_config()
+        endpoint = cfg["endpoint"]
+        if not endpoint:
+            return {"ok": False, "error": "未配置 LLM Endpoint", "results": []}
+        candidates = [cfg["model"]] + (cfg["fallback_models"] if cfg["auto_switch"] else [])
+        results: list[dict[str, Any]] = []
+        healthy_model = ""
+        for idx, mdl in enumerate(candidates):
+            t0 = time.monotonic()
+            role = "主模型" if idx == 0 else f"备用#{idx}"
+            try:
+                reply = postprocess._call(
+                    model=mdl,
+                    prompt="只回复 OK 两个字即可。",
+                    endpoint=endpoint,
+                    api_key=cfg["api_key"],
+                    max_tokens=64,
+                    timeout=25,
+                    reasoning_effort=cfg["effort"],
+                )
+                results.append({
+                    "model": mdl,
+                    "role": role,
+                    "ok": True,
+                    "seconds": round(time.monotonic() - t0, 2),
+                    "reply": reply[:60],
+                })
+                if not healthy_model:
+                    healthy_model = mdl
+            except Exception as e:  # noqa: BLE001
+                results.append({
+                    "model": mdl,
+                    "role": role,
+                    "ok": False,
+                    "seconds": round(time.monotonic() - t0, 2),
+                    "error": str(e)[:160],
+                })
+        return {
+            "ok": bool(healthy_model),
+            "healthy_model": healthy_model,
+            "auto_switch": cfg["auto_switch"],
+            "results": results,
+        }
 
     # ---------------- 任务存储 ----------------
 
@@ -1653,6 +1846,14 @@ class NasJobRunner:
         self._recheck_stream_end(job_id, sess.segments)
         self._update_job(job_id, status="completed", progress_pct=100.0)
         self._append_log(job_id, f"全部完成：{sess.md_path.name}（{len(doc['segments'])} 句）")
+        if self._on_job_completed is not None:
+            try:
+                with self._lock:
+                    should_auto = bool(self._settings.insights_auto_run)
+                if should_auto:
+                    self._on_job_completed(sess.md_path.parent.name)
+            except Exception:  # noqa: BLE001 - 绝不影响转写主链路完成态
+                pass
 
     def _recheck_stream_end(self, job_id: str, segments: list[dict] | None) -> str:
         """转写完成后，用**真实末句**复查这场是被掐断还是正常收工。
