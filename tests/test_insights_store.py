@@ -96,3 +96,106 @@ def test_truncated_session_is_not_cached(tmp_path):
                          "truncated_chunks": 1})
     assert not store.is_cached(tmp_path, "华实", "s1", digest_sha_value="aaa",
                                model="m", prompt_version="v")
+
+
+def test_chunk_cache_roundtrip_and_invalidation(tmp_path):
+    sess = "20261208_200113_粤知升初_stream"
+    sha = "0123456789abcdef"
+    assert store.read_chunk_cache(tmp_path, sess, sha, model="m1", prompt_version="v1") is None
+
+    payload = {
+        "model": "m1",
+        "prompt_version": "v1",
+        "parse_error": "",
+        "truncated": False,
+        "rows": [{"claim": "华实均分721"}],
+    }
+    p = store.write_chunk_cache(tmp_path, sess, sha, payload)
+    assert p == store.chunk_cache_path(tmp_path, sess, sha)
+    assert store.read_chunk_cache(tmp_path, sess, sha, model="m1", prompt_version="v1") == payload
+    assert store.read_chunk_cache(tmp_path, sess, sha, model="m2", prompt_version="v1") is None
+    assert store.read_chunk_cache(tmp_path, sess, sha, model="m1", prompt_version="v2") is None
+
+    # 失败/截断结果不得覆盖已成功缓存（防并发/切模型重试冲掉有效结果）
+    store.write_chunk_cache(tmp_path, sess, sha, {**payload, "parse_error": "llm_error:502"})
+    assert store.read_chunk_cache(tmp_path, sess, sha, model="m1", prompt_version="v1") == payload
+
+    store.write_chunk_cache(tmp_path, sess, sha, {**payload, "truncated": True})
+    assert store.read_chunk_cache(tmp_path, sess, sha, model="m1", prompt_version="v1") == payload
+
+    # 新分块首次写入失败或截断时，不命中缓存
+    sha_err = "fedcba9876543210"
+    store.write_chunk_cache(tmp_path, sess, sha_err, {**payload, "parse_error": "llm_error:502"})
+    assert store.read_chunk_cache(tmp_path, sess, sha_err, model="m1", prompt_version="v1") is None
+
+    sha_trunc = "1122334455667788"
+    store.write_chunk_cache(tmp_path, sess, sha_trunc, {**payload, "truncated": True})
+    assert store.read_chunk_cache(tmp_path, sess, sha_trunc, model="m1", prompt_version="v1") is None
+
+
+def test_full_session_meta_and_rows_roundtrip(tmp_path):
+    sess = "s_full"
+    assert store.read_full_session_meta(tmp_path, sess) == {}
+    assert store.read_full_session_rows(tmp_path, sess) == []
+
+    store.write_full_session_meta(tmp_path, sess, {"chunks": 3, "cached_chunks": 1})
+    assert store.read_full_session_meta(tmp_path, sess) == {"chunks": 3, "cached_chunks": 1}
+
+    store.write_full_session_rows(tmp_path, sess, [{"claim": "a"}, {"claim": "b"}])
+    got = store.read_full_session_rows(tmp_path, sess)
+    assert len(got) == 2
+    assert all(r["anchor"]["session"] == sess for r in got)
+
+
+def test_load_session_segments_and_locate_ts(tmp_path):
+    sess_dir = tmp_path / "transcripts" / "s1"
+    sess_dir.mkdir(parents=True)
+    md_path = sess_dir / "rec.md"
+    md_path.write_text("# 标题", encoding="utf-8")
+    assert store.load_session_segments(md_path) == []
+
+    segs = [
+        {"start": 10.0, "end": 22.0, "text": "大家好，欢迎来到今晚的广州小升初直播间。"},
+        {"start": 125.0, "end": 140.0, "text": "有家长问天河华实今年中考情况，"},
+        {"start": 140.0, "end": 158.0, "text": "重点班均分有721分，学费4.2万一学期。"},
+        {"start": 3665.0, "end": 3685.0, "text": "最后提醒一下简历投递在三月份就要准备好。"},
+    ]
+    (sess_dir / "rec.json").write_text(
+        json.dumps({"segments": segs}, ensure_ascii=False), encoding="utf-8"
+    )
+    loaded = store.load_session_segments(md_path)
+    assert len(loaded) == 4
+
+    # 命中单句
+    ts_single = store.locate_transcript_ts("重点班均分有721分，学费4.2万", ["721", "4.2"], loaded)
+    assert ts_single == "02:20-02:38"
+
+    # 跨两句命中
+    ts_two = store.locate_transcript_ts("天河华实今年中考重点班均分721分", ["721"], loaded)
+    assert ts_two == "02:05-02:38"
+
+    # 超过 1 小时格式为 h:mm:ss-h:mm:ss
+    ts_hour = store.locate_transcript_ts("简历投递在三月份就要准备好", [], loaded)
+    assert ts_hour == "1:01:05-1:01:25"
+
+    # 完全无关的文本不得乱匹配
+    assert store.locate_transcript_ts("玉岩中学宿舍有空调和独立卫浴", ["800"], loaded) is None
+
+
+def test_overrides_snapshots_and_named_markdown(tmp_path):
+    assert store.load_overrides(tmp_path) == {}
+    store.save_overrides(tmp_path, {"rules": [{"id": "OV-1", "action": "hide"}]})
+    assert store.load_overrides(tmp_path) == {"rules": [{"id": "OV-1", "action": "hide"}]}
+
+    assert store.read_latest_snapshot(tmp_path) is None
+    store.write_snapshot(tmp_path, "2026-12-01", {"count": 10})
+    store.write_snapshot(tmp_path, "2026-12-02", {"count": 15})
+
+    latest = store.read_latest_snapshot(tmp_path)
+    assert latest == ("2026-12-02", {"count": 15})
+    prev = store.read_latest_snapshot(tmp_path, exclude_label="2026-12-02")
+    assert prev == ("2026-12-01", {"count": 10})
+
+    md_out = store.write_named_markdown(tmp_path, "schools/华实.md", "# 华实\n")
+    assert md_out == (store.root(tmp_path) / "schools" / "华实.md").resolve()
+    assert md_out.read_text(encoding="utf-8") == "# 华实\n"

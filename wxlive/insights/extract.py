@@ -10,12 +10,15 @@ from __future__ import annotations
 import json
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from .. import postprocess
 from . import blocks as blocks_mod
-from .registry import Entity
+from . import schema, store
+from .registry import DEFAULT_TOPICS, Entity
 
 PROMPT_VERSION = "insights-v2"
+FULL_PROMPT_VERSION = "insights-full-v1"
 # 块大小与输出上限都压小。实测：单块 6000 字 + max_tokens 4000 时，
 # 部分场次反复 502（网关上游超时），而同批其他场次正常——说明跟单请求
 # 处理时长有关，不是内容问题。压小后单请求更短，失败率明显下降。
@@ -52,6 +55,20 @@ class SessionResult:
     parse_errors: int = 0
     llm_retries: int = 0
     no_blocks: bool = False
+    error_samples: list[str] = field(default_factory=list)
+    usage: dict = field(default_factory=dict)
+
+
+@dataclass
+class FullSessionResult:
+    rows: list[dict] = field(default_factory=list)
+    chunks: int = 0
+    cached_chunks: int = 0
+    fetched_chunks: int = 0
+    missing_chunks: int = 0
+    truncated_chunks: int = 0
+    parse_errors: int = 0
+    llm_retries: int = 0
     error_samples: list[str] = field(default_factory=list)
     usage: dict = field(default_factory=dict)
 
@@ -119,6 +136,69 @@ def build_prompt(entity: Entity, chunk: str, *, max_rows: int = MAX_ROWS_PER_CHU
 """
 
 
+def build_full_prompt(
+    chunk_text: str,
+    session: str,
+    *,
+    school_hints: list[str] | None = None,
+    topic_names: list[str] | None = None,
+    max_rows: int = 25,
+) -> str:
+    """构造单遍全量抽取 prompt，同时抽取学校（school）与政策/专题（topic）断言。"""
+    topics = list(topic_names) if topic_names else [t["key"] for t in DEFAULT_TOPICS]
+    topics_str = "、".join(topics)
+    school_attrs = "|".join(schema.SCHOOL_ATTRS)
+    topic_attrs = "|".join(schema.TOPIC_ATTRS)
+    hints_block = ""
+    if school_hints:
+        hints_str = "、".join(school_hints)
+        hints_block = (
+            "\n常见学校标准名参考（请尽量使用标准名，严禁把多校区混为一所，"
+            f"例如天河华实≠黄埔华实、省实本部≠白省/荔省/天省）：{hints_str}\n"
+        )
+    return f"""你在做广州小升初直播要点的一体化全量信息抽取。
+下面是从场次「{session}」的「AI 整理要点」中切出的一个语义分块，请在同一遍抽取中**全面提取**其中所有有实质信息量的事实（不遗漏学校与政策/专题两类内容）。
+
+请覆盖两个维度（`kind`）：
+1. `kind="school"`（学校事实）：`entity` 填学校名（尽量用规范简称），`attr` 只能取 `{school_attrs}` 之一。
+2. `kind="topic"`（政策与专题事实）：`entity` 必须从以下规范专题名中选取：`{topics_str}`；`attr` 只能取 `{topic_attrs}` 之一。{hints_block}
+## 抽取规则（逐条都是硬约束）
+
+1. **`quote` 逐字原句**：必须是本分块原文中**逐字复制**的连续 10–80 字片段；不许改写、不许加省略号、不许拼接两处。对于 `kind="school"` 的条目，`quote` 中**必须包含学校名**。
+2. **`numbers` 不许换算**：只放原文中**原样出现**的数字字符串，严禁换算（原文写 `443000` 就写 `"443000"`，不许写成 `"4.43万"`）。
+3. **冲突说法分别成条**：同一件事说法不同、存在矛盾或不确定时，**分别成条**，不要合并或替它选边；原文自己说「好像/据说/不确定」的，`confidence` 给 `low`。
+4. **子维度与章节锚点**：每条必须包含 `sub_topic`（2–8 字短标签，如 `学费`、`报名费`、`重点班`、`分班考`、`密考窗口`、`指标到校`）和 `section`（该条所属的 markdown 小节标题）。
+5. 宁可少抽，不要编。抽不到就返回空数组 `[]`。
+
+## 输出格式
+
+只输出 JSON 数组，不要任何解释文字、不要 markdown 代码块：
+
+[
+  {{
+    "kind": "school|topic",
+    "entity": "学校名或规范专题名",
+    "entity_raw": "原文里的写法",
+    "attr": "对应 kind 的允许属性之一",
+    "sub_topic": "2-8字子维度标签",
+    "section": "所属小节标题",
+    "claim": "一句可独立阅读的中文断言",
+    "numbers": ["721"],
+    "period": "25年" 或 null,
+    "evidence_level": "主播自述|家长转述|官方口径|未标注",
+    "confidence": "high|mid|low",
+    "quote": "从本分块原文逐字复制的连续10-80字片段"
+  }}
+]
+
+最多 {max_rows} 条。
+
+## 本分块原文
+
+{chunk_text}
+"""
+
+
 def _parse_array(text: str) -> tuple[list[dict], str]:
     raw = (text or "").strip()
     if raw.startswith("```"):
@@ -164,8 +244,14 @@ def _repair_truncated_array(text: str) -> list[dict] | None:
     return None
 
 
-def extract_chunk(entity: Entity, chunk: str, cfg: LlmConfig) -> ChunkResult:
-    prompt = build_prompt(entity, chunk)
+def extract_chunk_raw(
+    prompt: str,
+    cfg: LlmConfig,
+    *,
+    label: str = "insights:full",
+    max_tokens: int = 3000,
+) -> ChunkResult:
+    """按原始 prompt 调用 LLM 抽取单块并解析 JSON 数组，保留截断与错误信息。"""
     messages = [{"role": "user", "content": prompt}]
     out = ChunkResult()
     try:
@@ -174,12 +260,12 @@ def extract_chunk(entity: Entity, chunk: str, cfg: LlmConfig) -> ChunkResult:
             model=cfg.model,
             endpoint=cfg.endpoint,
             api_key=cfg.api_key,
-            max_tokens=2000,
+            max_tokens=max_tokens,
             timeout=cfg.timeout,
             reasoning_effort=cfg.effort,
             max_continuations=1,
             retry_delays=(3.0, 8.0),
-            label=f"insights:{entity.key}",
+            label=label,
         )
     except Exception as exc:  # noqa: BLE001 - 网络/限流失败要带出去，不能吞
         out.parse_error = f"llm_error:{type(exc).__name__}:{str(exc)[:120]}"
@@ -188,6 +274,39 @@ def extract_chunk(entity: Entity, chunk: str, cfg: LlmConfig) -> ChunkResult:
     out.truncated = bool(meta.get("truncated"))
     out.usage = meta.get("usage")
     out.rows, out.parse_error = _parse_array(text)
+    return out
+
+
+def extract_chunk(entity: Entity, chunk: str, cfg: LlmConfig) -> ChunkResult:
+    prompt = build_prompt(entity, chunk)
+    return extract_chunk_raw(
+        prompt,
+        cfg,
+        label=f"insights:{entity.key}",
+        max_tokens=2000,
+    )
+
+
+def _merge_usage(dst: dict, src: dict | None) -> None:
+    if not src:
+        return
+    for k, v in src.items():
+        if isinstance(v, (int, float)):
+            dst[k] = dst.get(k, 0) + v
+
+
+def _attach_anchor(row: dict, session_meta: dict[str, str]) -> dict:
+    out = dict(row)
+    anchor = dict(out.get("anchor") or {})
+    anchor["session"] = session_meta["session"]
+    if not anchor.get("date"):
+        anchor["date"] = session_meta.get("date", "")
+    if not anchor.get("channel"):
+        anchor["channel"] = session_meta.get("channel", "")
+    sec = str(out.get("section") or anchor.get("section") or "").strip()
+    if sec:
+        anchor["section"] = sec
+    out["anchor"] = anchor
     return out
 
 
@@ -221,8 +340,100 @@ def extract_session(entity: Entity, digest: str, cfg: LlmConfig,
         if r.parse_error:
             res.error_samples.append(r.parse_error)
         res.llm_retries += r.retries
-        if r.usage:
-            for k, v in r.usage.items():
-                if isinstance(v, (int, float)):
-                    res.usage[k] = res.usage.get(k, 0) + v
+        _merge_usage(res.usage, r.usage)
+    return res
+
+
+def extract_session_full(
+    sd: store.SessionDigest,
+    cfg: LlmConfig,
+    *,
+    data_dir: Path | None = None,
+    force: bool = False,
+    no_fetch: bool = False,
+    school_hints: list[str] | None = None,
+    topic_names: list[str] | None = None,
+    gap_seconds: float = CHUNK_GAP_SECONDS,
+) -> FullSessionResult:
+    """单遍全量抽取一场要点，支持 chunk 级持久化缓存与断点续抽。"""
+    chunks = blocks_mod.chunk_digest_for_full(sd.digest, CHUNK_CHARS)
+    res = FullSessionResult(chunks=len(chunks))
+    if not chunks:
+        return res
+
+    session_meta = schema.parse_session_meta(sd.session)
+    did_network_call = False
+
+    for chunk in chunks:
+        chunk_idx = chunk["chunk_idx"]
+        chunk_sha = chunk["chunk_sha"]
+        chunk_text_str = chunk["text"]
+
+        if data_dir is not None and not force:
+            cached = store.read_chunk_cache(
+                data_dir,
+                sd.session,
+                chunk_sha,
+                model=cfg.model,
+                prompt_version=FULL_PROMPT_VERSION,
+            )
+            if cached is not None:
+                res.cached_chunks += 1
+                for row in cached.get("rows") or []:
+                    if isinstance(row, dict):
+                        res.rows.append(_attach_anchor(row, session_meta))
+                continue
+
+        if no_fetch:
+            res.missing_chunks += 1
+            continue
+
+        if did_network_call and gap_seconds > 0:
+            time.sleep(gap_seconds)
+        did_network_call = True
+
+        prompt = build_full_prompt(
+            chunk_text_str,
+            sd.session,
+            school_hints=school_hints,
+            topic_names=topic_names,
+        )
+        r = extract_chunk_raw(
+            prompt,
+            cfg,
+            label=f"insights:full:{sd.session}:{chunk_idx}",
+            max_tokens=3000,
+        )
+        res.fetched_chunks += 1
+        res.truncated_chunks += 1 if r.truncated else 0
+        res.parse_errors += 1 if r.parse_error else 0
+        if r.parse_error:
+            res.error_samples.append(r.parse_error)
+        res.llm_retries += r.retries
+        _merge_usage(res.usage, r.usage)
+
+        if data_dir is not None:
+            store.write_chunk_cache(
+                data_dir,
+                sd.session,
+                chunk_sha,
+                {
+                    "session": sd.session,
+                    "chunk_idx": chunk_idx,
+                    "chunk_sha": chunk_sha,
+                    "headings": chunk.get("headings") or [],
+                    "model": cfg.model,
+                    "prompt_version": FULL_PROMPT_VERSION,
+                    "truncated": r.truncated,
+                    "parse_error": r.parse_error,
+                    "retries": r.retries,
+                    "usage": r.usage,
+                    "rows": r.rows,
+                },
+            )
+
+        for row in r.rows:
+            if isinstance(row, dict):
+                res.rows.append(_attach_anchor(row, session_meta))
+
     return res

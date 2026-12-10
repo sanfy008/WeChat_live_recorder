@@ -90,3 +90,328 @@ def test_batch_reports_every_drop_with_reason():
     assert len(kept) == 1 and len(dropped) == 2
     assert {d["reason"] for d in dropped} == {"entity_not_in_quote", "quote_not_found"}
     assert all("row" in d for d in dropped)
+
+
+# ---- 双轴 check_full_row / check_full_rows 与消歧/换算/区间新用例 ----
+
+
+def _resolver():
+    return registry.build_resolver(include_lexicon_tail=False)
+
+
+def _full_row(
+    entity,
+    quote,
+    *,
+    claim="天河华实均分第一",
+    attr="成绩",
+    kind=None,
+    numbers=None,
+    period=None,
+):
+    row = {
+        "entity": entity,
+        "claim": claim,
+        "attr": attr,
+        "numbers": numbers or [],
+        "period": period,
+        "anchor": {"session": "s1", "quote": quote},
+        "confidence": "high",
+        "evidence_level": "主播自述",
+    }
+    if kind is not None:
+        row["kind"] = kind
+    return row
+
+
+def test_full_school_disambiguation_huangpu_huashi_vs_huashi():
+    r = _resolver()
+    # 正确归属到 黄埔华实
+    res_ok = verify.check_full_row(
+        _full_row("黄埔华实", "黄埔华初/黄埔华实 — 同一所；分层可达A。", claim="黄埔华实分层可达A", attr="定位"),
+        SOURCE,
+        r,
+    )
+    assert res_ok.ok
+    assert res_ok.entity_key == "黄埔华实"
+    assert res_ok.kind == "school"
+
+    # 误归属到 华实 必须拒收
+    res_bad = verify.check_full_row(
+        _full_row("华实", "黄埔华初/黄埔华实 — 同一所；分层可达A。", claim="华实分层可达A", attr="定位"),
+        SOURCE,
+        r,
+    )
+    assert not res_bad.ok and res_bad.reason == "excluded_alias"
+
+
+def test_full_school_disambiguation_baisheng_vs_shengshi():
+    r = _resolver()
+    src = "- 白云省实今年开放日招生，不是省实本部。\n"
+    res_ok = verify.check_full_row(
+        _full_row("白云省实", "白云省实今年开放日招生", claim="白云省实今年开放日招生", attr="招生动作"),
+        src,
+        r,
+    )
+    assert res_ok.ok and res_ok.entity_key == "白省"
+
+    res_bad = verify.check_full_row(
+        _full_row("省实", "白云省实今年开放日招生", claim="省实今年开放日招生", attr="招生动作"),
+        src,
+        r,
+    )
+    assert not res_bad.ok and res_bad.reason == "excluded_alias"
+
+
+def test_full_school_ambiguous_tianhe_shengshi_flagged():
+    r = _resolver()
+    src = "- 天河省实第一年遇冷，摇号没满。\n"
+    res = verify.check_full_row(
+        _full_row("天河省实", "天河省实第一年遇冷，摇号没满。", claim="天河省实第一年遇冷", attr="定位"),
+        src,
+        r,
+    )
+    assert res.ok
+    assert res.entity_key == "天省"
+    assert "ambiguous_alias:天河省实" in res.flags
+
+
+def test_full_long_tail_dynamic_school():
+    r = _resolver()
+    src = "- 星河实验青云校区今年新开实验班。\n"
+    res_ok = verify.check_full_row(
+        _full_row("星河实验青云校区", "星河实验青云校区今年新开实验班。", claim="星河实验青云校区新开实验班", attr="班型"),
+        src,
+        r,
+    )
+    assert res_ok.ok and res_ok.entity_key == "星河实验青云校区"
+
+    res_missing = verify.check_full_row(
+        _full_row("另一所长尾学校", "今年新开实验班。", claim="另一所长尾学校新开实验班", attr="班型"),
+        "- 今年新开实验班。\n",
+        r,
+    )
+    assert not res_missing.ok and res_missing.reason == "entity_not_in_quote"
+
+
+def test_full_topic_verification_and_inference():
+    r = _resolver()
+    src = "- 今年第一梯度线大概在700—710分之间，指标到校竞争更激烈。\n"
+    # 省略 kind 时从 TOPIC_ATTRS 自动推断为 topic；quote 无需包含“中招与出口趋势”字面
+    res = verify.check_full_row(
+        _full_row(
+            "中招与出口趋势",
+            "今年第一梯度线大概在700—710分之间，指标到校竞争更激烈。",
+            claim="今年第一梯度线在700到710分之间",
+            attr="趋势判断",
+        ),
+        src,
+        r,
+    )
+    assert res.ok
+    assert res.kind == "topic"
+    assert res.entity_key == "中招与出口趋势"
+    assert "topic_weak_keyword" not in res.flags
+
+    # 标准专题但 quote+claim 未命中关键词时保留并打标 topic_weak_keyword
+    weak_src = "- 今年整体形势比较微妙，家长都在观望。\n"
+    res_weak = verify.check_full_row(
+        _full_row(
+            "中招与出口趋势",
+            "今年整体形势比较微妙，家长都在观望。",
+            claim="家长对今年整体形势保持观望",
+            attr="趋势判断",
+            kind="topic",
+        ),
+        weak_src,
+        r,
+    )
+    assert res_weak.ok
+    assert "topic_weak_keyword" in res_weak.flags
+
+    # topic 轴使用 school attr 必须拒收
+    res_bad_attr = verify.check_full_row(
+        _full_row(
+            "中招与出口趋势",
+            "今年第一梯度线大概在700—710分之间",
+            claim="第一梯度线在700到710分",
+            attr="成绩",
+            kind="topic",
+        ),
+        src,
+        r,
+    )
+    assert not res_bad_attr.ok and res_bad_attr.reason == "bad_attr"
+
+    # 未知 topic 拒收
+    res_unknown = verify.check_full_row(
+        _full_row(
+            "火星升学专题",
+            "今年整体形势比较微妙，家长都在观望。",
+            claim="火星升学专题情况不明",
+            attr="政策规则",
+            kind="topic",
+        ),
+        weak_src,
+        r,
+    )
+    assert not res_unknown.ok and res_unknown.reason == "unknown_topic"
+
+
+def test_full_number_unit_conversion_and_range_and_fabrication():
+    r = _resolver()
+    src_tuition = "- 天河华实每年学费44300元，住宿费另外算。\n"
+    # 1) check_row 默认严格模式：4.43 对 44300 拒收
+    strict_res = verify.check_row(
+        _row("天河华实每年学费44300元", claim="华实每年学费4.43万", attr="费用", numbers=["4.43"]),
+        src_tuition,
+        ENT,
+    )
+    assert not strict_res.ok and strict_res.reason == "number_not_in_quote"
+
+    # 2) check_full_row 允许单位换算并打标：4.43 / 4.43万 <-> 44300
+    res_wan = verify.check_full_row(
+        _full_row("华实", "天河华实每年学费44300元", claim="华实学费4.43万", attr="费用", numbers=["4.43"]),
+        src_tuition,
+        r,
+    )
+    assert res_wan.ok and "number_unit_converted" in res_wan.flags
+
+    src_wan = "- 天河华实每年学费44.3万元，包含部分杂费。\n"
+    res_raw = verify.check_full_row(
+        _full_row("华实", "天河华实每年学费44.3万元", claim="华实学费443000元", attr="费用", numbers=["443000"]),
+        src_wan,
+        r,
+    )
+    assert res_raw.ok and "number_unit_converted" in res_raw.flags
+
+    src_qian = "- 天河华实住宿费每年3500元左右。\n"
+    res_qian = verify.check_full_row(
+        _full_row("华实", "天河华实住宿费每年3500元左右", claim="华实住宿费3.5千元", attr="住宿", numbers=["3.5千"]),
+        src_qian,
+        r,
+    )
+    assert res_qian.ok and "number_unit_converted" in res_qian.flags
+
+    # 10 倍量级错误（4.43 vs 443000）不得误放行
+    src_443k = "- 天河华实三年总费用443000元。\n"
+    res_10x_err = verify.check_full_row(
+        _full_row("华实", "天河华实三年总费用443000元", claim="华实费用4.43万", attr="费用", numbers=["4.43"]),
+        src_443k,
+        r,
+    )
+    assert not res_10x_err.ok and res_10x_err.reason == "number_not_in_quote"
+
+    # 3) 区间取值与端点打标（710 / 705 取自 700—710）
+    src_range = "- 执信今年第一梯度参考线700—710分。\n"
+    res_bound = verify.check_full_row(
+        _full_row("执信", "执信今年第一梯度参考线700—710分", claim="执信参考线710分", attr="门槛", numbers=["710"]),
+        src_range,
+        r,
+    )
+    assert res_bound.ok and "number_from_range" in res_bound.flags
+
+    res_mid = verify.check_full_row(
+        _full_row("执信", "执信今年第一梯度参考线700—710分", claim="执信参考线约705分", attr="门槛", numbers=["705"]),
+        src_range,
+        r,
+    )
+    assert res_mid.ok and "number_from_range" in res_mid.flags
+
+    # 原样写出整个区间时不打 number_from_range
+    res_full_range = verify.check_full_row(
+        _full_row("执信", "执信今年第一梯度参考线700—710分", claim="执信参考线700—710分", attr="门槛", numbers=["700—710"]),
+        src_range,
+        r,
+    )
+    assert res_full_range.ok and "number_from_range" not in res_full_range.flags
+
+    # 4) 真正编造的数字必须拒收
+    res_fake = verify.check_full_row(
+        _full_row("执信", "执信今年第一梯度参考线700—710分", claim="执信参考线999分", attr="门槛", numbers=["999"]),
+        src_range,
+        r,
+    )
+    assert not res_fake.ok and res_fake.reason == "number_not_in_quote"
+
+
+def test_full_target_year_and_batch_output():
+    r = _resolver()
+    src = (
+        "- 天河华实25年重点班均分721。\n"
+        "- 执信每次考试扣12分算正常。\n"
+        "- 编造的一条断言。\n"
+    )
+    rows = [
+        _full_row("天河华实", "天河华实25年重点班均分721", claim="华实25年重点班均分721", attr="成绩", numbers=["721"], period="25年"),
+        _full_row("执信", "执信每次考试扣12分算正常", claim="执信考试扣12分正常", attr="管理风格", numbers=["12"], period="12分"),
+        _full_row("华实", "原文根本没有这句话", claim="无中生有的断言", attr="定位"),
+    ]
+    kept, dropped = verify.check_full_rows(rows, src, r)
+    assert len(kept) == 2 and len(dropped) == 1
+    assert dropped[0]["reason"] == "quote_not_found"
+
+    assert kept[0]["entity"] == "华实"
+    assert kept[0]["kind"] == "school"
+    assert kept[0]["target_year"] == "2025"
+    assert kept[0]["anchor"]["quote"] == "天河华实25年重点班均分721"
+
+    assert kept[1]["entity"] == "执信"
+    assert kept[1]["target_year"] is None
+
+
+def test_max_quote_chars_140_boundary():
+    r = _resolver()
+    q130 = "天河华实" + "很不错" * 42  # 4 + 126 = 130 chars
+    q141 = "天河华实" + "很不错" * 45 + "啊" * 2  # 4 + 135 + 2 = 141 chars
+    src = f"- {q130}\n- {q141}\n"
+
+    res_130 = verify.check_full_row(_full_row("华实", q130, claim="天河华实评价不错", attr="定位"), src, r)
+    assert res_130.ok
+
+    res_141 = verify.check_full_row(_full_row("华实", q141, claim="天河华实评价不错", attr="定位"), src, r)
+    assert not res_141.ok and res_141.reason == "quote_too_long"
+
+
+def test_dedicated_school_heading_anchoring_and_multi_school_rejection():
+    """专属单校标题下的要点允许继承标题校名；多校合讲/排除校/正文提他校一律拒收。"""
+    r = _resolver()
+    src = (
+        "### 1. 天河中学介绍\n"
+        "- 老牌公办、免学费、较保守；无分班考，校内290有望进重点班。\n"
+        "- 但清湾近期也在收简历。\n"
+        "\n"
+        "### 2. 家长问答：华实与天省\n"
+        "- 费用约4.2万/学期，三年约30万。\n"
+        "\n"
+        "### 3. 黄埔华实介绍\n"
+        "- 宿位充足，学费34000元/学期。\n"
+    )
+    # 专属单校标题：放行并打 section_heading_anchored 标记
+    res_ok = verify.check_full_row(
+        _full_row("天河中学", "老牌公办、免学费、较保守；无分班考，校内290有望进重点班。",
+                  claim="天河中学免学费，校内290有望进重点班", attr="费用", numbers=["290"]),
+        src, r,
+    )
+    assert res_ok.ok and "section_heading_anchored" in res_ok.flags
+
+    # 专属标题下但 quote 本身提了其他学校（清湾）：严禁继承给天河中学
+    res_other = verify.check_full_row(
+        _full_row("天河中学", "但清湾近期也在收简历。", claim="天河中学近期在收简历", attr="招生动作"),
+        src, r,
+    )
+    assert not res_other.ok and res_other.reason == "entity_not_in_quote"
+
+    # 多校合讲标题：严禁继承
+    res_multi = verify.check_full_row(
+        _full_row("天省", "费用约4.2万/学期，三年约30万。", claim="天省学费4.2万/学期", attr="费用"),
+        src, r,
+    )
+    assert not res_multi.ok and res_multi.reason == "entity_not_in_quote"
+
+    # 排除校标题（黄埔华实）：严禁继承给华实
+    res_excl = verify.check_full_row(
+        _full_row("华实", "宿位充足，学费34000元/学期。", claim="华实学费34000元/学期", attr="费用"),
+        src, r,
+    )
+    assert not res_excl.ok and res_excl.reason == "entity_not_in_quote"

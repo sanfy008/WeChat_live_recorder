@@ -8,15 +8,21 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation
 
-from .registry import Entity
-
-ATTRS = (
-    "定位", "班型", "成绩", "门槛", "费用", "住宿", "招生动作", "管理风格", "风险",
+from .registry import DEFAULT_TOPICS, Entity, EntityResolver
+from .schema import (
+    CONFIDENCES,
+    EVIDENCE_LEVELS,
+    SCHOOL_ATTRS,
+    TOPIC_ATTRS,
+    attrs_for_kind,
+    normalize_target_year,
 )
-EVIDENCE_LEVELS = ("主播自述", "家长转述", "官方口径", "未标注")
-CONFIDENCES = ("high", "mid", "low")
+
+ATTRS = SCHOOL_ATTRS
 
 # 归一化时忽略的字符：空白而已。标点要保留——「700—710」和「700 710」
 # 是两回事，抹掉标点会把区间和并列混为一谈。
@@ -24,7 +30,19 @@ _IGNORED = frozenset(" \t\r\n\u3000\u00a0")
 
 MAX_CLAIM_CHARS = 200
 MIN_CLAIM_CHARS = 4
-MAX_QUOTE_CHARS = 120
+MAX_QUOTE_CHARS = 140
+
+_DEFAULT_TOPIC_KEYS = frozenset(t["key"] for t in DEFAULT_TOPICS)
+_SINGLE_NUM_RE = re.compile(r"^(\d+(?:\.\d+)?)\s*(万|千)?$")
+_QUOTE_NUM_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(万|千)?")
+_RANGE_RE = re.compile(
+    r"(?<![\d.\-—])(\d+(?:\.\d+)?)\s*(?:-|—+|–|－|~|～|到|至)\s*(\d+(?:\.\d+)?)(?![\d.\-—])"
+)
+_UNIT_SCALE: dict[str | None, Decimal] = {
+    None: Decimal("1"),
+    "千": Decimal("1000"),
+    "万": Decimal("10000"),
+}
 
 
 @dataclass
@@ -33,6 +51,9 @@ class CheckResult:
     reason: str = ""
     quote: str = ""
     flags: list[str] = field(default_factory=list)
+    entity_key: str = ""
+    kind: str = "school"
+    target_year: str | None = None
 
 
 def normalize(text: str) -> tuple[str, list[int]]:
@@ -70,7 +91,115 @@ def locate(quote: str, source: str) -> tuple[int, int, str] | None:
     return start, end, "normalized"
 
 
-def check_row(row: dict, source: str, entity: Entity) -> CheckResult:
+def _resolve_kind(row: dict, attr: str) -> str:
+    """归一维度标记；未显式指定且 attr 仅属于 TOPIC_ATTRS 时自动判为 topic。"""
+    raw = str(row.get("kind") or "").strip().lower()
+    if raw in ("topic", "专题", "政策"):
+        return "topic"
+    if raw in ("school", "学校"):
+        return "school"
+    if attr in TOPIC_ATTRS and attr not in SCHOOL_ATTRS:
+        return "topic"
+    return "school"
+
+
+def _to_decimal(text: str) -> Decimal | None:
+    try:
+        return Decimal(text)
+    except InvalidOperation:
+        return None
+
+
+def _mask_ranges(fixed: str) -> tuple[str, list[tuple[Decimal, Decimal]]]:
+    """屏蔽形如 a—b 的升序数字区间，返回 (屏蔽后的文本, [(low, high), ...])。"""
+    ranges: list[tuple[Decimal, Decimal]] = []
+    chars = list(fixed)
+    for m in _RANGE_RE.finditer(fixed):
+        lo = _to_decimal(m.group(1))
+        hi = _to_decimal(m.group(2))
+        if lo is None or hi is None or lo >= hi:
+            continue
+        ranges.append((lo, hi))
+        for i in range(m.start(), m.end()):
+            chars[i] = " "
+    return "".join(chars), ranges
+
+
+def _check_number_in_quote(
+    num_str: str,
+    fixed: str,
+    *,
+    allow_unit_range: bool = True,
+) -> tuple[bool, str]:
+    """校验单个数字是否在原文片段中可核验。
+
+    返回 (ok, flag):
+      - 原样命中（且非仅作为区间端点被截取）：(True, "")
+      - allow_unit_range=True 时支持 万(10000)/千(1000) 换算与区间取值：(True, flag)
+      - 未命中：(False, "number_not_in_quote")
+    """
+    s = str(num_str or "").strip()
+    if not s:
+        return True, ""
+
+    if not allow_unit_range:
+        return (True, "") if s in fixed else (False, "number_not_in_quote")
+
+    m_single = _SINGLE_NUM_RE.match(s)
+    if m_single is None:
+        return (True, "") if s in fixed else (False, "number_not_in_quote")
+
+    s_val = _to_decimal(m_single.group(1))
+    s_unit = m_single.group(2)
+    if s_val is None:
+        return (False, "number_not_in_quote")
+
+    outside_ranges, ranges = _mask_ranges(fixed)
+    if s in outside_ranges:
+        return True, ""
+
+    # 1. 区间取值/端点命中（如 700 / 710 / 705 取自 700—710）
+    if s_unit is None:
+        for lo, hi in ranges:
+            if lo <= s_val <= hi:
+                return True, "number_from_range"
+
+    # 若仅出现在区间外但被屏蔽逻辑漏掉的字面匹配，作为兜底
+    if s in fixed and not ranges:
+        return True, ""
+
+    # 2. 单位换算（万=10000，千=1000）
+    s_base = s_val * _UNIT_SCALE[s_unit]
+    for qm in _QUOTE_NUM_RE.finditer(fixed):
+        q_val = _to_decimal(qm.group(1))
+        if q_val is None:
+            continue
+        q_unit = qm.group(2)
+        q_base = q_val * _UNIT_SCALE[q_unit]
+
+        if (s_unit is not None or q_unit is not None) and s_base == q_base:
+            return True, "number_unit_converted"
+
+        if s_unit is None and q_unit is None:
+            if q_val >= Decimal("10000") and s_val * Decimal("10000") == q_val:
+                return True, "number_unit_converted"
+            if q_val >= Decimal("1000") and s_val * Decimal("1000") == q_val:
+                return True, "number_unit_converted"
+            if s_val >= Decimal("10000") and q_val * Decimal("10000") == s_val:
+                return True, "number_unit_converted"
+            if s_val >= Decimal("1000") and q_val * Decimal("1000") == s_val:
+                return True, "number_unit_converted"
+
+    return False, "number_not_in_quote"
+
+
+def check_row(
+    row: dict,
+    source: str,
+    entity: Entity,
+    *,
+    allow_unit_range: bool = False,
+) -> CheckResult:
     """校验一条断言。返回的 quote 是修回原文后的片段（可能比入参更准）。"""
     claim = str(row.get("claim") or "").strip()
     if len(claim) < MIN_CLAIM_CHARS:
@@ -104,13 +233,18 @@ def check_row(row: dict, source: str, entity: Entity) -> CheckResult:
     if mention is None:
         return CheckResult(False, "entity_not_in_quote")
 
+    flags: list[str] = []
     for num in row.get("numbers") or []:
         if not str(num).strip():
             continue
-        if str(num) not in fixed:
+        ok_num, num_flag = _check_number_in_quote(
+            str(num), fixed, allow_unit_range=allow_unit_range
+        )
+        if not ok_num:
             return CheckResult(False, "number_not_in_quote", fixed)
+        if num_flag and num_flag not in flags:
+            flags.append(num_flag)
 
-    flags: list[str] = []
     if how == "normalized":
         flags.append("quote_repaired")
     if mention[1]:
@@ -122,8 +256,13 @@ def check_row(row: dict, source: str, entity: Entity) -> CheckResult:
     return CheckResult(True, "", fixed, flags)
 
 
-def check_rows(rows: list[dict], source: str, entity: Entity
-               ) -> tuple[list[dict], list[dict]]:
+def check_rows(
+    rows: list[dict],
+    source: str,
+    entity: Entity,
+    *,
+    allow_unit_range: bool = False,
+) -> tuple[list[dict], list[dict]]:
     """批量校验。返回 (通过的行, 被丢弃的行[含 reason])。
 
     被丢弃的行必须原样带出原因，不能静默丢——过滤器的静默丢失是
@@ -132,11 +271,192 @@ def check_rows(rows: list[dict], source: str, entity: Entity
     kept: list[dict] = []
     dropped: list[dict] = []
     for row in rows:
-        res = check_row(row, source, entity)
+        res = check_row(row, source, entity, allow_unit_range=allow_unit_range)
         if not res.ok:
             dropped.append({"reason": res.reason, "row": row})
             continue
         out = dict(row)
+        out["anchor"] = dict(row.get("anchor") or {})
+        out["anchor"]["quote"] = res.quote
+        out["flags"] = res.flags
+        kept.append(out)
+    return kept, dropped
+
+
+def _enclosing_heading(source: str, pos: int) -> str:
+    """从原文中 quote 命中的起始位置回溯，找到最近的 Markdown 标题行。"""
+    prefix = source[: max(0, pos)]
+    for line in reversed(prefix.splitlines()):
+        stripped = line.strip()
+        if stripped.startswith("#"):
+            return stripped
+    return ""
+
+
+def _is_dedicated_school_heading(
+    heading: str, ent: Entity, fixed: str, resolver: EntityResolver
+) -> tuple[bool, bool]:
+    """判断 heading 是否为该校专属单校标题，且 quote 本身未提及别的学校。
+
+    返回 (是否成立, 标题命中的是否为歧义写法)。
+    多校合讲标题（如「家长问答：广中小创、清湾、华实、天省」）一律返回 False，
+    杜绝跨校串台。
+    """
+    if not heading:
+        return False, False
+    if ent.excluded_hit(heading):
+        return False, False
+    h_hit = ent.mention_hit(heading)
+    if h_hit is None:
+        return False, False
+    # 标题或 quote 里若出现其他明确学校，禁止继承，防止把邻校评价误归本节学校
+    for other in resolver.schools():
+        if other.key == ent.key:
+            continue
+        if other.mention_hit(heading) is not None:
+            return False, False
+        if other.mention_hit(fixed) is not None:
+            return False, False
+    return True, bool(h_hit[1])
+
+
+def check_full_row(
+    row: dict,
+    source: str,
+    resolver: EntityResolver,
+    *,
+    allow_unit_range: bool = True,
+) -> CheckResult:
+    """双轴（school + topic）断言校验，结合 EntityResolver 做消歧与归一。"""
+    claim = str(row.get("claim") or "").strip()
+    if len(claim) < MIN_CLAIM_CHARS:
+        return CheckResult(False, "claim_too_short")
+    if len(claim) > MAX_CLAIM_CHARS:
+        return CheckResult(False, "claim_too_long")
+
+    attr = str(row.get("attr") or "").strip()
+    kind = _resolve_kind(row, attr)
+    if attr not in attrs_for_kind(kind):
+        return CheckResult(False, "bad_attr", kind=kind)
+
+    quote = str((row.get("anchor") or {}).get("quote") or row.get("quote") or "").strip()
+    if not quote:
+        return CheckResult(False, "no_quote", kind=kind)
+    if len(quote) > MAX_QUOTE_CHARS:
+        return CheckResult(False, "quote_too_long", kind=kind)
+
+    hit = locate(quote, source)
+    if hit is None:
+        return CheckResult(False, "quote_not_found", kind=kind)
+    start, end, how = hit
+    fixed = source[start:end]
+
+    raw_name = str(row.get("entity") or row.get("entity_raw") or "").strip()
+    ent, status = resolver.resolve(raw_name, kind=kind, quote=fixed)
+    if status == "excluded":
+        return CheckResult(False, "excluded_alias", fixed, kind=kind)
+    if ent is None:
+        reason = "unknown_topic" if kind == "topic" else "unknown_entity"
+        return CheckResult(False, reason, fixed, kind=kind)
+
+    flags: list[str] = []
+    if kind == "school":
+        mention = ent.mention_hit(fixed)
+        if ent.excluded_hit(fixed) and mention is None:
+            return CheckResult(
+                False, "excluded_alias", fixed, entity_key=ent.key, kind=kind
+            )
+        if mention is None:
+            heading = _enclosing_heading(source, start)
+            ok_head, head_amb = _is_dedicated_school_heading(heading, ent, fixed, resolver)
+            if not ok_head:
+                return CheckResult(
+                    False, "entity_not_in_quote", fixed, entity_key=ent.key, kind=kind
+                )
+            flags.append("section_heading_anchored")
+            if head_amb or status == "ambiguous":
+                amb_term = ent.ambiguous_hit(heading) or ent.ambiguous_hit(raw_name) or raw_name
+                flags.append(f"ambiguous_alias:{amb_term}")
+        else:
+            if mention[1]:
+                flags.append(f"ambiguous_alias:{mention[0]}")
+            elif status == "ambiguous":
+                amb_term = ent.ambiguous_hit(raw_name) or raw_name or mention[0]
+                flags.append(f"ambiguous_alias:{amb_term}")
+    else:
+        kw_hit = ent.keyword_hit(f"{fixed} {claim}")
+        is_canonical_topic = (
+            ent.key in _DEFAULT_TOPIC_KEYS
+            or raw_name == ent.key
+            or raw_name in ent.aliases
+            or raw_name in ent.ambiguous
+        )
+        if kw_hit is None and not is_canonical_topic:
+            return CheckResult(
+                False, "unknown_topic", fixed, entity_key=ent.key, kind=kind
+            )
+        if kw_hit is None:
+            flags.append("topic_weak_keyword")
+        if status == "ambiguous":
+            amb_term = ent.ambiguous_hit(raw_name) or raw_name or ent.key
+            flags.append(f"ambiguous_alias:{amb_term}")
+
+    for num in row.get("numbers") or []:
+        num_s = str(num).strip()
+        if not num_s:
+            continue
+        ok_num, num_flag = _check_number_in_quote(
+            num_s, fixed, allow_unit_range=allow_unit_range
+        )
+        if not ok_num:
+            return CheckResult(
+                False,
+                "number_not_in_quote",
+                fixed,
+                entity_key=ent.key,
+                kind=kind,
+            )
+        if num_flag and num_flag not in flags:
+            flags.append(num_flag)
+
+    if how == "normalized":
+        flags.append("quote_repaired")
+    if str(row.get("confidence") or "") not in CONFIDENCES:
+        flags.append("bad_confidence")
+    if str(row.get("evidence_level") or "") not in EVIDENCE_LEVELS:
+        flags.append("bad_evidence_level")
+
+    target_year = normalize_target_year(row.get("period"), claim)
+    return CheckResult(
+        True,
+        "",
+        fixed,
+        flags,
+        entity_key=ent.key,
+        kind=kind,
+        target_year=target_year,
+    )
+
+
+def check_full_rows(
+    rows: list[dict],
+    source: str,
+    resolver: EntityResolver,
+    *,
+    allow_unit_range: bool = True,
+) -> tuple[list[dict], list[dict]]:
+    """双轴批量校验，回写标准 entity/kind/target_year/quote/flags 并保留丢弃原因。"""
+    kept: list[dict] = []
+    dropped: list[dict] = []
+    for row in rows:
+        res = check_full_row(row, source, resolver, allow_unit_range=allow_unit_range)
+        if not res.ok:
+            dropped.append({"reason": res.reason, "row": row})
+            continue
+        out = dict(row)
+        out["entity"] = res.entity_key
+        out["kind"] = res.kind
+        out["target_year"] = res.target_year
         out["anchor"] = dict(row.get("anchor") or {})
         out["anchor"]["quote"] = res.quote
         out["flags"] = res.flags

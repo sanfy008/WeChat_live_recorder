@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 
-from wxlive.insights import extract, registry
+from wxlive.insights import blocks, extract, registry, schema, store
 
 ENT = registry.Entity(key="华实", prefix="HS", aliases=["华实", "天河华实"],
                       exclude=["黄埔华实"], ambiguous=[])
@@ -104,3 +104,177 @@ def test_truncated_json_is_repaired_not_dropped():
 
 def test_repair_gives_up_on_garbage():
     assert extract._repair_truncated_array("[{not json at all") is None
+
+
+def test_build_full_prompt_covers_dual_axis_and_rules():
+    p = extract.build_full_prompt(
+        "## 主要话题\n- 天河华实重点班均分721分，学费443000。",
+        "20261208_200113_粤知升初_stream",
+        school_hints=["华实", "天省"],
+        topic_names=["密考与点招", "摇号与对口政策"],
+    )
+    assert 'kind="school"' in p
+    assert 'kind="topic"' in p
+    assert "华实、天省" in p
+    assert "密考与点招、摇号与对口政策" in p
+    assert "sub_topic" in p and "section" in p
+    assert "443000" in p and "逐字复制" in p
+    for attr in schema.SCHOOL_ATTRS:
+        assert attr in p
+    for attr in schema.TOPIC_ATTRS:
+        assert attr in p
+
+
+def test_extract_session_full_partial_502_recovery_and_cache(tmp_path, monkeypatch):
+    # 构造足够长以切成 2 块的 digest
+    monkeypatch.setattr(extract, "CHUNK_CHARS", 60)
+    digest = (
+        "## 学校信息\n"
+        "- 天河华实今年重点班均分721分，天河区排名靠前，管理严格。\n\n"
+        "## 政策解读\n"
+        "- 密考窗口集中在12月到次年3月，摇号与对口政策保持稳定。"
+    )
+    chunks = blocks.chunk_digest_for_full(digest, limit=60)
+    assert len(chunks) == 2
+
+    sd = store.SessionDigest(
+        session="20261208_200113_粤知升初_stream",
+        md_path=tmp_path / "rec.md",
+        digest=digest,
+    )
+    cfg = extract.LlmConfig("http://fake", "key", "model-x")
+
+    sleeps: list[float] = []
+    monkeypatch.setattr(extract.time, "sleep", lambda s: sleeps.append(s))
+
+    # 第一轮：第 1 块成功并落盘，第 2 块 502 失败
+    calls_round1: list[str] = []
+
+    def fake_round1(messages, **kw):
+        calls_round1.append(kw["label"])
+        if len(calls_round1) == 1:
+            return (
+                json.dumps([
+                    {
+                        "kind": "school",
+                        "entity": "华实",
+                        "entity_raw": "天河华实",
+                        "attr": "成绩",
+                        "sub_topic": "重点班均分",
+                        "section": "## 学校信息",
+                        "claim": "天河华实重点班均分721分",
+                        "numbers": ["721"],
+                        "period": "今年",
+                        "evidence_level": "主播自述",
+                        "confidence": "high",
+                        "quote": "天河华实今年重点班均分721分",
+                    }
+                ], ensure_ascii=False),
+                {"truncated": False, "usage": {"total_tokens": 100}},
+                0,
+            )
+        raise RuntimeError("HTTP 502 Bad Gateway")
+
+    monkeypatch.setattr(extract.postprocess, "_complete_multi_with_retry", fake_round1)
+    res1 = extract.extract_session_full(sd, cfg, data_dir=tmp_path, gap_seconds=1.5)
+    assert res1.chunks == 2
+    assert res1.fetched_chunks == 2
+    assert res1.cached_chunks == 0
+    assert res1.parse_errors == 1
+    assert len(res1.rows) == 1
+    assert res1.rows[0]["anchor"] == {
+        "session": "20261208_200113_粤知升初_stream",
+        "date": "2026-12-08",
+        "channel": "粤知升初",
+        "section": "## 学校信息",
+    }
+    assert sleeps == [1.5]  # 两次网络请求之间睡 1 次
+
+    # 第二轮：第 1 块命中缓存直接跳过，只补拉第 2 块，且缓存命中后不再 sleep
+    sleeps.clear()
+    calls_round2: list[str] = []
+
+    def fake_round2(messages, **kw):
+        calls_round2.append(kw["label"])
+        assert kw["max_tokens"] == 3000
+        return (
+            json.dumps([
+                {
+                    "kind": "topic",
+                    "entity": "密考与点招",
+                    "entity_raw": "密考",
+                    "attr": "时间节点",
+                    "sub_topic": "密考窗口",
+                    "section": "## 政策解读",
+                    "claim": "密考窗口集中在12月到次年3月",
+                    "numbers": ["12", "3"],
+                    "period": None,
+                    "evidence_level": "主播自述",
+                    "confidence": "high",
+                    "quote": "密考窗口集中在12月到次年3月",
+                }
+            ], ensure_ascii=False),
+            {"truncated": False, "usage": {"total_tokens": 80}},
+            0,
+        )
+
+    monkeypatch.setattr(extract.postprocess, "_complete_multi_with_retry", fake_round2)
+    res2 = extract.extract_session_full(sd, cfg, data_dir=tmp_path, gap_seconds=1.5)
+    assert len(calls_round2) == 1
+    assert res2.chunks == 2
+    assert res2.cached_chunks == 1
+    assert res2.fetched_chunks == 1
+    assert res2.parse_errors == 0
+    assert len(res2.rows) == 2
+    assert sleeps == []  # 只有 1 次真实网络请求，不睡眠
+
+
+def test_extract_session_full_no_fetch_and_force(tmp_path, monkeypatch):
+    monkeypatch.setattr(extract, "CHUNK_CHARS", 40)
+    digest = "## 第一节\n- 华实重点班均分721分，管理非常严格。\n\n## 第二节\n- 执信今年指标到校情况整体保持稳定。"
+    chunks = blocks.chunk_digest_for_full(digest, limit=40)
+    assert len(chunks) == 2
+
+    sd = store.SessionDigest(session="20261208_200113_粤知升初_stream", md_path=tmp_path / "r.md", digest=digest)
+    cfg = extract.LlmConfig("http://fake", "key", "model-x")
+
+    # 预先只缓存第 0 块
+    store.write_chunk_cache(
+        tmp_path,
+        sd.session,
+        chunks[0]["chunk_sha"],
+        {
+            "model": cfg.model,
+            "prompt_version": extract.FULL_PROMPT_VERSION,
+            "parse_error": "",
+            "truncated": False,
+            "rows": [{"kind": "school", "entity": "华实", "claim": "c0", "section": "## 第一节"}],
+        },
+    )
+
+    def should_not_call(*args, **kwargs):
+        raise AssertionError("no_fetch=True 时不应调用 LLM")
+
+    monkeypatch.setattr(extract.postprocess, "_complete_multi_with_retry", should_not_call)
+    res_nf = extract.extract_session_full(sd, cfg, data_dir=tmp_path, no_fetch=True)
+    assert res_nf.chunks == 2
+    assert res_nf.cached_chunks == 1
+    assert res_nf.fetched_chunks == 0
+    assert res_nf.missing_chunks == 1
+    assert res_nf.parse_errors == 0
+    assert len(res_nf.rows) == 1
+
+    # force=True 应忽略已有缓存并重抽全部 2 块
+    fetched_labels: list[str] = []
+
+    def fake_force(messages, **kw):
+        fetched_labels.append(kw["label"])
+        return '[{"kind":"school","entity":"执信","claim":"cx"}]', {"truncated": False, "usage": {"total_tokens": 10}}, 0
+
+    monkeypatch.setattr(extract.postprocess, "_complete_multi_with_retry", fake_force)
+    res_force = extract.extract_session_full(sd, cfg, data_dir=tmp_path, force=True, gap_seconds=0)
+    assert len(fetched_labels) == 2
+    assert res_force.cached_chunks == 0
+    assert res_force.fetched_chunks == 2
+    assert res_force.missing_chunks == 0
+    assert len(res_force.rows) == 2

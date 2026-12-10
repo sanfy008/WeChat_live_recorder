@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 from dataclasses import dataclass
 
@@ -114,3 +115,83 @@ def chunk_blocks(blocks: list[Block], limit: int) -> list[list[Block]]:
     if cur:
         groups.append(cur)
     return groups
+
+
+def _split_oversized_block(block: Block, limit: int) -> list[tuple[str, str]]:
+    """将超出长度上限的单个段落按行边界拆成多片，每片保留原标题。"""
+    text = block.text
+    if len(text) <= limit:
+        return [(block.heading, text)]
+
+    head_prefix = f"{block.heading}\n" if block.heading else ""
+    body_budget = max(1, limit - len(head_prefix))
+    lines = block.body.splitlines() if block.body else []
+    if not lines:
+        return [(block.heading, text[:limit])]
+
+    pieces: list[tuple[str, str]] = []
+    cur: list[str] = []
+    cur_len = 0
+
+    def flush() -> None:
+        nonlocal cur, cur_len
+        if cur:
+            pieces.append((block.heading, head_prefix + "\n".join(cur)))
+            cur, cur_len = [], 0
+
+    for line in lines:
+        if len(line) > body_budget:
+            flush()
+            for i in range(0, len(line), body_budget):
+                pieces.append((block.heading, head_prefix + line[i:i + body_budget]))
+            continue
+        added = len(line) + (1 if cur else 0)
+        if cur and cur_len + added > body_budget:
+            flush()
+        cur.append(line)
+        cur_len += len(line) + (1 if len(cur) > 1 else 0)
+    flush()
+    return pieces
+
+
+def chunk_digest_for_full(digest: str, limit: int = 2500) -> list[dict]:
+    """将单场 AI 要点按标题切块并打成 <= limit 字符的分块，供全量单遍抽取使用。"""
+    if not digest or not digest.strip():
+        return []
+    limit = max(1, int(limit))
+    pieces: list[tuple[str, str]] = []
+    for b in split_blocks(digest):
+        if not b.text.strip():
+            continue
+        pieces.extend(_split_oversized_block(b, limit))
+    if not pieces:
+        return []
+
+    chunks: list[dict] = []
+    cur_parts: list[str] = []
+    cur_headings: list[str] = []
+    cur_len = 0
+
+    def emit() -> None:
+        nonlocal cur_parts, cur_headings, cur_len
+        if not cur_parts:
+            return
+        text = "\n\n".join(cur_parts)
+        chunks.append({
+            "chunk_idx": len(chunks),
+            "chunk_sha": hashlib.sha256(text.encode("utf-8")).hexdigest()[:16],
+            "headings": list(cur_headings),
+            "text": text,
+        })
+        cur_parts, cur_headings, cur_len = [], [], 0
+
+    for heading, piece_text in pieces:
+        added = len(piece_text) + (2 if cur_parts else 0)
+        if cur_parts and cur_len + added > limit:
+            emit()
+        cur_parts.append(piece_text)
+        if heading and heading not in cur_headings:
+            cur_headings.append(heading)
+        cur_len += len(piece_text) + (2 if len(cur_parts) > 1 else 0)
+    emit()
+    return chunks

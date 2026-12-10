@@ -87,3 +87,134 @@ def test_dedupe_similar_keeps_different_aspects():
             _row("华实住宿为夜校模式", attr="住宿", session="s1")]
     kept, _ = profile.dedupe_similar(rows)
     assert len(kept) == 2
+
+
+def test_topic_render_uses_topic_attrs_and_core_summary():
+    topic = registry.Entity(key="密考与点招", prefix="TMK", type="专题", kind="topic")
+    rows = profile.assign_ids([
+        _row("密考窗口通常在寒假前后", attr="时间节点", conf="high", session="20261201_s1"),
+        _row("点招一般看简历和杯赛成绩", attr="政策规则", conf="high", session="20261202_s2"),
+        _row("今年整体门槛有抬升趋势", attr="趋势判断", conf="mid", session="20261203_s3"),
+    ], "TMK")
+    text = profile.render(topic, rows, profile.ProfileStats(3, 3, 0, {}))
+    assert "## 定位速览" not in text
+    assert "## 核心速览" in text
+    assert "点招一般看简历和杯赛成绩" in text.split("## 政策规则")[0]
+    pos_rule = text.index("## 政策规则")
+    pos_time = text.index("## 时间节点")
+    pos_trend = text.index("## 趋势判断")
+    assert pos_rule < pos_time < pos_trend
+
+
+def test_topic_render_skips_core_summary_without_high_confidence():
+    topic = registry.Entity(key="密考与点招", prefix="TMK", type="专题", kind="topic")
+    rows = profile.assign_ids([
+        _row("点招一般看简历和杯赛成绩", attr="政策规则", conf="mid", session="20261201_s1"),
+    ], "TMK")
+    text = profile.render(topic, rows, profile.ProfileStats(1, 1, 0, {}))
+    assert "## 定位速览" not in text
+    assert "## 核心速览" not in text
+
+
+def test_enriched_line_displays_year_channel_ts_and_override():
+    row = {
+        "id": "HS-001",
+        "claim": "华实学费每学期4.2万",
+        "attr": "费用",
+        "numbers": ["4.2"],
+        "period": "26年",
+        "target_year": "2026",
+        "anchor": {
+            "session": "20261201_080219_老胡侃升学_stream",
+            "channel": "老胡侃升学",
+            "transcript_ts": "12:34-13:10",
+            "quote": "华实学费每学期4.2万",
+        },
+        "confidence": "low",
+        "evidence_level": "主播自述",
+        "flags": [],
+    }
+    overrides = {
+        "HS-001": {"status": "confirmed", "note": "官网收费标准一致", "updated_at": "2026-12-09"},
+    }
+    line = profile._line(row, overrides=overrides)
+    assert "26年/2026" in line
+    assert "老胡侃升学" in line
+    assert "⏱12:34-13:10" in line
+    assert "⚠" in line
+    assert "✅ 已证实" in line
+    assert "[HS-001]" in line
+
+
+def test_sub_topic_suppresses_false_conflict_but_keeps_same_sub_topic():
+    r1 = {**_row("华实费用每学期4.2万", attr="费用", numbers=["4.2"]), "sub_topic": "学费"}
+    r2 = {**_row("华实费用每学期0.3万", attr="费用", numbers=["0.3"]), "sub_topic": " 报名费 "}
+    assert profile.find_conflicts([r1, r2]) == []
+
+    r3 = {**_row("华实费用每学期4.5万", attr="费用", numbers=["4.5"]), "sub_topic": " 学费 "}
+    pairs = profile.find_conflicts([r1, r3])
+    assert len(pairs) == 1
+    assert "数字互斥" in pairs[0][2]
+
+
+def test_cross_year_conflict_labeled_as_cross_cohort_change():
+    r1 = {**_row("华实学费每学期4.2万", attr="费用", numbers=["4.2"]), "target_year": "2025"}
+    r2 = {**_row("华实学费每学期4.8万", attr="费用", numbers=["4.8"]), "target_year": "2026"}
+    pairs = profile.find_conflicts([r1, r2])
+    assert len(pairs) == 1
+    reason = pairs[0][2]
+    assert "跨届变化 (2025→2026)" in reason
+    assert "数字互斥" not in reason
+
+    # Also works when normalized from period
+    p1 = {**_row("华实学费每学期4.2万", attr="费用", numbers=["4.2"]), "period": "25年"}
+    p2 = {**_row("华实学费每学期4.8万", attr="费用", numbers=["4.8"]), "period": "26届"}
+    pairs2 = profile.find_conflicts([p1, p2])
+    assert len(pairs2) == 1
+    assert "跨届变化 (2025→2026)" in pairs2[0][2]
+
+
+def test_channel_comparison_context_in_conflicts():
+    a = {
+        **_row("华实学费每学期4.2万", attr="费用", numbers=["4.2"]),
+        "anchor": {"session": "s1", "channel": "老胡侃升学", "quote": "q1"},
+    }
+    b_same = {
+        **_row("华实学费每学期5.0万", attr="费用", numbers=["5.0"]),
+        "anchor": {"session": "s2", "channel": "老胡侃升学", "quote": "q2"},
+    }
+    b_diff = {
+        **_row("华实学费每学期5.0万", attr="费用", numbers=["5.0"]),
+        "anchor": {"session": "s3", "channel": "粤知升初", "quote": "q3"},
+    }
+    same_pairs = profile.find_conflicts([a, b_same])
+    assert len(same_pairs) == 1
+    assert "[同主播改口: 老胡侃升学]" in same_pairs[0][2]
+
+    diff_pairs = profile.find_conflicts([a, b_diff])
+    assert len(diff_pairs) == 1
+    assert "[跨主播差异: 老胡侃升学 vs 粤知升初]" in diff_pairs[0][2]
+
+
+def test_render_pins_overrides_section_near_top():
+    rows = profile.assign_ids([
+        _row("华实走读管理偏宽松", attr="定位", conf="high", session="s1"),
+        _row("华实学费每学期4.2万", attr="费用", numbers=["4.2"], session="s2"),
+        _row("华实今年停办创新班", attr="班型", session="s3"),
+    ], "HS")
+    overrides = {
+        "HS-002": {"status": "confirmed", "note": "家长群缴费单已核实", "updated_at": "2026-12-08"},
+        "华实今年停办创新班": {"status": "refuted", "note": "招生办辟谣仍在招生", "updated_at": "2026-12-09"},
+    }
+    text = profile.render(ENT, rows, profile.ProfileStats(3, 3, 0, {}), overrides=overrides)
+    assert "## 人工核实裁决" in text
+    assert text.index("## 人工核实裁决") < text.index("## 定位速览")
+    assert "✅ 已证实 华实学费每学期4.2万 [HS-002]（家长群缴费单已核实 | 2026-12-08）" in text
+    assert "❌ 已辟谣 华实今年停办创新班 [HS-003]（招生办辟谣仍在招生 | 2026-12-09）" in text
+    assert "华实学费每学期4.2万 ✅ 已证实 [HS-002]" in text
+    assert "华实今年停办创新班 ❌ 已辟谣 [HS-003]" in text
+
+    # Unmatched override should not render empty pinned section
+    text_none = profile.render(ENT, rows, profile.ProfileStats(3, 3, 0, {}),
+                               overrides={"OTHER-999": {"status": "confirmed"}})
+    assert "## 人工核实裁决" not in text_none

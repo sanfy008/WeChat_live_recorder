@@ -15,10 +15,10 @@ import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 
+from . import schema
 from .registry import Entity
-from .verify import ATTRS
 
-ATTR_ORDER = list(ATTRS)
+ATTR_ORDER = list(schema.SCHOOL_ATTRS)
 _NEG = ("不", "没有", "没", "差", "无", "不如", "低于")
 _PUNCT = re.compile(r"[^0-9A-Za-z一-鿿]+")  # 只保留中英文与数字
 
@@ -94,8 +94,33 @@ def dedupe_similar(rows: list[dict], floor: float = 0.75,
     return kept, merged
 
 
+def _norm_sub_topic(text: str | None) -> str:
+    return " ".join(str(text or "").split())
+
+
+def _row_year(row: dict) -> str | None:
+    ty = str(row.get("target_year") or "").strip()
+    if ty:
+        if re.fullmatch(r"\d{4}", ty):
+            return ty
+        norm = schema.normalize_target_year(ty, "")
+        if norm:
+            return norm
+        return ty
+    period = row.get("period")
+    if period:
+        return schema.normalize_target_year(str(period), "")
+    return None
+
+
 def find_conflicts(rows: list[dict]) -> list[tuple[dict, dict, str]]:
-    """启发式冲突检测：同 attr 且话题相近，但数字互斥或正反相反。"""
+    """启发式冲突检测：同 attr 且话题相近，但数字互斥或正反相反。
+
+    降噪与增强：
+    - 若两条断言均有非空 `sub_topic` 且归一化后不同，不判为冲突（避免学费 vs 报名费误报）；
+    - 若两条断言均有年份（`target_year` 或从 `period` 归一）且年份不同，标注为 `跨届变化 (Y1→Y2)`；
+    - 若两条断言均有 `anchor.channel`，附带同主播改口 / 跨主播差异上下文。
+    """
     pairs: list[tuple[dict, dict, str]] = []
     by_attr: dict[str, list[dict]] = defaultdict(list)
     for r in rows:
@@ -106,14 +131,37 @@ def find_conflicts(rows: list[dict]) -> list[tuple[dict, dict, str]]:
         for i in range(len(group)):
             for j in range(i + 1, len(group)):
                 a, b = group[i], group[j]
+                sub_a = _norm_sub_topic(a.get("sub_topic"))
+                sub_b = _norm_sub_topic(b.get("sub_topic"))
+                if sub_a and sub_b and sub_a != sub_b:
+                    continue
                 if not _similar(a.get("claim", ""), b.get("claim", "")):
                     continue
                 na = {str(n) for n in (a.get("numbers") or []) if str(n).strip()}
                 nb = {str(n) for n in (b.get("numbers") or []) if str(n).strip()}
-                if na and nb and not (na & nb):
-                    pairs.append((a, b, f"数字互斥 {sorted(na)} vs {sorted(nb)}"))
-                elif _has_negation(a.get("claim", "")) != _has_negation(b.get("claim", "")):
-                    pairs.append((a, b, "一正一反"))
+                disjoint_nums = bool(na and nb and not (na & nb))
+                opp_neg = _has_negation(a.get("claim", "")) != _has_negation(b.get("claim", ""))
+                if not disjoint_nums and not opp_neg:
+                    continue
+
+                ya, yb = _row_year(a), _row_year(b)
+                if ya and yb and ya != yb:
+                    y1, y2 = sorted((ya, yb))
+                    reason = f"跨届变化 ({y1}→{y2})"
+                elif disjoint_nums:
+                    reason = f"数字互斥 {sorted(na)} vs {sorted(nb)}"
+                else:
+                    reason = "一正一反"
+
+                ch_a = str((a.get("anchor") or {}).get("channel") or "").strip()
+                ch_b = str((b.get("anchor") or {}).get("channel") or "").strip()
+                if ch_a and ch_b:
+                    if ch_a == ch_b:
+                        reason = f"{reason} [同主播改口: {ch_a}]"
+                    else:
+                        reason = f"{reason} [跨主播差异: {ch_a} vs {ch_b}]"
+
+                pairs.append((a, b, reason))
     return pairs
 
 
@@ -130,40 +178,118 @@ def _session_date(session: str) -> str:
     return f"{m.group(1)}-{m.group(2)}-{m.group(3)}" if m else session
 
 
-def _line(row: dict) -> str:
-    period = row.get("period")
-    tail = f"（{period}）" if period else ""
-    conf = row.get("confidence")
-    mark = " ⚠" if conf == "low" else ""
-    return f"- {row.get('claim','').strip()}{tail}{mark} [{row.get('id')}]"
+def _match_override(row: dict, overrides: dict[str, dict] | None) -> dict | None:
+    if not overrides:
+        return None
+    rid = str(row.get("id") or "").strip()
+    if rid and rid in overrides:
+        return overrides[rid]
+    claim = str(row.get("claim") or "").strip()
+    if claim and claim in overrides:
+        return overrides[claim]
+    return None
+
+
+def _override_badge(ov: dict | None) -> str:
+    if not ov:
+        return ""
+    status = str(ov.get("status") or "").strip().lower()
+    if status == "confirmed":
+        return "✅ 已证实"
+    if status == "refuted":
+        return "❌ 已辟谣"
+    return f"[{status}]" if status else ""
+
+
+def _line(row: dict, overrides: dict[str, dict] | None = None) -> str:
+    period = str(row.get("period") or "").strip()
+    target_year = str(row.get("target_year") or "").strip()
+    if period and target_year:
+        time_str = period if target_year in period else f"{period}/{target_year}"
+    else:
+        time_str = period or target_year
+
+    anchor = row.get("anchor") or {}
+    channel = str(anchor.get("channel") or "").strip()
+    ts = str(anchor.get("transcript_ts") or "").strip()
+    ts_str = ts if (not ts or ts.startswith("⏱")) else f"⏱{ts}"
+
+    meta = [m for m in (time_str, channel, ts_str) if m]
+    tail = f"（{' · '.join(meta)}）" if meta else ""
+    mark = " ⚠" if row.get("confidence") == "low" else ""
+    badge_text = _override_badge(_match_override(row, overrides))
+    badge = f" {badge_text}" if badge_text else ""
+    return f"- {row.get('claim', '').strip()}{tail}{mark}{badge} [{row.get('id')}]"
 
 
 def render(entity: Entity, rows: list[dict], stats: ProfileStats,
-           *, uncovered: list[str] | None = None) -> str:
+           *, uncovered: list[str] | None = None,
+           overrides: dict[str, dict] | None = None) -> str:
     sessions = sorted({r.get("anchor", {}).get("session", "") for r in rows})
     out: list[str] = []
     out.append(f"# {entity.key} — 跨场档案（{len(sessions)} 场 / {len(rows)} 条断言）")
     out.append("")
     out.append("> 由 `wxlive.insights` 自动生成。每条要点带 `[id]`，"
                "id 可在 `assertions.jsonl` 里查到原文锚点（场次 + 逐字 quote）。")
-    out.append(f"> 本档案不含 LLM 二次改写；「疑似冲突」是启发式检测，需人工确认。")
+    out.append("> 本档案不含 LLM 二次改写；「疑似冲突」是启发式检测，需人工确认。")
     out.append("")
+
+    # 人工核实裁决置顶区：只要本档案有命中 overrides 的断言即置顶展示
+    overridden: list[tuple[dict, dict]] = []
+    if overrides:
+        for r in sorted(rows, key=lambda x: (x.get("anchor", {}).get("session", ""),
+                                             x.get("claim", ""))):
+            ov = _match_override(r, overrides)
+            if ov is not None:
+                overridden.append((r, ov))
+    if overridden:
+        out.append("## 人工核实裁决")
+        out.append("")
+        for r, ov in overridden:
+            badge = _override_badge(ov) or "人工裁决"
+            note = str(ov.get("note") or "").strip()
+            updated_at = str(ov.get("updated_at") or "").strip()
+            details = [d for d in (note, updated_at) if d]
+            detail_str = f"（{' | '.join(details)}）" if details else ""
+            out.append(f"- {badge} {r.get('claim', '').strip()} [{r.get('id')}]{detail_str}")
+        out.append("")
 
     by_attr: dict[str, list[dict]] = defaultdict(list)
     for r in rows:
         by_attr[r.get("attr", "未分类")].append(r)
 
-    # 定位速览：挑最短的高置信「定位」断言，不假装是一句话总结
-    loc = [r for r in rows if r.get("attr") == "定位"]
-    lead = sorted(loc, key=lambda r: (r.get("confidence") != "high",
-                                      len(r.get("claim", ""))))[:1]
-    if lead:
-        out.append("## 定位速览")
-        out.append("")
-        out.append(f"- {lead[0].get('claim')} [{lead[0].get('id')}]")
-        out.append("")
+    if entity.kind == "topic":
+        core = [r for r in rows
+                if r.get("attr") in ("政策规则", "趋势判断")
+                and r.get("confidence") == "high"]
+        leads = sorted(
+            core,
+            key=lambda r: (0 if r.get("attr") == "政策规则" else 1,
+                           len(r.get("claim", "")),
+                           r.get("anchor", {}).get("session", "")),
+        )[:3]
+        if leads:
+            out.append("## 核心速览")
+            out.append("")
+            for ld in leads:
+                out.append(f"- {ld.get('claim', '').strip()} [{ld.get('id')}]")
+            out.append("")
+    else:
+        # 定位速览：挑最短的高置信「定位」断言，不假装是一句话总结
+        loc = [r for r in rows if r.get("attr") == "定位"]
+        lead = sorted(loc, key=lambda r: (r.get("confidence") != "high",
+                                          len(r.get("claim", ""))))[:1]
+        if lead:
+            out.append("## 定位速览")
+            out.append("")
+            out.append(f"- {lead[0].get('claim')} [{lead[0].get('id')}]")
+            out.append("")
 
-    for attr in ATTR_ORDER:
+    primary_attrs = list(schema.attrs_for_kind(entity.kind))
+    extra_attrs = [a for a in schema.ALL_ATTRS if a in by_attr and a not in primary_attrs]
+    unknown_attrs = sorted(a for a in by_attr if a not in primary_attrs and a not in schema.ALL_ATTRS)
+
+    for attr in (*primary_attrs, *extra_attrs, *unknown_attrs):
         group = by_attr.get(attr)
         if not group:
             continue
@@ -171,7 +297,7 @@ def render(entity: Entity, rows: list[dict], stats: ProfileStats,
         out.append("")
         for r in sorted(group, key=lambda r: (r.get("anchor", {}).get("session", ""),
                                               r.get("claim", ""))):
-            out.append(_line(r))
+            out.append(_line(r, overrides))
         out.append("")
 
     out.append("## 说法变化时间线")

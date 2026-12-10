@@ -75,3 +75,37 @@ def test_render_for_prompt_carries_session():
     bs = blocks.select(blocks.split_blocks(DIGEST), ENT)
     text = blocks.render_for_prompt(bs, "20261201_080219_x", ENT)
     assert text.count("[20261201_080219_x]") == len(bs)
+
+
+def test_chunk_digest_for_full_empty_and_packing():
+    assert blocks.chunk_digest_for_full("") == []
+    assert blocks.chunk_digest_for_full("   \n\n  ") == []
+
+    chunks = blocks.chunk_digest_for_full(DIGEST, limit=120)
+    assert len(chunks) >= 2
+    for idx, ch in enumerate(chunks):
+        assert ch["chunk_idx"] == idx
+        assert len(ch["chunk_sha"]) == 16
+        assert len(ch["text"]) <= 120
+        assert isinstance(ch["headings"], list) and ch["headings"]
+    joined = "\n".join(ch["text"] for ch in chunks)
+    assert "720 档" in joined
+    assert "全科均分第一" in joined
+
+
+def test_chunk_digest_for_full_splits_oversized_block_preserving_heading():
+    lines = [f"- 第{i:02d}条：华实重点班均分721分，管理严格。" for i in range(30)]
+    big_digest = "## 超长章节\n" + "\n".join(lines) + "\n\n## 短结尾\n- 结束。"
+    chunks = blocks.chunk_digest_for_full(big_digest, limit=250)
+    assert len(chunks) > 2
+    for ch in chunks:
+        assert len(ch["text"]) <= 250
+        if "第" in ch["text"]:
+            assert ch["text"].startswith("## 超长章节\n")
+            assert "## 超长章节" in ch["headings"]
+    assert any("## 短结尾" in ch["headings"] for ch in chunks)
+    # 确认没有把某一条从中间切断
+    for ch in chunks:
+        for line in ch["text"].splitlines():
+            if line.startswith("- 第"):
+                assert line.endswith("管理严格。")

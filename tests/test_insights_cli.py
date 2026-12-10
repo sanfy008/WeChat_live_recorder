@@ -190,3 +190,162 @@ def test_no_fetch_skips_llm_and_lists_unfetched(tmp_path, monkeypatch):
                       .read_text(encoding="utf-8"))
     assert sorted(data["not_fetched_sessions"]) == sorted(names)
     assert data["rows"] == 0
+
+
+def test_reused_sessions_not_double_counted_and_force_works(tmp_path, monkeypatch):
+    """回归：修复双循环 bug 后，reused_sessions 不再双倍计数，且 --force 真正重抽。"""
+    import json
+
+    base, names = _fake_sessions(tmp_path, 2)
+    monkeypatch.setattr(cli, "_load_llm", lambda d, **kw: extract.LlmConfig("e", "k", "m"))
+    calls = _stub_extract(monkeypatch)
+
+    cli.main(["build", "--data-dir", str(tmp_path), "--entity", "华实",
+              "--transcripts", str(base), "--round-wait", "0"])
+    assert calls["n"] == 2
+
+    # 第二次应全部命中缓存，reused_sessions == 2（旧 bug 会算出 4）
+    cli.main(["build", "--data-dir", str(tmp_path), "--entity", "华实",
+              "--transcripts", str(base), "--round-wait", "0"])
+    assert calls["n"] == 2
+    rep = json.loads((store.entity_dir(tmp_path, "华实") / "report.json").read_text(encoding="utf-8"))
+    assert rep["reused_sessions"] == 2
+
+    # 传 --force 必须真正重新调用抽取器
+    cli.main(["build", "--data-dir", str(tmp_path), "--entity", "华实",
+              "--transcripts", str(base), "--round-wait", "0", "--force"])
+    assert calls["n"] == 4
+
+
+def test_build_all_dual_axis_end_to_end_verify_and_override(tmp_path, monkeypatch):
+    """build-all 全链路：学校 + 政策专题 + 日历 + 周报 Diff + 总导航 + 时间戳反查 + verify-all + override。"""
+    import json
+
+    base = tmp_path / "transcripts"
+    sess_dir = base / "20261208_200113_粤知升初_stream"
+    sess_dir.mkdir(parents=True)
+    digest_text = (
+        "# AI 整理要点\n\n"
+        "## 主要话题\n\n"
+        "### 1. 华实与天河密考动态\n"
+        "- 华实25年博学班均分721，6上共有三场公开活动，一站下车考三科。\n"
+        "- 今年天河民办密考节奏提前，11月开始陆续通知家长参测。\n"
+    )
+    (sess_dir / "20261208_210000_nas_low.md").write_text(digest_text, encoding="utf-8")
+    (sess_dir / "20261208_210000_nas_low.json").write_text(
+        json.dumps(
+            {
+                "segments": [
+                    {"start": 65.0, "end": 78.0, "text": "华实25年博学班均分721，六上共有三场公开活动。"},
+                    {"start": 120.0, "end": 135.0, "text": "今年天河民办密考节奏提前，十一月开始通知家长。"},
+                ]
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(cli, "_load_llm", lambda d, **kw: extract.LlmConfig("e", "k", "m"))
+
+    fake_payload = json.dumps(
+        [
+            {
+                "kind": "school",
+                "entity": "华实",
+                "entity_raw": "华实",
+                "attr": "成绩",
+                "sub_topic": "重点班均分",
+                "claim": "华实25年博学班均分721",
+                "numbers": ["721"],
+                "period": "25年",
+                "evidence_level": "主播自述",
+                "confidence": "high",
+                "quote": "华实25年博学班均分721",
+                "section": "### 1. 华实与天河密考动态",
+            },
+            {
+                "kind": "school",
+                "entity": "华实",
+                "entity_raw": "华实",
+                "attr": "招生动作",
+                "sub_topic": "公开活动",
+                "claim": "华实6上共有三场公开活动，一站下车考三科",
+                "numbers": [],
+                "period": "6上",
+                "evidence_level": "主播自述",
+                "confidence": "mid",
+                "quote": "华实25年博学班均分721，6上共有三场公开活动，一站下车考三科。",
+                "section": "### 1. 华实与天河密考动态",
+            },
+            {
+                "kind": "topic",
+                "entity": "密考与点招",
+                "entity_raw": "密考",
+                "attr": "时间节点",
+                "sub_topic": "天河民办密考节奏",
+                "claim": "天河民办密考节奏提前，11月开始陆续通知家长参测",
+                "numbers": ["11"],
+                "period": "11月",
+                "evidence_level": "主播自述",
+                "confidence": "mid",
+                "quote": "今年天河民办密考节奏提前，11月开始陆续通知家长参测。",
+                "section": "### 1. 华实与天河密考动态",
+            },
+        ],
+        ensure_ascii=False,
+    )
+
+    calls = {"n": 0}
+
+    def fake_complete(*args, **kwargs):
+        calls["n"] += 1
+        return fake_payload, {"truncated": False, "usage": {"total_tokens": 200}}, 0
+
+    monkeypatch.setattr(extract.postprocess, "_complete_multi_with_retry", fake_complete)
+
+    rc = cli.main([
+        "build-all", "--data-dir", str(tmp_path), "--transcripts", str(base),
+        "--gap", "0", "--round-wait", "0",
+    ])
+    assert rc == 0
+    assert calls["n"] == 1
+
+    root = store.root(tmp_path)
+    assert (root / "INDEX.md").exists()
+    assert (root / "calendar.md").exists()
+    assert (root / "weekly_diff.md").exists()
+    assert (root / "schools" / "华实.md").exists()
+    assert (root / "topics" / "密考与点招.md").exists()
+
+    hs_md = (root / "schools" / "华实.md").read_text(encoding="utf-8")
+    assert "721" in hs_md
+    assert "粤知升初" in hs_md
+    assert "⏱01:05-01:18" in hs_md
+
+    cal_md = (root / "calendar.md").read_text(encoding="utf-8")
+    assert "三场公开活动" in cal_md
+    assert "11月开始陆续通知家长参测" in cal_md
+
+    idx_md = (root / "INDEX.md").read_text(encoding="utf-8")
+    assert "schools/华实.md" in idx_md
+    assert "topics/密考与点招.md" in idx_md
+
+    # verify-all 应返回 0
+    assert cli.main(["verify-all", "--data-dir", str(tmp_path), "--transcripts", str(base)]) == 0
+
+    # 记录人工裁决 + --no-fetch 秒级重算（不调 LLM），应置顶显示
+    assert cli.main([
+        "override", "--data-dir", str(tmp_path),
+        "--id", "HS-001", "--status", "confirmed", "--note", "已核实官方喜报",
+    ]) == 0
+    rc2 = cli.main([
+        "build-all", "--data-dir", str(tmp_path), "--transcripts", str(base),
+        "--no-fetch", "--gap", "0", "--round-wait", "0",
+    ])
+    assert rc2 == 0
+    assert calls["n"] == 1  # 未再次调 LLM
+    hs_md2 = (root / "schools" / "华实.md").read_text(encoding="utf-8")
+    assert "## 人工核实裁决" in hs_md2
+    assert "✅ 已证实" in hs_md2
+    assert "已核实官方喜报" in hs_md2
+
