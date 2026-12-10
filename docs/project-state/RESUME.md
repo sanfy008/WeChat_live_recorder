@@ -1,6 +1,6 @@
 ---
-updated: 2026-12-06T10:10:00+08:00
-session: S-20261206
+updated: 2026-12-09T15:35:00+08:00
+session: S-20261209
 project_version: v0.5.0
 status: active
 evidence_level: mixed
@@ -11,6 +11,29 @@ evidence_level: mixed
 > 一分钟确认当前契约，再按证据继续工作。历史细节见 `Handover Book.md` 与日复盘。
 
 ## Current Contract
+
+- **本轮（S-20261209，全量 815 passed / 82s）**：跨场实体档案 `wxlive/insights/` 落地。
+  三层职责：`blocks.py` 按实体筛段落块（先筛再喂，整份要点直接喂时 7 场只出 12 条，
+  筛块后 22 场出 55 条）；`extract.py` 抽取断言（quote 必须逐字命中且含实体名）；
+  `profile.py` 生成档案（**不调 LLM**）。入口 `python -m wxlive.insights`，
+  NAS 上 `python3 -m wxlive.insights build --all --data-dir docker/data`，不需重建容器。
+
+- **本轮堵住的三个静默丢失**（都是「看起来成功」型缺陷）：
+  ① 历史产物逐字稿在前，按标题截断会整份丢要点 → 统一走 `mdview.split_md`；
+  ② 网关 502 的失败场次被当「已完成」缓存 → `parse_errors`/`truncated_chunks` 不命中缓存；
+  ③ 断言未盖 session → 43 条算成 1 场、跨场去重误删 → 落盘强制盖戳。
+
+- **网关实测（2026-12-09，结论已固化到 docs/跨场实体档案-设计.md §7）**：
+  并发 2 以上大量 502；**同一块单独请求 200、连着发三块全 502** → 是时间窗口不是内容；
+  多轮补跑不留间隔等于没补跑。当前对策：`--workers 1` + 块间 2s + 轮间 60s +
+  块压到 2500 字 / max_tokens 2000 + 截断 JSON 逐级回退。
+  **仍有 4 场（华实）/ 10 场（天省）部分块失败**，全部记进 `report.not_fetched_sessions`，
+  不当作已完成；失败场次不命中缓存，网关稳定后重跑会自动补齐。
+
+- **日常用法**：`python -m wxlive.insights build --all --no-fetch` 秒级重算档案，
+  不调 LLM。全量重抽才用不带 `--no-fetch` 的命令。
+
+- **真实构建结果**：华实 19 场 / 57 条断言；天省 15 场 / 43 条；`verify` 两实体 0 问题。
 
 - **本轮（S-20261206，全量 804 passed / 82.8s）**：最近一周（11-30~12-04）17 场真实任务复盘，
   修掉两类「判据算出来却没落到字段」的问题，并把静音阈值从 40s 放宽到 120s：
