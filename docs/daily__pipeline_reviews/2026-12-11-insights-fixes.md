@@ -1,0 +1,110 @@
+# 2026-12-11 智能分析（insights）缺陷修复复盘
+
+> 触发：King「调取昨天 antigravity 新增的功能历史，看看它优化的功能是否还有瑕疵」→「开始修复」。
+> 对象：2026-12-10 的三个提交 `4835ba3`（合并 12-09 档案功能）/ `f4f0ba0`（双轴解构）/
+> `3efa54e`（Web 控制台 + 模型自动切换），以及当日下午的方案 A 热修（当时 3 个文件未提交）。
+> 本文只记录**可复现**的缺陷与判据；结论以命令输出为准。
+
+## 1. 修前现场（只读核对）
+
+| 项目 | 实测 |
+|---|---|
+| NAS 容器 | `wxlive-nas` Up；`/app/wxlive/insights/service.py` 924 行 = 昨日版本，本次修复未上线 |
+| 语料覆盖 | 47 场：`sessions_complete=39`，`failed_chunks=25`（分布在 7 场），`truncated=1` |
+| 断言规模 | `assertions_count=2574`，学校 158，专题 7，人工裁决 0 |
+| 模型链 | `auto_switch=true`，但 `fallback_models=[]` —— 开了切换却没有备用可切 |
+| 最近一轮 | 2026-12-10 22:48 `cancelled`，该轮只完成 1 场 |
+
+异常场次（全部记在 `report.health.problems`，未当成功）：
+`20261203_193759 粤知升初(2块)`、`20261204_080105 老胡侃升学(7块)`、`20261204_081235 小林升学(3块)`、
+`20261209_075911 小林升学(1块)`、`20261209_192921 老胡侃升学(6块)`、`20261210_080015 老胡侃升学(3块)`、
+`20261210_193009 老胡侃升学(3块)`、`20261123_104627 北大文辉(truncated 1)`。
+
+## 2. 修掉的四个缺陷
+
+### 2.1 重算缺块会覆盖已有断言（commit `a9dab18`）
+
+- **现象**：一场两块分别由主模型与备用模型抽出后，关掉自动切换再点「秒级重算」，
+  备用模型那块不命中缓存；服务只在**零块命中**时才保护旧结果，一块命中即整场覆盖。
+- **实测**：进程内复现，场次与总表断言从 **2 条降到 1 条**，后端返回 `partial`，
+  页面仍提示「已启动秒级重算」。
+- **修法**：`store.should_preserve_full_session()` 只在**同一份要点（digest_sha 相同）**
+  且本次覆盖块更少时保留旧断言 + 旧 meta；`aggregate_and_render()` 统一以磁盘
+  `full_sessions/*` 汇总，`problems` 增加 `recompute_incomplete(...)` 与
+  `preserved_previous`，`INDEX.md` 输出「重算不完整场次」。
+- **回归**：`test_no_fetch_missing_chunk_preserves_previous_complete_result`、
+  `test_cancelled_partial_preserves_previous_complete_result`、
+  `test_meta_incomplete_and_preserve_decision`（覆盖 5 种保留/不保留分支）。
+
+### 2.2 人工裁决会贴到另一条断言（commit `a9dab18`）
+
+- **现象**：裁决按断言编号（`HS-001`）存；编号按 `(场次, claim)` 排序生成，
+  补录更早场次后整体漂移。复现：给「721 分」标已证实，补入更早的「718 分」后，
+  **标记落到 718 分，721 分变 `HS-002` 且失去标记**。
+- **修法**：`profile.row_identity()` = `sha1(kind, entity, session, claim)` → `ov:xxxx`，
+  渲染与落盘都按稳定身份；旧编号只在**已发布快照能唯一对应且内容仍存在**时迁移
+  （`published_rows_for` 按裁决时间取快照），否则保留待迁移、**不静默套用**。
+  展示编号跟随当前发布，绑定不随编号漂移。
+- **兼容**：`list_overrides()["overrides"]` 仍可按断言编号查到同一条裁决，旧调用方不受影响。
+- **回归**：`test_override_binds_to_content_when_assertion_ids_shift`、
+  `test_legacy_id_override_safely_migrates_when_content_still_present`、
+  `test_legacy_id_override_migrates_only_when_published_content_matches`。
+
+### 2.3 三个「测试」按钮会静默保存整张设置表（commit `e288403`）
+
+- **现象**：「拉取可用模型」「测试模型链」「测试 LLM 接口」都先 `PUT /api/settings`
+  再探测；探测失败时，页面上**未点保存**的保留天数、「同时清理逐字稿」也一并落盘，
+  满足条件还会启动清理线程。
+- **修法**：三个按钮改为只提交本次草稿（endpoint / api_key / model / fallback / effort），
+  后端 `test_llm` / `list_llm_models` / `test_insights_llm` 全部参数可选，
+  不传时行为与旧接口一致；掩码 `****` 与空值一律回落到已保存 Key，不当作新凭据。
+  另：`auto_switch` 开但无备用时，页面明确显示「未配置备用模型」，不凭空补模型。
+- **回归**：`test_insights_ui_draft_buttons_and_partial_feedback`（断言页面不再出现
+  `await saveSettings(true)`）、`test_nas_server.py` 中草稿/掩码/无备用三组用例。
+
+### 2.4 HTTP 400 + `model_not_found` 不切换（commit `197ff35`）
+
+- **现象**：网关把「模型不存在」以 HTTP 400 + 响应体 `error.code=model_not_found` 返回；
+  抽取侧只看异常文本，`urllib` 的异常串里没有该词 → 主模型重试两次，备用调用 **0 次**；
+  同样的失败换成 502 却能切换。
+- **修法**：`postprocess._http_error_code()` 只从真实 `HTTPError` 读 ≤8KB 响应体并解析
+  `{"error":{"code":...}}`（受控字符集），`is_model_not_found_error()` 仅在
+  **HTTP 400 且 code 精确等于** `model_not_found` 时成立；`extract.py` 用它参与切换判定，
+  并从 `_SWITCHABLE_TOKENS` 移除该词避免字符串包含误判。错误文本只留状态码，
+  响应体与密钥不进产物。
+- **回归**：阳性 1 组（切备用，调用次数 m1/m2 各 1，超时 75/180）+ 阴性 3 组
+  （其他业务码 / `model_not_found_v2` / 只在 message 里出现）均不切换且不回显密钥。
+
+## 3. 一个被量化推翻的假设（记录在此，避免后人重复）
+
+审计初稿判断「全量分析只读 AI 要点、不读逐字稿，会大量漏掉小升初信息」。
+用 NAS 真实产物量化后**不成立**：
+
+- 47 场逐字稿与要点都齐全，`digest/body` 压缩比中位数约 5–13 倍（要点本身很密，
+  例如某场正文 44.7K 字 → 要点 24.1K 字）；
+- 抽样「正文有数字事实、要点无该数字」的候选，3 场各只剩 1 条且多为噪声
+  （「三科180分」被要点改写为别的表述、「8点06分」属于寒暄）。
+- 本地旧产物 `20261119_223040` 的要点确实在 1479 字处截断（结尾「…不保证进二中/执信/」），
+  但那是**本地历史产物**，NAS 上同一套 47 场要点全部以正常标点收尾，无截断。
+
+结论：**要点输入不是当前的主要漏点**，真正丢数据的是抽取失败块与重算覆盖。
+遗留观察：`meta.digest_quality` 只写在任务 doc 里，insights 读不到；
+若日后出现要点截断，insights 无法自行发现（暂列待办，未改动）。
+
+## 4. 验收
+
+| 项 | 结果 |
+|---|---|
+| 修复分支全量 | **922 passed, 2 skipped / 143s**（基线 3efa54e + 热修为 901） |
+| insights 子集 | 118 passed |
+| 容器代码版本 | 仍为昨日 924 行版本 —— **本次修复尚未部署** |
+| 线上数据 | 只读查询，未触发任何分析任务、未改设置 |
+
+## 5. Next Action
+
+1. **部署**：`docker compose -f docker/docker-compose.yml up -d --build`，
+   三层验收（文件行数 → 容器内 import → 用新函数跑真实产物）。
+2. **补跑**：上表 7 场 partial + 1 场 truncated，用修复后的抽取（8000 tokens / 75s 快切 /
+   精确 400 切换）重跑，目标 `failed_chunks=0`。
+3. **配置**：确认 `insights_fallback_models` 是否应恢复（当前空列表 + `auto_switch=true`）。
+4. 待办：insights 消费 `digest_quality`，要点截断时不让该场算「完整」。

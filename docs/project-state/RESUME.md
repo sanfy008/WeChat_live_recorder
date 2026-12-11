@@ -1,6 +1,6 @@
 ---
-updated: 2026-12-09T15:35:00+08:00
-session: S-20261209
+updated: 2026-12-11T09:55:00+08:00
+session: S-20261211
 project_version: v0.5.0
 status: active
 evidence_level: mixed
@@ -11,6 +11,30 @@ evidence_level: mixed
 > 一分钟确认当前契约，再按证据继续工作。历史细节见 `Handover Book.md` 与日复盘。
 
 ## Current Contract
+
+- **本轮（S-20261211，全量 922 passed / 2 skipped / 143s）**：审查 2026-12-10
+  Antigravity 新增的 insights 控制台，修掉 4 个可复现缺陷（分支
+  `review-antigravity-feature-history`，提交 `79dfb6a` / `197ff35` / `e288403` / `a9dab18`）：
+  ① 重算缺块会用不完整结果覆盖已有断言 → 同源且覆盖更少时保留旧断言 + 旧 meta，
+  并在 `problems` 标 `recompute_incomplete` / `preserved_previous`；
+  ② 人工裁决按断言编号存，补录更早场次后编号漂移会把标记贴到另一条断言
+  → 改绑 `sha1(kind, entity, session, claim)` 稳定身份，旧编号仅在已发布快照可唯一
+  对应时迁移，否则不静默套用；
+  ③ 「拉取模型 / 测试模型链 / 测试 LLM」三个按钮会静默 `PUT` 整张设置表
+  （含保留期清理）→ 改为只传本次草稿，不落盘、不触发清理；
+  ④ 网关 HTTP 400 + `error.code=model_not_found` 时不切备用（只在异常文本里找词）
+  → 结构化解析错误码，精确切换，其余 400 不误切，响应体与密钥不回显。
+  复盘：`docs/daily__pipeline_reviews/2026-12-11-insights-fixes.md`。
+
+- **本轮被量化推翻的假设**：审计初稿说「只读 AI 要点会大量漏小升初信息」。
+  NAS 47 场实测：要点/正文压缩比中位 5–13 倍、要点本身很密，抽样「正文有数字而要点没有」
+  的候选 3 场各剩 1 条且多为噪声；本地 `20261119_223040` 要点截断是历史产物，
+  NAS 同批要点全部正常收尾。**要点输入不是主要漏点**，丢数据的是失败块与重算覆盖。
+  遗留：`meta.digest_quality` 未进 insights，要点若真截断仍无法被发现（待办，未改）。
+
+- **未上线**：NAS 容器 `/app/wxlive/insights/service.py` 仍为昨日 924 行版本；
+  线上 47 场 `sessions_complete=39`、`failed_chunks=25`（7 场 partial + 1 场 truncated），
+  `auto_switch=true` 但 `fallback_models=[]`。部署后需定向补跑这 8 场。
 
 - **本轮（S-20261209，全量 815 passed / 82s）**：跨场实体档案 `wxlive/insights/` 落地。
   三层职责：`blocks.py` 按实体筛段落块（先筛再喂，整份要点直接喂时 7 场只出 12 条，
