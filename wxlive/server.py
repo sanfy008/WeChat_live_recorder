@@ -93,6 +93,36 @@ class CleanupReq(BaseModel):
     dry_run: bool = True
 
 
+class LlmTestReq(BaseModel):
+    """测试文本模型的**草稿**参数：只用于本次探测，不写回设置。
+
+    所有字段可选；不传时沿用已保存配置（兼容旧的无 body POST）。
+    """
+
+    endpoint: str | None = None
+    api_key: str | None = None
+    model: str | None = None
+    effort: str | None = None
+
+
+class ModelsListReq(BaseModel):
+    """拉取网关模型列表的草稿参数，不写回设置。"""
+
+    endpoint: str | None = None
+    api_key: str | None = None
+
+
+class InsightsLlmTestReq(BaseModel):
+    """测试跨场分析模型链的草稿参数，不写回设置。"""
+
+    endpoint: str | None = None
+    api_key: str | None = None
+    model: str | None = None
+    fallback_models: list[str] | str | None = None
+    effort: str | None = None
+    auto_switch: bool | None = None
+
+
 class InsightsBuildReq(BaseModel):
     mode: str = "incremental"
     limit: int = 0
@@ -1997,8 +2027,9 @@ function renderInsightsStats(ov) {
 
   document.getElementById('ins-stat-model').textContent = cfg.model || '沿用文本模型';
   const fbLen = (cfg.fallback_models || []).length;
-  document.getElementById('ins-stat-switch').textContent =
-    (cfg.auto_switch ? '自动切换：开启' : '自动切换：关闭') + (fbLen ? `（${fbLen} 个备用）` : '');
+  document.getElementById('ins-stat-switch').textContent = cfg.auto_switch
+    ? (fbLen ? `自动切换：开启（${fbLen} 个备用）` : '自动切换：开启（无备用）')
+    : '自动切换：关闭';
 
   const isRunning = run.status === 'running';
   document.getElementById('ins-actions-idle').style.display = isRunning ? 'none' : 'flex';
@@ -2008,9 +2039,16 @@ function renderInsightsStats(ov) {
 function renderInsightsRunPanel(run) {
   const panel = document.getElementById('ins-run-panel');
   const switched = run.switched_events || [];
+  const status = run.status || '';
   const hasErr = !!run.error;
-  const isRunning = run.status === 'running';
-  if (!isRunning && !switched.length && !hasErr) {
+  const isRunning = status === 'running';
+  const isPartial = status === 'partial';
+  const isCancelled = status === 'cancelled';
+  const isInterrupted = status === 'interrupted';
+  // partial / cancelled / interrupted 都是“没完整成功”，刷新后也必须留在页面上，
+  // 不能因为没有 error、没有切换记录就把整个面板隐藏成“看起来已完成”。
+  const hasTerminalWarning = isPartial || isCancelled || isInterrupted;
+  if (!isRunning && !switched.length && !hasErr && !hasTerminalWarning) {
     panel.style.display = 'none';
     return;
   }
@@ -2022,6 +2060,15 @@ function renderInsightsRunPanel(run) {
   } else if (hasErr) {
     badge.className = 'badge st-recording';
     badge.innerHTML = '<span class="sdot"></span>分析异常';
+  } else if (isCancelled) {
+    badge.className = 'badge badge-switched';
+    badge.innerHTML = '<span class="sdot"></span>已停止（部分结果已保存）';
+  } else if (isPartial) {
+    badge.className = 'badge badge-switched';
+    badge.innerHTML = '<span class="sdot"></span>部分完成';
+  } else if (isInterrupted) {
+    badge.className = 'badge badge-switched';
+    badge.innerHTML = '<span class="sdot"></span>已中断';
   } else {
     badge.className = 'badge st-completed';
     badge.innerHTML = '<span class="sdot"></span>已完成';
@@ -2061,9 +2108,20 @@ function renderInsightsRunPanel(run) {
       }).join('；'))}</div>`
     : '';
   const errBox = document.getElementById('ins-run-error');
-  errBox.innerHTML = hasErr
-    ? `<div class="notice err" style="margin-top:0;">${esc(run.error)}</div>`
-    : '';
+  const statusMsg = isCancelled
+    ? '任务已停止：已完成部分已汇总落盘，未处理场次会在下次增量分析中继续。'
+    : (isPartial
+      ? '部分完成：存在失败或未抽取的分块，可用结果已保存；建议查看日志或重跑失败场次。'
+      : (isInterrupted
+        ? '上次任务未正常结束，状态已重置；已完成部分仍可在档案中查看。'
+        : ''));
+  if (hasErr) {
+    errBox.innerHTML = `<div class="notice err" style="margin-top:0;">${esc(run.error)}</div>`;
+  } else if (statusMsg) {
+    errBox.innerHTML = `<div class="notice warn" style="margin-top:0;">${esc(statusMsg)}</div>`;
+  } else {
+    errBox.innerHTML = '';
+  }
   document.getElementById('ins-run-logs').textContent =
     (run.logs || []).slice(-30).join('\n') || '（暂无运行日志）';
 }
@@ -2448,11 +2506,37 @@ async function saveSettings(silent = false) {
     throw e;
   }
 }
+/* 测试类按钮只收集“本次探测需要的草稿”，不 PUT 整张设置表，
+   避免把页面上未保存的其它字段（含清理策略）顺带提交或触发清理。 */
+function llmDraft() {
+  const d = {
+    endpoint: document.getElementById('set-endpoint').value.trim(),
+    model: document.getElementById('set-model').value.trim(),
+    effort: document.getElementById('set-effort').value,
+  };
+  const key = document.getElementById('set-apikey').value.trim();
+  if (key) d.api_key = key;
+  return d;
+}
+function insightsLlmDraft() {
+  const d = {
+    endpoint: document.getElementById('set-endpoint').value.trim(),
+    model: document.getElementById('set-insights-model').value.trim(),
+    fallback_models: document.getElementById('set-insights-fallbacks').value.trim(),
+    effort: document.getElementById('set-insights-effort').value,
+    auto_switch: document.getElementById('set-insights-auto-switch').checked,
+  };
+  const key = document.getElementById('set-apikey').value.trim();
+  if (key) d.api_key = key;
+  return d;
+}
 async function testLlm() {
   try {
-    await saveSettings(true);
     showNotice('llm-test-feedback', 'warn', '正在测试 LLM 接口连通性…');
-    const r = await api('/api/settings/test-llm', {method:'POST'});
+    const r = await api('/api/settings/test-llm', {
+      method: 'POST', headers: {'Content-Type':'application/json'},
+      body: JSON.stringify(llmDraft()),
+    });
     if (r.ok) showNotice('llm-test-feedback', true, `连通正常（耗时 ${r.seconds}s，模型 ${r.model}）：${r.reply}`);
     else showNotice('llm-test-feedback', false, `测试失败（${r.seconds}s）：${r.error}`);
   } catch (e) { showNotice('llm-test-feedback', false, e.message); }
@@ -2471,9 +2555,12 @@ function appendFallbackModel(modelId) {
 }
 async function fetchGatewayModels() {
   try {
-    await saveSettings(true);
     showNotice('insights-test-feedback', 'warn', '正在从网关拉取可用模型列表…');
-    const r = await api('/api/settings/models', {method: 'POST'});
+    const r = await api('/api/settings/models', {
+      method: 'POST', headers: {'Content-Type':'application/json'},
+      body: JSON.stringify({endpoint: document.getElementById('set-endpoint').value.trim(),
+        api_key: document.getElementById('set-apikey').value.trim() || null}),
+    });
     if (!r.ok) {
       showNotice('insights-test-feedback', false, `拉取失败：${r.error || '未知错误'}`);
       return;
@@ -2492,9 +2579,11 @@ async function fetchGatewayModels() {
 }
 async function testInsightsLlm() {
   try {
-    await saveSettings(true);
     showNotice('insights-test-feedback', 'warn', '正在逐个探测跨场分析模型链（主模型 + 备用链）…');
-    const r = await api('/api/settings/test-insights-llm', {method: 'POST'});
+    const r = await api('/api/settings/test-insights-llm', {
+      method: 'POST', headers: {'Content-Type':'application/json'},
+      body: JSON.stringify(insightsLlmDraft()),
+    });
     const rows = r.results || [];
     if (!rows.length) {
       showNotice('insights-test-feedback', false, r.error || '无可探测的模型');
@@ -2505,9 +2594,12 @@ async function testInsightsLlm() {
       return `<div class="mono" style="font-size:12px;margin-top:4px;">[${esc(item.role || '')}] ${esc(item.model || '')} → ${esc(status)}</div>`;
     }).join('');
     const cls = r.ok ? 'ok' : 'err';
-    const summary = r.ok
+    let summary = r.ok
       ? `模型链探测通过，首选健康模型：${r.healthy_model}`
       : (r.error || '模型链全部不可用');
+    if (r.ok && r.auto_switch && !(r.fallback_count > 0)) {
+      summary += '（自动切换已开启，但未配置备用模型）';
+    }
     document.getElementById('insights-test-feedback').innerHTML =
       `<div class="notice ${cls}" style="flex-direction:column;align-items:flex-start;"><div><b>${esc(summary)}</b></div>${lines}</div>`;
   } catch (e) {
@@ -2896,16 +2988,35 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(e))
 
     @app.post("/api/settings/test-llm")
-    def api_test_llm():
-        return job_runner.test_llm()
+    def api_test_llm(req: LlmTestReq | None = None):
+        # 无 body 时走旧路径（读取已保存配置），保证旧调用兼容。
+        if req is None:
+            return job_runner.test_llm()
+        return job_runner.test_llm(
+            endpoint=req.endpoint,
+            api_key=req.api_key,
+            model=req.model,
+            effort=req.effort,
+        )
 
     @app.post("/api/settings/models")
-    def api_list_llm_models():
-        return job_runner.list_llm_models()
+    def api_list_llm_models(req: ModelsListReq | None = None):
+        if req is None:
+            return job_runner.list_llm_models()
+        return job_runner.list_llm_models(endpoint=req.endpoint, api_key=req.api_key)
 
     @app.post("/api/settings/test-insights-llm")
-    def api_test_insights_llm():
-        return job_runner.test_insights_llm()
+    def api_test_insights_llm(req: InsightsLlmTestReq | None = None):
+        if req is None:
+            return job_runner.test_insights_llm()
+        return job_runner.test_insights_llm(
+            endpoint=req.endpoint,
+            api_key=req.api_key,
+            model=req.model,
+            fallback_models=req.fallback_models,
+            effort=req.effort,
+            auto_switch=req.auto_switch,
+        )
 
     # ---------------- 跨场 AI 智能整理分析 ----------------
 

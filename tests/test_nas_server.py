@@ -1851,6 +1851,161 @@ def test_settings_models_and_test_insights_llm_endpoints(tmp_path: Path, monkeyp
         runner.shutdown()
 
 
+def test_llm_test_endpoints_use_drafts_without_persisting_settings(tmp_path, monkeypatch):
+    """拉取模型/测试模型链只用必要草稿，不得整表保存或触发清理。"""
+    runner = _mk_runner(tmp_path)
+    try:
+        runner.update_settings({
+            "llm_endpoint": "https://saved.example/v1/chat/completions",
+            "llm_api_key": "sk-saved-secret-0001",
+            "llm_model": "saved-model",
+            "insights_model": "saved-insights",
+            "insights_fallback_models": ["saved-fb"],
+            "retention_days": 30,
+        })
+        settings_path = runner.settings_path
+        before = settings_path.read_bytes()
+
+        update_calls = []
+        real_update = runner.update_settings
+
+        def guarded_update(patch):
+            update_calls.append(patch)
+            return real_update(patch)
+
+        monkeypatch.setattr(runner, "update_settings", guarded_update)
+
+        calls = {"test_llm": [], "models": [], "insights": []}
+
+        def fake_test_llm(**kw):
+            calls["test_llm"].append(kw)
+            return {"ok": True, "seconds": 0.01,
+                    "model": kw.get("model") or "saved-model", "reply": "OK"}
+
+        def fake_models(**kw):
+            calls["models"].append(kw)
+            return {"ok": True, "models": ["draft-model"], "count": 1, "seconds": 0.01}
+
+        def fake_insights(**kw):
+            calls["insights"].append(kw)
+            return {"ok": True, "healthy_model": "draft-insights", "auto_switch": True,
+                    "fallback_count": 0,
+                    "results": [{"model": "draft-insights", "role": "主模型",
+                                 "ok": True, "seconds": 0.01}]}
+
+        monkeypatch.setattr(runner, "test_llm", fake_test_llm)
+        monkeypatch.setattr(runner, "list_llm_models", fake_models)
+        monkeypatch.setattr(runner, "test_insights_llm", fake_insights)
+
+        app = create_app(runner=runner)
+        with TestClient(app) as client:
+            # 旧的无 body 调用仍然兼容：读取已保存配置
+            assert client.post("/api/settings/test-llm").status_code == 200
+            assert calls["test_llm"][-1] == {}
+
+            draft_endpoint = "https://draft.example/v1/chat/completions"
+            assert client.post("/api/settings/test-llm", json={
+                "endpoint": draft_endpoint,
+                "model": "draft-model",
+                "effort": "high",
+            }).status_code == 200
+            assert client.post("/api/settings/models", json={
+                "endpoint": draft_endpoint,
+            }).status_code == 200
+            assert client.post("/api/settings/test-insights-llm", json={
+                "endpoint": draft_endpoint,
+                "model": "draft-insights",
+                "fallback_models": "",
+                "effort": "low",
+                "auto_switch": True,
+            }).status_code == 200
+
+        assert calls["test_llm"][-1]["endpoint"] == draft_endpoint
+        assert calls["test_llm"][-1]["model"] == "draft-model"
+        assert calls["models"][-1]["endpoint"] == draft_endpoint
+        assert calls["insights"][-1]["endpoint"] == draft_endpoint
+        assert calls["insights"][-1]["model"] == "draft-insights"
+        assert calls["insights"][-1]["fallback_models"] == ""
+        assert calls["insights"][-1]["auto_switch"] is True
+
+        # 没有任何 PUT/update_settings，settings.json 字节完全不变
+        assert update_calls == []
+        assert settings_path.read_bytes() == before
+    finally:
+        runner.shutdown()
+
+
+def test_masked_key_and_auto_switch_without_fallback(tmp_path, monkeypatch):
+    """掩码 Key 回落已保存值；自动切换开但无备用时只探测主模型，不硬加模型。"""
+    runner = _mk_runner(tmp_path)
+    try:
+        runner.update_settings({
+            "llm_endpoint": "https://saved.example/v1/chat/completions",
+            "llm_api_key": "sk-saved-secret-0001",
+            "llm_model": "saved-model",
+            "insights_model": "primary-model",
+            "insights_fallback_models": [],
+            "insights_auto_switch": True,
+        })
+        calls = []
+
+        def fake_call(**kw):
+            calls.append(kw)
+            return "OK"
+
+        monkeypatch.setattr(postprocess, "_call", fake_call)
+
+        # 掩码不是凭据：回落到已保存 Key
+        r = runner.test_llm(api_key="sk-s****0001", model="draft-model")
+        assert r["ok"] is True
+        assert calls[-1]["api_key"] == "sk-saved-secret-0001"
+        assert calls[-1]["model"] == "draft-model"
+
+        # 自动切换开启但没有备用：候选链只有主模型
+        calls.clear()
+        r2 = runner.test_insights_llm(auto_switch=True, fallback_models=[])
+        assert [c["model"] for c in calls] == ["primary-model"]
+        assert r2["fallback_count"] == 0
+        assert r2["auto_switch"] is True
+
+        # 自动切换关闭时，即使配置了备用也不探测
+        calls.clear()
+        r3 = runner.test_insights_llm(auto_switch=False, fallback_models=["fb1"])
+        assert [c["model"] for c in calls] == ["primary-model"]
+        assert r3["fallback_count"] == 1
+        assert r3["auto_switch"] is False
+    finally:
+        runner.shutdown()
+
+
+def test_insights_ui_draft_buttons_and_partial_feedback(tmp_path: Path):
+    """测试按钮不整表保存；无备用如实显示；partial/cancelled 刷新后仍可见。"""
+    runner = _mk_runner(tmp_path)
+    try:
+        app = create_app(runner=runner)
+        with TestClient(app) as client:
+            html = client.get("/").text
+
+        # 三个测试按钮不再调用整表保存（saveSettings 会顺带刷新/触发清理链路）
+        assert "await saveSettings(true)" not in html
+        assert "function llmDraft()" in html
+        assert "function insightsLlmDraft()" in html
+        # 测试请求只提交必要草稿
+        assert "'/api/settings/test-llm'" in html
+        assert "'/api/settings/models'" in html
+        assert "'/api/settings/test-insights-llm'" in html
+        # 自动切换开但无备用必须明确显示，而不是只显示“开启”
+        assert "自动切换：开启（无备用）" in html
+        # partial / cancelled 刷新后仍渲染警告，不能伪装成“已完成”
+        assert "'partial'" in html
+        assert "'cancelled'" in html
+        assert "部分完成" in html
+        assert "已停止（部分结果已保存）" in html
+        assert "未配置备用模型" in html
+    finally:
+        runner.shutdown()
+
+
 def test_insights_api_routes_contract(tmp_path: Path, monkeypatch):
     """覆盖 /api/insights/* 全部路由、状态码映射与人工裁决 CRUD。"""
     import io as _io

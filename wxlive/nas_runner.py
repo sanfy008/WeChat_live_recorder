@@ -325,6 +325,23 @@ def _attach_digest_quality(runner, job_id: str, doc: dict, json_p: Path,
         return {}
 
 
+def _resolve_draft_api_key(draft: str | None, saved: str) -> str:
+    """测试类请求的 API Key 解析：空值或掩码一律回落到已保存的真实 Key。
+
+    前端 Key 输入框永远是空的（只把掩码放在 placeholder 里），旧调用方也可能
+    直接把 `sk-a****bcd` 这样的掩码回传。这两种情况都不能当作新 Key 使用：
+    - 空串 → 用户没改 Key，用已保存的；
+    - 含 `****` → 掩码不是凭据，用已保存的；
+    - 其余非空值 → 本次测试用的草稿 Key（**不落盘**）。
+    """
+    if draft is None:
+        return saved
+    value = str(draft).strip()
+    if not value or "****" in value:
+        return saved
+    return value
+
+
 def _normalize_fallback_models(raw: Any) -> list[str]:
     """把备用模型列表（list 或逗号/换行分隔字符串）规范为去重字符串列表。"""
     if raw is None:
@@ -698,12 +715,29 @@ class NasJobRunner:
             self._start_cleanup_loop()
         return self.get_settings()
 
-    def test_llm(self) -> dict[str, Any]:
+    def test_llm(
+        self,
+        *,
+        endpoint: str | None = None,
+        api_key: str | None = None,
+        model: str | None = None,
+        effort: str | None = None,
+    ) -> dict[str, Any]:
+        """测试文本模型连通性。
+
+        所有参数都是**可选草稿**：传入时只用于本次探测，不写回 settings.json。
+        不传任何参数时行为与旧接口完全一致（读取已保存配置），保证旧调用兼容。
+        """
         with self._lock:
-            endpoint = self._settings.llm_endpoint.strip()
-            api_key = self._settings.llm_api_key.strip()
-            model = self._settings.llm_model.strip() or DEFAULT_TEXT_MODEL
-            effort = self._settings.llm_reasoning_effort
+            endpoint = (endpoint if endpoint is not None
+                        else self._settings.llm_endpoint).strip()
+            api_key = _resolve_draft_api_key(api_key, self._settings.llm_api_key.strip())
+            model = (model or "").strip() or self._settings.llm_model.strip() or DEFAULT_TEXT_MODEL
+            effort = effort or self._settings.llm_reasoning_effort
+        try:
+            effort = validate_reasoning_effort(str(effort))
+        except ValueError:
+            effort = DEFAULT_REASONING_EFFORT
         if not endpoint:
             return {"ok": False, "error": "未配置 LLM Endpoint"}
         t0 = time.monotonic()
@@ -746,13 +780,23 @@ class NasJobRunner:
                 "auto_run": bool(s.insights_auto_run),
             }
 
-    def list_llm_models(self) -> dict[str, Any]:
-        """从已配置的 OpenAI 兼容网关拉取可用模型列表（`/v1/models`）。"""
+    def list_llm_models(
+        self,
+        *,
+        endpoint: str | None = None,
+        api_key: str | None = None,
+    ) -> dict[str, Any]:
+        """从已配置的 OpenAI 兼容网关拉取可用模型列表（`/v1/models`）。
+
+        `endpoint` / `api_key` 是可选的**探测草稿**，不会写回配置；不传时沿用
+        已保存配置，保持旧调用兼容。
+        """
         import urllib.request
 
         with self._lock:
-            endpoint = self._settings.llm_endpoint.strip()
-            api_key = self._settings.llm_api_key.strip()
+            endpoint = (endpoint if endpoint is not None
+                        else self._settings.llm_endpoint).strip()
+            api_key = _resolve_draft_api_key(api_key, self._settings.llm_api_key.strip())
         if not endpoint:
             return {"ok": False, "models": [], "error": "未配置 LLM Endpoint"}
         base = endpoint.rstrip("/")
@@ -796,13 +840,55 @@ class NasJobRunner:
                 "error": str(e)[:200],
             }
 
-    def test_insights_llm(self) -> dict[str, Any]:
-        """逐个探测跨场分析模型链（主模型 + 备用模型），返回可用状态与首选健康模型。"""
+    def test_insights_llm(
+        self,
+        *,
+        endpoint: str | None = None,
+        api_key: str | None = None,
+        model: str | None = None,
+        fallback_models: list[str] | str | None = None,
+        effort: str | None = None,
+        auto_switch: bool | None = None,
+    ) -> dict[str, Any]:
+        """逐个探测跨场分析模型链（主模型 + 备用模型），返回可用状态与首选健康模型。
+
+        参数均为可选**探测草稿**：只影响本次探测，不写回 settings.json。
+        不传参数时读取已保存配置，保持旧调用兼容。
+
+        **自动切换开启但没有备用模型时，只探测主模型** —— 不会凭空补一个
+        备用模型；返回值用 `fallback_count=0` 让页面如实显示“无备用”。
+        """
         cfg = self.get_insights_llm_config()
+        if endpoint is not None:
+            cfg["endpoint"] = str(endpoint).strip()
+        if api_key is not None:
+            cfg["api_key"] = _resolve_draft_api_key(api_key, cfg.get("api_key", ""))
+        if model is not None and str(model).strip():
+            cfg["model"] = str(model).strip()
+        if fallback_models is not None:
+            cfg["fallback_models"] = _normalize_fallback_models(fallback_models)
+        if effort is not None:
+            try:
+                cfg["effort"] = validate_reasoning_effort(str(effort))
+            except ValueError:
+                pass
+        if auto_switch is not None:
+            cfg["auto_switch"] = bool(auto_switch)
+
         endpoint = cfg["endpoint"]
         if not endpoint:
-            return {"ok": False, "error": "未配置 LLM Endpoint", "results": []}
-        candidates = [cfg["model"]] + (cfg["fallback_models"] if cfg["auto_switch"] else [])
+            return {
+                "ok": False,
+                "error": "未配置 LLM Endpoint",
+                "results": [],
+                "auto_switch": bool(cfg.get("auto_switch")),
+                "fallback_count": 0,
+            }
+        primary = cfg["model"]
+        fallbacks = [
+            m for m in cfg.get("fallback_models") or [] if m and m != primary
+        ]
+        candidates = [primary] + (fallbacks if cfg.get("auto_switch") else [])
         results: list[dict[str, Any]] = []
         healthy_model = ""
         for idx, mdl in enumerate(candidates):
@@ -838,7 +924,8 @@ class NasJobRunner:
         return {
             "ok": bool(healthy_model),
             "healthy_model": healthy_model,
-            "auto_switch": cfg["auto_switch"],
+            "auto_switch": bool(cfg.get("auto_switch")),
+            "fallback_count": len(fallbacks),
             "results": results,
         }
 
