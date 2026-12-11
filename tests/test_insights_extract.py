@@ -313,8 +313,9 @@ def test_extract_chunk_raw_fast_failover_and_cancel(monkeypatch):
     res = extract.extract_chunk_raw("prompt", cfg)
     assert res.model_used == "m2"
     assert len(res.rows) == 1
-    assert seen[0] == {"model": "m1", "delays": (), "timeout": extract.SWITCH_TIMEOUT_SECONDS}
-    assert seen[1] == {"model": "m2", "delays": (3.0, 8.0), "timeout": 180}
+    # 流式下 timeout 是「多久没收到字节」的判死线，两个候选都按 STALL 收紧
+    assert seen[0] == {"model": "m1", "delays": (), "timeout": extract.postprocess.STREAM_STALL_SECONDS}
+    assert seen[1] == {"model": "m2", "delays": (3.0, 8.0), "timeout": extract.postprocess.STREAM_STALL_SECONDS}
 
     # 若在主模型失败后触发 cancel_event，应立即中断而不继续调备用模型
     seen.clear()
@@ -359,6 +360,35 @@ def _ok_response(content: str) -> dict:
     }
 
 
+class _FakeResp:
+    """假的 urlopen 响应：既能当整段 JSON 读，也能按 SSE 逐行迭代。
+
+    `content_type` 决定走哪条路：`application/json` 触发流式请求的降级分支，
+    `text/event-stream` 走真正的 SSE 解析。
+    """
+
+    def __init__(self, payload: dict | list[str], content_type: str = "application/json"):
+        self._payload = payload
+        self.headers = {"Content-Type": content_type}
+
+    def read(self) -> bytes:
+        return json.dumps(self._payload, ensure_ascii=False).encode("utf-8")
+
+    def __iter__(self):
+        for line in self._payload:  # type: ignore[union-attr]
+            yield line.encode("utf-8")
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+def _sse(lines: list[str]) -> _FakeResp:
+    return _FakeResp(lines, content_type="text/event-stream")
+
+
 def _install_urlopen(monkeypatch, responses: list):
     """按调用顺序返回响应或抛出真实传输异常；记录每次请求的模型与超时。"""
     calls: list[dict] = []
@@ -370,7 +400,7 @@ def _install_urlopen(monkeypatch, responses: list):
         item = queue.pop(0)
         if isinstance(item, BaseException):
             raise item
-        return io.BytesIO(json.dumps(item, ensure_ascii=False).encode("utf-8"))
+        return item if hasattr(item, "headers") else _FakeResp(item)
 
     monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
     return calls
@@ -392,10 +422,10 @@ def test_http_400_model_not_found_switches_to_fallback(monkeypatch):
     assert res.model_used == "m2"
     assert res.parse_error == ""
     assert len(res.rows) == 1
-    # 主模型一次（有备用时零重试快切），备用模型一次；超时按 75/180 收紧。
+    # 主模型一次（有备用时零重试快切），备用模型一次；超时按流式判死线收紧。
     assert calls == [
-        {"model": "m1", "timeout": extract.SWITCH_TIMEOUT_SECONDS},
-        {"model": "m2", "timeout": 180},
+        {"model": "m1", "timeout": extract.postprocess.STREAM_STALL_SECONDS},
+        {"model": "m2", "timeout": extract.postprocess.STREAM_STALL_SECONDS},
     ]
     assert res.switched_from and res.switched_from[0].startswith("m1(")
 
@@ -418,10 +448,105 @@ def test_http_400_without_exact_model_not_found_does_not_switch(monkeypatch, bod
 
     res = extract.extract_chunk_raw("prompt", cfg)
 
-    assert calls == [{"model": "m1", "timeout": extract.SWITCH_TIMEOUT_SECONDS}]
+    assert calls == [{"model": "m1", "timeout": extract.postprocess.STREAM_STALL_SECONDS}]
     assert res.model_used == "m1"
     assert res.rows == []
     # 错误文本只保留状态码，响应体（含密钥/正文）绝不回显。
     assert res.parse_error == "llm_error:HTTPError:HTTP 400"
     for token in ("SECRET", "bad params", "invalid_request_error", "model_not_found"):
         assert token not in res.parse_error
+
+
+# ---------- 流式抽取：思考与正文分开，正文为空必须报错 ----------
+#
+# 回归背景（2026-12-11 实测同一块 2438 字，group/deepseek）：
+#   8000  → 思考 15987 字、正文 0 字、无 finish；
+#   16000 → 思考 34574 字、正文 2462 字、finish=length；
+#   24000 → 思考 22407 字、正文 9116 字、finish=stop、25 条。
+# 非流式请求要等整段生成完才返回，思考一长就撞 180s 读超时，
+# 重试三次 = 9 分钟/块，日志里全是 `TimeoutError: The read operation timed out`。
+# 所以：走 SSE（首包 0.9s、最大间隔 0.4s），只累积 delta.content；
+# 正文为空时显式报 llm_empty_content，不能当成「抽到 0 条」。
+
+
+def _sse_line(*, content: str | None = None, reasoning: str | None = None,
+              finish: str | None = None, usage: dict | None = None) -> str:
+    delta = {}
+    if content:
+        delta["content"] = content
+    if reasoning:
+        delta["reasoning"] = reasoning
+    choice = {"delta": delta}
+    if finish:
+        choice["finish_reason"] = finish
+    payload = {"choices": [choice]}
+    if usage:
+        payload["usage"] = usage
+    return "data: " + json.dumps(payload, ensure_ascii=False) + "\n"
+
+
+def test_streaming_extracts_content_and_discards_reasoning(monkeypatch):
+    monkeypatch.setattr(extract.postprocess.time, "sleep", lambda *_: None)
+    captured: list[dict] = []
+
+    def fake_urlopen(req, timeout=None):
+        captured.append(json.loads(req.data.decode()))
+        return _sse([
+            _sse_line(reasoning="我们先看这段直播讲了什么"),
+            _sse_line(reasoning="华实今年的重点班均分"),
+            _sse_line(content='[{"kind":"school","entity":"华实",'),
+            _sse_line(content='"claim":"重点班均分721分"}]'),
+            _sse_line(finish="stop", usage={"completion_tokens": 12}),
+            "data: [DONE]\n",
+        ])
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    cfg = extract.LlmConfig("http://fake", "k", "m1", timeout=180)
+
+    res = extract.extract_chunk_raw("prompt", cfg)
+
+    assert captured[0]["stream"] is True
+    assert res.parse_error == ""
+    assert [r["claim"] for r in res.rows] == ["重点班均分721分"]
+    assert res.usage == {"completion_tokens": 12}
+    assert res.retries == 0
+
+
+def test_streaming_empty_content_is_explicit_error(monkeypatch):
+    """只有思考、没有正文：必须报 llm_empty_content，而不是返回空 rows。"""
+    monkeypatch.setattr(extract.postprocess.time, "sleep", lambda *_: None)
+    only_reasoning = [
+        _sse_line(reasoning="思考" * 500),
+        _sse_line(finish="stop"),
+        "data: [DONE]\n",
+    ]
+    calls = {"n": 0}
+
+    def fake_urlopen(req, timeout=None):
+        calls["n"] += 1
+        return _sse(only_reasoning)
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    cfg = extract.LlmConfig("http://fake", "k", "m1", timeout=180)
+
+    res = extract.extract_chunk_raw("prompt", cfg)
+
+    assert res.rows == []
+    assert res.parse_error.startswith("llm_empty_content")
+    assert "reasoning_chars=1000" in res.parse_error
+    # 单候选按 (3.0, 8.0) 退避重试，共 3 次尝试
+    assert calls["n"] == 3
+
+
+def test_streaming_falls_back_when_gateway_ignores_stream(monkeypatch):
+    """网关忽略 stream 参数（返回 application/json）时按整段解析，不能因此失败。"""
+    calls = _install_urlopen(monkeypatch, [
+        _ok_response('[{"kind":"school","entity":"华实","claim":"c9"}]'),
+    ])
+    cfg = extract.LlmConfig("http://fake", "k", "m1", timeout=180)
+
+    res = extract.extract_chunk_raw("prompt", cfg)
+
+    assert len(calls) == 1
+    assert res.parse_error == ""
+    assert [r["claim"] for r in res.rows] == ["c9"]

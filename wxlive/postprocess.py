@@ -103,6 +103,95 @@ def _call(model: str, prompt: str, endpoint: str, api_key: str,
     return (choice["message"].get("content") or "").strip()
 
 
+# 流式读取的两个上限（秒）。2026-12-11 实测 group/deepseek 单块思考就要
+# 8k~14k token：非流式请求必须等整段生成完才返回，于是 180s 读超时必然触发，
+# 重试三次就是 9 分钟，日志里清一色 `TimeoutError: The read operation timed out`。
+# 改成 SSE 后首包 0.9s、最大间隔 0.4s，思考多久都不会假死。
+# STALL 判据：多久没收到任何字节就算连接已死（而不是模型在想）。
+STREAM_STALL_SECONDS = 60
+STREAM_TOTAL_SECONDS = 900
+
+
+def _call_stream(model: str, messages: list[dict], endpoint: str, api_key: str,
+                 max_tokens: int, timeout: int,
+                 reasoning_effort: str | None,
+                 out_meta: dict | None = None) -> str:
+    """流式调用网关，只累积 `delta.content`，思考（`delta.reasoning`）丢弃。
+
+    为什么必须流式（2026-12-11 实测，同一块 2438 字）：
+      - 非流式：成功块 138~195s，失败块固定 180s 读超时 × 3 次 = 9 分钟；
+      - 流式：首包 0.9s、最大间隔 0.4s，思考 15987 字也照常返回，不会被判超时。
+
+    网关若不支持流式（Content-Type 不是 event-stream），自动退回整段读取，
+    行为与非流式一致，不会因为开流式而失败。
+    """
+    payload = {
+        "model": model,
+        "messages": messages,
+        "max_tokens": max_tokens,
+        "stream": True,
+    }
+    if reasoning_effort:
+        payload["reasoning_effort"] = reasoning_effort
+    req = urllib.request.Request(
+        endpoint, data=json.dumps(payload).encode(),
+        headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"})
+
+    started = time.monotonic()
+    parts: list[str] = []
+    reasoning_chars = 0
+    finish_reason = None
+    usage = None
+    streamed = False
+
+    with urllib.request.urlopen(req, timeout=timeout) as r:  # noqa: S310
+        ctype = (r.headers.get("Content-Type") or "").lower()
+        if "event-stream" not in ctype:
+            # 网关忽略了 stream 参数：按整段 JSON 解析（同非流式）。
+            d = json.loads(r.read().decode())
+            choice = d["choices"][0]
+            if out_meta is not None:
+                out_meta["finish_reason"] = choice.get("finish_reason")
+                out_meta["usage"] = d.get("usage")
+                out_meta["streamed"] = False
+                out_meta["reasoning_chars"] = 0
+            return (choice["message"].get("content") or "").strip()
+
+        streamed = True
+        for raw in r:
+            if time.monotonic() - started > STREAM_TOTAL_SECONDS:
+                finish_reason = finish_reason or "timeout_budget"
+                break
+            if not raw.startswith(b"data:"):
+                continue
+            body = raw[5:].strip()
+            if body == b"[DONE]":
+                break
+            try:
+                j = json.loads(body)
+            except json.JSONDecodeError:
+                continue
+            if j.get("usage"):
+                usage = j["usage"]
+            choice = (j.get("choices") or [{}])[0]
+            delta = choice.get("delta") or {}
+            piece = delta.get("content")
+            if piece:
+                parts.append(piece)
+            think = delta.get("reasoning")
+            if think:
+                reasoning_chars += len(think)
+            if choice.get("finish_reason"):
+                finish_reason = choice["finish_reason"]
+
+    if out_meta is not None:
+        out_meta["finish_reason"] = finish_reason
+        out_meta["usage"] = usage
+        out_meta["streamed"] = streamed
+        out_meta["reasoning_chars"] = reasoning_chars
+    return "".join(parts).strip()
+
+
 def _merge_continuation(prev: str, piece: str) -> str:
     """拼接续写片段，去掉与上一段结尾重复的前缀（模型偶尔会回吐几字）。"""
     if not prev or not piece:
@@ -116,25 +205,36 @@ def _merge_continuation(prev: str, piece: str) -> str:
 def _complete_multi(messages: list[dict], *, model: str, endpoint: str,
                     api_key: str, max_tokens: int, timeout: int,
                     reasoning_effort: str,
-                    max_continuations: int = 3) -> tuple[str, dict]:
-    """调用网关；finish_reason=="length" 时自动多轮续写并拼接。
+                    max_continuations: int = 3,
+                    stream: bool = False) -> tuple[str, dict]:
+    """调用网关；finish_reason==\"length\" 时自动多轮续写并拼接。
 
+    `stream=True` 时走 SSE（`_call_stream`），否则维持整段读取。
     返回 (text, meta)。meta 字段：finish_reason（最后一轮）、
-    continuations（续写次数）、truncated（续写用尽后仍被截断）、usage。
+    continuations（续写次数）、truncated（续写用尽后仍被截断）、usage、
+    streamed、reasoning_chars、empty（正文为空——思考吃光预算的典型表现）。
     """
     convo = list(messages)
     text = ""
     cont = 0
     meta: dict = {"finish_reason": None, "continuations": 0,
-                  "truncated": False, "usage": None}
+                  "truncated": False, "usage": None, "empty": False}
     while True:
         call_meta: dict = {}
-        piece = _call(model, convo[0]["content"], endpoint, api_key,
-                      max_tokens=max_tokens, timeout=timeout,
-                      reasoning_effort=reasoning_effort,
-                      messages=convo, out_meta=call_meta)
+        if stream:
+            piece = _call_stream(model, convo, endpoint, api_key,
+                                 max_tokens=max_tokens, timeout=timeout,
+                                 reasoning_effort=reasoning_effort,
+                                 out_meta=call_meta)
+        else:
+            piece = _call(model, convo[0]["content"], endpoint, api_key,
+                          max_tokens=max_tokens, timeout=timeout,
+                          reasoning_effort=reasoning_effort,
+                          messages=convo, out_meta=call_meta)
         text = _merge_continuation(text, piece)
         meta["finish_reason"] = call_meta.get("finish_reason")
+        meta["streamed"] = call_meta.get("streamed", False)
+        meta["reasoning_chars"] = call_meta.get("reasoning_chars", 0)
         if call_meta.get("usage") is not None:
             meta["usage"] = call_meta["usage"]
         if meta["finish_reason"] != "length":
@@ -148,6 +248,7 @@ def _complete_multi(messages: list[dict], *, model: str, endpoint: str,
             {"role": "assistant", "content": text},
             {"role": "user", "content": CONTINUE_PROMPT},
         ]
+    meta["empty"] = not text.strip()
     return text, meta
 
 
@@ -419,6 +520,7 @@ def _complete_multi_with_retry(
     max_continuations: int,
     retry_delays: tuple[float, ...],
     label: str = "摘要",
+    stream: bool = False,
 ) -> tuple[str, dict, int]:
     """带退避重试的多轮补全。用于抵御长文分块摘要/终稿时的偶发 read timeout/502。
 
@@ -451,7 +553,18 @@ def _complete_multi_with_retry(
                 timeout=timeout,
                 reasoning_effort=reasoning_effort,
                 max_continuations=max_continuations,
+                stream=stream,
             )
+            if meta.get("empty"):
+                # 正文为空但请求成功：思考把 max_tokens 吃光（2026-12-11 实测
+                # 8000 预算下思考 15987 字、正文 0 字）。这属于「请求成功但没拿到东西」，
+                # 不能当成功返回，否则会变成一条静默的空结果。
+                last_exc = RuntimeError(
+                    f"empty_content(reasoning_chars={meta.get('reasoning_chars', 0)},"
+                    f"finish={meta.get('finish_reason')})")
+                if attempt < len(retry_delays):
+                    continue
+                return text, meta, retries
             if attempt:
                 print(f"[post] {label} 重试第 {attempt} 次恢复")
             return text, meta, retries

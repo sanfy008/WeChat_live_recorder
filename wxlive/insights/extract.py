@@ -24,10 +24,13 @@ FULL_PROMPT_VERSION = "insights-full-v1"
 # 处理时长有关，不是内容问题。压小后单请求更短，失败率明显下降。
 CHUNK_CHARS = 2500
 MAX_ROWS_PER_CHUNK = 20
-# 网关把 reasoning_tokens 计入 max_tokens。实测 2026-12-10 同块对比：
-# 3000 时 DeepSeek-V4.1-Flash 思考耗尽正文报 502，Gemini 仅出 3~4 条即 finish=length；
-# 放宽到 8000 后 Gemini 在 22~23s 内 finish=stop 完整输出 23~24 条。
-FULL_MAX_TOKENS = 8000
+# 网关把 reasoning_tokens 计入 max_tokens。2026-12-11 同块（2438 字）流式实测：
+#   8000  → 思考 15987 字、正文 0 字、无 finish（预算被思考吃光）
+#   16000 → 思考 34574 字、正文 2462 字、finish=length（仍然截断）
+#   24000 → 思考 22407 字、正文 9116 字、finish=stop、25 条断言、16825 tokens
+# 所以 8000/16000 下「抽不到东西」不是网关不稳，是正文没预算。
+# 同一块换 auto/gemini-4-hydrogen：23.1s、无思考、23 条、正文 8227 字。
+FULL_MAX_TOKENS = 24000
 # 存在备用模型时，单次尝试的超时上限（秒）。避免主模型卡死时等满 180s×2=6 分钟才切换。
 SWITCH_TIMEOUT_SECONDS = 75
 
@@ -317,9 +320,12 @@ def extract_chunk_raw(
             break
         out = ChunkResult(model_used=model_name, switched_from=list(switched_from))
         has_next = idx + 1 < len(candidates)
-        # 有备用模型时零重试直接秒切、并收紧单次超时，避免单块卡死数分钟；最后一个候选才完整退避
+        # 有备用模型时零重试直接秒切；最后一个候选才完整退避。
         delays: tuple[float, ...] = () if has_next else (3.0, 8.0)
-        call_timeout = min(cfg.timeout, SWITCH_TIMEOUT_SECONDS) if has_next else cfg.timeout
+        # 流式下 timeout 是「多久没收到任何字节」的判死线，不再是整段生成的预算。
+        # 实测思考 15987 字仍持续有包、最大间隔 0.4s，所以 60s 足够判死，
+        # 也不会像非流式那样把「慢但正常」的块误判成超时（那是 9 分钟/块的来源）。
+        call_timeout = min(cfg.timeout, postprocess.STREAM_STALL_SECONDS)
         try:
             text, meta, retries = postprocess._complete_multi_with_retry(
                 messages,
@@ -332,6 +338,7 @@ def extract_chunk_raw(
                 max_continuations=1,
                 retry_delays=delays,
                 label=f"{label}[{model_name}]",
+                stream=True,
             )
         except Exception as exc:  # noqa: BLE001 - 网络/限流失败要带出去，不能吞
             # 主模型 HTTP 400 + 结构化 error.code=model_not_found 才切换；
@@ -349,6 +356,17 @@ def extract_chunk_raw(
         out.retries = retries
         out.truncated = bool(meta.get("truncated"))
         out.usage = meta.get("usage")
+        if meta.get("empty"):
+            # 正文为空：思考把预算吃光（实测 8000 预算 → 思考 15987 字、正文 0 字）。
+            # 这不是「抽取到 0 条」，必须显式报错，否则会静默变成空结果。
+            out.parse_error = (
+                f"llm_empty_content(reasoning_chars={meta.get('reasoning_chars', 0)},"
+                f"finish={meta.get('finish_reason')})")
+            last_out = out
+            if has_next:
+                switched_from.append(f"{model_name}({out.parse_error[:60]})")
+                continue
+            return out
         out.rows, out.parse_error = _parse_array(text)
         if not out.parse_error:
             return out
