@@ -488,13 +488,20 @@ def extract_session_full(
         chunk_text_str = chunk["text"]
 
         if data_dir is not None and not force:
+            # no_fetch（秒级重算）**不按模型名卡缓存**：它的语义是「用已落盘的分块
+            # 重新校验并重渲染」，不该因为模型名变了就当成没抽过。
+            # 实测 2026-12-11：库里 211 个块分属 5 个模型名（auto/gemini-4-hydrogen、
+            # asari/deepseek-v4.1-flash-1017、google/gemini-4-hydrogen …），
+            # 按名匹配时整库都命中不了，49 场里有 40 多场被标成
+            # recompute_incomplete + preserved_previous（98 条噪音），
+            # 而实际数据一直都在。
             cached = store.read_chunk_cache(
                 data_dir,
                 sd.session,
                 chunk_sha,
-                model=cfg.model,
+                model="" if no_fetch else cfg.model,
                 prompt_version=FULL_PROMPT_VERSION,
-                allowed_models=allowed if not no_fetch else (allowed or None),
+                allowed_models=None if no_fetch else allowed,
             )
             if cached is not None:
                 res.cached_chunks += 1

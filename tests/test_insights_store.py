@@ -273,3 +273,31 @@ def test_overrides_snapshots_and_named_markdown(tmp_path):
     md_out = store.write_named_markdown(tmp_path, "schools/华实.md", "# 华实\n")
     assert md_out == (store.root(tmp_path) / "schools" / "华实.md").resolve()
     assert md_out.read_text(encoding="utf-8") == "# 华实\n"
+
+
+def test_no_fetch_reuses_cache_written_under_another_model(tmp_path):
+    """秒级重算（no_fetch）不该因为模型名不同就当成「没抽过」。
+
+    实测 2026-12-11：库里 211 个块分属 5 个模型名，按名匹配时整库命中不了，
+    49 场里 40 多场被标成 recompute_incomplete + preserved_previous。
+    """
+    from wxlive.insights import extract, schema
+
+    payload = {
+        "session": "s1", "chunk_idx": 0, "chunk_sha": "abc",
+        "model": "asari/deepseek-v4.1-flash-1017", "prompt_version": extract.FULL_PROMPT_VERSION,
+        "truncated": False, "parse_error": "", "rows": [{"claim": "c1"}],
+    }
+    store.write_chunk_cache(tmp_path, "s1", "abc", payload)
+
+    # 严格模式：模型不匹配 → 不命中
+    assert store.read_chunk_cache(
+        tmp_path, "s1", "abc", model="group/deepseek",
+        prompt_version=extract.FULL_PROMPT_VERSION,
+    ) is None
+    # no_fetch：model="" 且 allowed_models=None → 命中
+    got = store.read_chunk_cache(
+        tmp_path, "s1", "abc", model="",
+        prompt_version=extract.FULL_PROMPT_VERSION, allowed_models=None,
+    )
+    assert got is not None and got["model"].startswith("asari/")
