@@ -646,6 +646,10 @@ class EntityResolver:
     def __init__(self, entities: list[Entity]) -> None:
         self.entities: list[Entity] = list(entities)
         self._by_key: dict[str, Entity] = {e.key: e for e in self.entities}
+        # 目录快照：resolve(allow_dynamic=True) 会把长尾名注册进 _by_key，
+        # 之后就无法区分「目录里本来就有」和「抽取时临时挂上的」。
+        # 实体复核需要这个区分，所以在构造时留一份。
+        self._curated_keys: frozenset[str] = frozenset(self._by_key)
         # 优先按「别名长度降序」匹配，确保「黄埔华实」优先于「华实」、「白云省实」优先于「省实」
         self._school_aliases: list[tuple[str, Entity]] = []
         self._topic_aliases: list[tuple[str, Entity]] = []
@@ -659,6 +663,10 @@ class EntityResolver:
 
     def get(self, key: str) -> Entity | None:
         return self._by_key.get(key)
+
+    def curated_keys(self) -> frozenset[str]:
+        """构造时就在目录里的实体名（不含抽取过程中动态挂上的长尾名）。"""
+        return self._curated_keys
 
     def schools(self) -> list[Entity]:
         return [e for e in self.entities if e.kind == "school"]

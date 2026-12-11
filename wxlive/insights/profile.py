@@ -565,12 +565,16 @@ def suspect_entities(
             continue
         n = len(rows)
         name = str(ent.key or "")
-        in_catalog = resolver.get(name) is not None
+        curated = (
+            resolver.curated_keys() if hasattr(resolver, "curated_keys")
+            else frozenset()
+        )
+        in_catalog = name in curated
         reasons: list[str] = []
         if n <= 1 and not in_catalog:
-            reasons.append("目录外且仅 1 条")
+            reasons.append("目录外·仅 1 条（可能需补目录）")
         if len(name) <= 2 and not in_catalog:
-            reasons.append("过短且不在目录")
+            reasons.append("过短·目录外")
         if any(t in name for t in ("奥班", "奥")) and not in_catalog:
             reasons.append("疑似班型而非学校")
         if name in ("二本", "一本", "二系", "军中", "军纪"):
