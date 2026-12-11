@@ -91,6 +91,55 @@ def locate(quote: str, source: str) -> tuple[int, int, str] | None:
     return start, end, "normalized"
 
 
+CONTEXT_MAX_CHARS = 1200
+
+
+def _shares_name_core(raw: str, ent: Entity, min_prefix: int = 2) -> bool:
+    """raw 叫法与实体是否共享名字主干（「十六妹」↔「十六中」共享「十六」）。
+
+    没有这道闸，任何在 quote 里出现过的词都能当别名用 —— 实测把
+    「越秀区」当成「十六中」的别名直接放行，等于校验器失效。
+    """
+    raw = (raw or "").strip()
+    if len(raw) < 2:
+        return False
+    for cand in (ent.key, *ent.aliases):
+        cand = (cand or "").strip()
+        if not cand:
+            continue
+        n = 0
+        for a, b in zip(raw, cand):
+            if a != b:
+                break
+            n += 1
+        if n >= min_prefix:
+            return True
+    return False
+
+
+def context_block(source: str, start: int, end: int,
+                  max_chars: int = CONTEXT_MAX_CHARS) -> str:
+    """取 quote 所在的整段原文（以空行为界），用于邻近复核。
+
+    为什么要它（2026-12-11 审计）：数字校验只看 quote，而模型给的 quote
+    经常在句子中间被截断。样本「天河中学23年最高787，普高率不超过70%」
+    的 quote 停在「…示范性高中」，787/70% 在原文下一句里，
+    于是整条断言被判 number_not_in_quote 丢掉 —— 属于判据过窄的误杀。
+    这里只放宽到「同一段落」，仍然是原文子串命中，不引入模型自证。
+    """
+    if not source:
+        return ""
+    lo = source.rfind("\n\n", 0, start)
+    lo = 0 if lo < 0 else lo + 2
+    hi = source.find("\n\n", end)
+    hi = len(source) if hi < 0 else hi
+    if hi - lo > max_chars:
+        pad = max(0, (max_chars - (end - start)) // 2)
+        lo = max(lo, start - pad)
+        hi = min(hi, end + pad)
+    return source[lo:hi]
+
+
 def _resolve_kind(row: dict, attr: str) -> str:
     """归一维度标记；未显式指定且 attr 仅属于 TOPIC_ATTRS 时自动判为 topic。"""
     raw = str(row.get("kind") or "").strip().lower()
@@ -367,6 +416,15 @@ def check_full_row(
                 False, "excluded_alias", fixed, entity_key=ent.key, kind=kind
             )
         if mention is None:
+            # 别名兜底：模型给的 entity_raw 常是直播里的叫法（「十六妹」），
+            # 归一后的标准名（「十六中」）当然不在 quote 里。
+            # 审计实测 59 条 entity_not_in_quote 里 36 条属于这类误杀。
+            # 仍然要求 raw 在原文片段里逐字出现，不是让模型自证。
+            raw_hit = str(row.get("entity_raw") or "").strip()
+            if (raw_hit in fixed) and _shares_name_core(raw_hit, ent):
+                mention = (raw_hit, False)
+                flags.append("raw_alias_in_quote")
+        if mention is None:
             heading = _enclosing_heading(source, start)
             ok_head, head_amb = _is_dedicated_school_heading(heading, ent, fixed, resolver)
             if not ok_head:
@@ -401,6 +459,7 @@ def check_full_row(
             amb_term = ent.ambiguous_hit(raw_name) or raw_name or ent.key
             flags.append(f"ambiguous_alias:{amb_term}")
 
+    context = ""
     for num in row.get("numbers") or []:
         num_s = str(num).strip()
         if not num_s:
@@ -408,6 +467,17 @@ def check_full_row(
         ok_num, num_flag = _check_number_in_quote(
             num_s, fixed, allow_unit_range=allow_unit_range
         )
+        if not ok_num:
+            # quote 被截断时，数字常在紧随其后的同一段里。放宽到整段复核，
+            # 命中就打 number_in_context，仍然算「回原文可查」。
+            if not context:
+                context = context_block(source, start, end)
+            if context:
+                ok_ctx, _ = _check_number_in_quote(
+                    num_s, context, allow_unit_range=allow_unit_range
+                )
+                if ok_ctx:
+                    ok_num, num_flag = True, "number_in_context"
         if not ok_num:
             return CheckResult(
                 False,

@@ -415,3 +415,57 @@ def test_dedicated_school_heading_anchoring_and_multi_school_rejection():
         src, r,
     )
     assert not res_excl.ok and res_excl.reason == "entity_not_in_quote"
+
+
+# ---------- 2026-12-11 审计修正：数字看整段、实体认原始叫法 ----------
+#
+# 背景：3161 条断言里有 480 条（13%）在抽取阶段被丢弃，抽样核实发现
+#   - number_not_in_quote 44 条：quote 在句中截断，数字在紧随的同一段里 → 误杀；
+#   - entity_not_in_quote 65 条：其中 36 条是「十六妹」这类直播叫法，
+#     归一后成了「十六中」，标准名当然不在 quote 里 → 误杀。
+# 放宽后仍然要求原文子串命中，只是把「哪段原文算原文」从 quote 扩到整段。
+
+
+def test_number_in_same_paragraph_is_recovered_by_context():
+    r = _resolver()
+    src = ("- 天河中学 — 老牌公办，无分班考看校内。\n"
+           "- 天河中学23年最高787分，普高率不超过70%。\n")
+    row = _full_row("天河中学", "- 天河中学 — 老牌公办，无分班考看校内。",
+                    claim="天河中学23年最高787分", attr="成绩", numbers=["787"])
+    res = verify.check_full_row(row, src, r)
+    assert res.ok
+    assert "number_in_context" in res.flags
+
+
+def test_number_absent_from_whole_paragraph_is_still_rejected():
+    r = _resolver()
+    src = ("- 天河中学 — 老牌公办，无分班考看校内。\n"
+           "- 天河中学23年最高787分，普高率不超过70%。\n")
+    row = _full_row("天河中学", "- 天河中学 — 老牌公办，无分班考看校内。",
+                    claim="天河中学23年最高999分", attr="成绩", numbers=["999"])
+    res = verify.check_full_row(row, src, r)
+    assert not res.ok
+    assert res.reason == "number_not_in_quote"
+
+
+def test_raw_alias_in_quote_is_accepted():
+    """直播里叫「十六妹」，归一成「十六中」；原文只有叫法，也应算可核验。"""
+    r = _resolver()
+    src = "- 十六妹是越秀优秀学校，属二线梯度，加工能力抵准一线。\n"
+    row = _full_row("十六中", "- 十六妹是越秀优秀学校，属二线梯度",
+                    claim="十六妹是越秀优秀学校，属二线梯度", attr="定位")
+    row["entity_raw"] = "十六妹"
+    res = verify.check_full_row(row, src, r)
+    assert res.ok, res.reason
+    assert "raw_alias_in_quote" in res.flags
+
+
+def test_entity_absent_without_raw_alias_is_still_rejected():
+    r = _resolver()
+    src = "- 越秀区整体生源不错，家长普遍比较配合。\n"
+    row = _full_row("十六中", "- 越秀区整体生源不错，家长普遍比较配合",
+                    claim="越秀区整体生源不错，家长普遍比较配合", attr="定位")
+    row["entity_raw"] = "越秀区"
+    res = verify.check_full_row(row, src, r)
+    assert not res.ok
+    assert res.reason in ("entity_not_in_quote", "unknown_entity")

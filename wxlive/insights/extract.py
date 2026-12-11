@@ -397,10 +397,18 @@ def _merge_usage(dst: dict, src: dict | None) -> None:
             dst[k] = dst.get(k, 0) + v
 
 
-def _attach_anchor(row: dict, session_meta: dict[str, str]) -> dict:
+def _attach_anchor(row: dict, session_meta: dict[str, str],
+                   chunk_idx: int | None = None) -> dict:
+    """盖场次戳；`chunk_idx` 一并落盘，便于按块审计「哪一块抽得少」。
+
+    2026-12-11 审计发现：最终 `all_assertions.jsonl` 里 3161 条断言的 anchor
+    全都没有 chunk 字段，只能按场次统计，无法定位是哪个分块产出偏低。
+    """
     out = dict(row)
     anchor = dict(out.get("anchor") or {})
     anchor["session"] = session_meta["session"]
+    if chunk_idx is not None:
+        anchor["chunk"] = chunk_idx
     if not anchor.get("date"):
         anchor["date"] = session_meta.get("date", "")
     if not anchor.get("channel"):
@@ -495,7 +503,8 @@ def extract_session_full(
                     res.models_used.append(cm)
                 for row in cached.get("rows") or []:
                     if isinstance(row, dict):
-                        res.rows.append(_attach_anchor(row, session_meta))
+                        res.rows.append(
+                            _attach_anchor(row, session_meta, chunk_idx))
                 if on_chunk is not None:
                     on_chunk({
                         "session": sd.session,
@@ -591,7 +600,7 @@ def extract_session_full(
 
         for row in r.rows:
             if isinstance(row, dict):
-                res.rows.append(_attach_anchor(row, session_meta))
+                res.rows.append(_attach_anchor(row, session_meta, chunk_idx))
 
         if on_chunk is not None:
             on_chunk({

@@ -189,6 +189,8 @@ def test_extract_session_full_partial_502_recovery_and_cache(tmp_path, monkeypat
     assert len(res1.rows) == 1
     assert res1.rows[0]["anchor"] == {
         "session": "20261208_200113_粤知升初_stream",
+        # 分块编号必须落盘：否则最终 all_assertions.jsonl 无法按块审计产出
+        "chunk": 0,
         "date": "2026-12-08",
         "channel": "粤知升初",
         "section": "## 学校信息",
