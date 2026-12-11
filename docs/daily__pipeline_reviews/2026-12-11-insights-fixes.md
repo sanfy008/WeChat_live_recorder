@@ -108,3 +108,59 @@
    精确 400 切换）重跑，目标 `failed_chunks=0`。
 3. **配置**：确认 `insights_fallback_models` 是否应恢复（当前空列表 + `auto_switch=true`）。
 4. 待办：insights 消费 `digest_quality`，要点截断时不让该场算「完整」。
+
+---
+
+# 追加（2026-12-11 下午）：所谓「LLM 链接不稳定」其实是 token 预算被思考吃光
+
+King 反馈「当前还是 llm 链接不稳定，停止解析，优化逻辑之后重跑失败的」。
+读 NAS 运行日志 + 容器内实测后，结论与「链接不稳」不同：
+
+## 1. 日志证据
+
+补跑（8 场 / 41 块）从 10:21 跑到 15:04，**25 块失败、清一色同一个错**：
+
+```
+llm_error:TimeoutError:The read operation timed out
+```
+
+每个失败块的间隔是 **9 分 14 秒**（12:26:49 → 12:36:03 → 12:45:16），
+即 `180s 读超时 × 3 次尝试 + 3s/8s 退避`。成功的块要 138~195 秒。
+
+## 2. 同一块（2438 字）的实测对照
+
+| max_tokens | 思考字数 | 正文字数 | finish | 断言条数 | 耗时 |
+|---|---|---|---|---|---|
+| 8000 | 15987 | **0** | 无 | 0 | 31.5s |
+| 16000 | 34574 | 2462 | length | 截断 | 59.6s |
+| 24000 | 22407 | 9116 | stop | 25 | 77.8s |
+| 24000（hydrogen） | 0 | 8227 | stop | 23 | 23.1s |
+
+`reasoning: {"effort":"minimal"}` 反而更糟（思考 40447 字、正文 0）。
+
+**结论**：该模型（group/deepseek → 网关解析为 `asari/deepseek-v4.1-flash-1017`）
+是思考型，单块固定消耗 ~14k reasoning tokens。非流式请求必须等整段生成完才返回，
+于是 180s 读超时必然触发 —— 不是网络抖动，是「正文根本没预算生成」。
+
+## 3. 改法
+
+- `postprocess._call_stream()`：SSE 流式读取，只累积 `delta.content`，
+  `delta.reasoning` 丢弃；网关不认 `stream` 时自动降级整段读取。
+- `_complete_multi` / `_complete_multi_with_retry` 增加 `stream` 参数与 `empty` 标记。
+- `extract_chunk_raw` 走流式，`timeout` 从「整段生成预算」改成「判死线」：
+  `STREAM_STALL_SECONDS=60`，即 60 秒收不到任何字节才判连接已死。
+- 正文为空时报 `llm_empty_content(reasoning_chars=..., finish=...)`，
+  不再静默变成「抽到 0 条」。
+- `FULL_MAX_TOKENS` 8000 → 24000。
+
+## 4. 效果（真实线上）
+
+- 单场验证 `20261210_193009`：修复前 3 块全失败；修复后 **3/3 完成、0 失败**
+  （76s / 104s / 102s），`kept=52, dropped=0, parse_errors=0, truncated=0`。
+- 其余 7 场补跑中：前 5 块全部成功、每块 60~83 秒、每块 +25 条（单块上限）。
+
+## 5. 遗留
+
+- deepseek 单块 ~16.8k tokens；同内容 hydrogen 23s 且无思考（成本约 1/4）。
+  是否换模型是配额决策，需 King 定。
+- 今天两场新直播（20261211_080044 / 20261211_081023）尚未分析。
