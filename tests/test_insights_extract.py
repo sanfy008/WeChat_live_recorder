@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
+import io
 import json
+import urllib.error
+import urllib.request
+
+import pytest
 
 from wxlive.insights import blocks, extract, registry, schema, store
 
@@ -324,3 +329,99 @@ def test_extract_chunk_raw_fast_failover_and_cancel(monkeypatch):
     res2 = extract.extract_chunk_raw("prompt", cfg, cancel_event=ev)
     assert [x["model"] for x in seen] == ["m1"]
     assert res2.parse_error.startswith("llm_error:TimeoutError")
+
+
+# ---------- HTTP 400 结构化错误码：只认 model_not_found ----------
+#
+# 回归背景：主模型返回 HTTP 400 时，urllib 抛的是 `HTTPError`，其
+# `str()` 只有「HTTP Error 400: Bad Request」，既不含响应体里的
+# `error.code`，也无法据此区分「模型不存在」和「参数/鉴权错误」。
+# 直接做字符串包含判断既会漏切，又可能把响应体里的密钥写进日志。
+#
+# 这里不 mock 抽取层，而是替换 `urllib.request.urlopen`，让**真实的
+# HTTPError 对象**走完整链路：`_call` → `_complete_multi` →
+# `_complete_multi_with_retry` → `extract_chunk_raw`。全程不联网。
+
+def _http_error(status: int, body: dict, reason: str = "Bad Request") -> urllib.error.HTTPError:
+    return urllib.error.HTTPError(
+        "http://fake/v1/chat/completions",
+        status,
+        reason,
+        {},
+        io.BytesIO(json.dumps(body, ensure_ascii=False).encode("utf-8")),
+    )
+
+
+def _ok_response(content: str) -> dict:
+    return {
+        "choices": [{"message": {"content": content}, "finish_reason": "stop"}],
+        "usage": {"total_tokens": 42},
+    }
+
+
+def _install_urlopen(monkeypatch, responses: list):
+    """按调用顺序返回响应或抛出真实传输异常；记录每次请求的模型与超时。"""
+    calls: list[dict] = []
+    queue = list(responses)
+
+    def fake_urlopen(req, timeout=None):
+        payload = json.loads(req.data.decode())
+        calls.append({"model": payload["model"], "timeout": timeout})
+        item = queue.pop(0)
+        if isinstance(item, BaseException):
+            raise item
+        return io.BytesIO(json.dumps(item, ensure_ascii=False).encode("utf-8"))
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    return calls
+
+
+def test_http_400_model_not_found_switches_to_fallback(monkeypatch):
+    calls = _install_urlopen(monkeypatch, [
+        _http_error(400, {"error": {"code": "model_not_found",
+                                   "message": "unknown model"}}),
+        _ok_response('[{"kind":"school","entity":"华实","claim":"c1"}]'),
+    ])
+    cfg = extract.LlmConfig(
+        "http://fake", "sk-test", "m1", timeout=180,
+        fallback_models=["m2"], auto_switch=True,
+    )
+
+    res = extract.extract_chunk_raw("prompt", cfg)
+
+    assert res.model_used == "m2"
+    assert res.parse_error == ""
+    assert len(res.rows) == 1
+    # 主模型一次（有备用时零重试快切），备用模型一次；超时按 75/180 收紧。
+    assert calls == [
+        {"model": "m1", "timeout": extract.SWITCH_TIMEOUT_SECONDS},
+        {"model": "m2", "timeout": 180},
+    ]
+    assert res.switched_from and res.switched_from[0].startswith("m1(")
+
+
+@pytest.mark.parametrize("body", [
+    # 其他业务错误码：不能误切
+    {"error": {"code": "invalid_request_error", "message": "bad params",
+               "api_key": "sk-SECRET-LEAK"}},
+    # 近似但不精确：不能误切
+    {"error": {"code": "model_not_found_v2"}},
+    # 只把 code 写在 message 里、没有结构化 code：不能误切
+    {"error": {"message": "model_not_found"}},
+])
+def test_http_400_without_exact_model_not_found_does_not_switch(monkeypatch, body):
+    calls = _install_urlopen(monkeypatch, [_http_error(400, body)])
+    cfg = extract.LlmConfig(
+        "http://fake", "sk-test", "m1", timeout=180,
+        fallback_models=["m2"], auto_switch=True,
+    )
+
+    res = extract.extract_chunk_raw("prompt", cfg)
+
+    assert calls == [{"model": "m1", "timeout": extract.SWITCH_TIMEOUT_SECONDS}]
+    assert res.model_used == "m1"
+    assert res.rows == []
+    # 错误文本只保留状态码，响应体（含密钥/正文）绝不回显。
+    assert res.parse_error == "llm_error:HTTPError:HTTP 400"
+    for token in ("SECRET", "bad params", "invalid_request_error", "model_not_found"):
+        assert token not in res.parse_error

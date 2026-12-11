@@ -178,6 +178,69 @@ def _is_rate_limited(exc: BaseException) -> bool:
     return getattr(exc, "code", None) == 429
 
 
+# 错误响应体只读到这个长度为止：足够装下网关的 JSON 错误对象，
+# 又不会把异常响应整段读进内存。
+_ERROR_BODY_LIMIT = 8192
+# 结构化 error.code 的受控字符集。只用于内部判定，不写回日志，
+# 防止网关把密钥或正文塞进 code 字段后被意外回显。
+_SAFE_ERROR_CODE = re.compile(r"^[A-Za-z0-9_.\-]{1,64}$")
+_MODEL_NOT_FOUND_CODE = "model_not_found"
+
+
+def _http_error_code(exc: BaseException) -> str:
+    """安全提取 HTTP 错误响应体里的结构化 ``error.code``。
+
+    只接受 ``{"error": {"code": "<受控字符集>"}}`` 这一种形状，返回 code
+    字符串或空串；响应体原文、请求头、API key 一律不外泄。结果缓存在异常
+    对象上，重复判定不会二次读取响应体。
+    """
+    if not isinstance(exc, urllib.error.HTTPError):
+        return ""
+    cached = getattr(exc, "_wxlive_error_code", None)
+    if cached is not None:
+        return cached
+    code = ""
+    try:
+        body = exc.read(_ERROR_BODY_LIMIT)
+        if isinstance(body, bytes):
+            body = body.decode("utf-8", "replace")
+        data = json.loads(body)
+        err = data.get("error") if isinstance(data, dict) else None
+        raw = err.get("code") if isinstance(err, dict) else None
+        if isinstance(raw, str) and _SAFE_ERROR_CODE.fullmatch(raw):
+            code = raw
+    except Exception:  # noqa: BLE001 - 响应体已读/非 JSON/损坏都表示“无结构化码”
+        code = ""
+    try:
+        setattr(exc, "_wxlive_error_code", code)
+    except Exception:  # noqa: BLE001
+        pass
+    return code
+
+
+def is_model_not_found_error(exc: BaseException) -> bool:
+    """主模型 HTTP 400 且响应体 ``error.code`` 精确等于 ``model_not_found``。
+
+    只认结构化字段，不做字符串包含判断：其他 400（参数错误、鉴权错误等）
+    不能误切备用模型。判定过程不读取/回显响应体正文与密钥。
+    """
+    return (getattr(exc, "code", None) == 400
+            and _http_error_code(exc) == _MODEL_NOT_FOUND_CODE)
+
+
+def safe_error_message(exc: BaseException, limit: int = 120) -> str:
+    """生成可安全写入产物/日志的错误描述。
+
+    ``urllib.error.HTTPError`` 的 ``str()`` 只含状态码与 reason，但网关/上游
+    可能把响应体或请求细节塞进 reason，因此这里只保留状态码。其他异常保持
+    原有截断行为，避免改变既有网关/网络错误的诊断信息。
+    """
+    if isinstance(exc, urllib.error.HTTPError):
+        code = getattr(exc, "code", None)
+        return f"HTTP {code}" if code is not None else "HTTP error"
+    return str(exc)[:limit]
+
+
 def fix_errors(lines: list[str], model: str = DEFAULT_MODEL,
                endpoint: str = DEFAULT_ENDPOINT, api_key: str = "magpie-alma",
                vocabulary: str = "", batch_size: int = 40,

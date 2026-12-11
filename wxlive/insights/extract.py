@@ -111,8 +111,11 @@ _SWITCHABLE_TOKENS = (
     "bad gateway", "service unavailable", "gateway timeout",
     "timeout", "timed out", "rate limit", "rate_limit", "quota",
     "too many requests", "connection", "remote end closed",
-    "model_not_found", "not found", "overloaded", "unavailable",
+    "not found", "overloaded", "unavailable",
 )
+# 注意：`model_not_found` 不再走字符串包含判断。只有 HTTP 400 且响应体
+# `error.code` 精确等于它时才切换，见 postprocess.is_model_not_found_error。
+# 这样其他 400（参数错误/鉴权错误）不会误切，也不会把响应体或密钥带进日志。
 
 
 def is_switchable_error(err: str) -> bool:
@@ -331,10 +334,14 @@ def extract_chunk_raw(
                 label=f"{label}[{model_name}]",
             )
         except Exception as exc:  # noqa: BLE001 - 网络/限流失败要带出去，不能吞
-            err_msg = f"llm_error:{type(exc).__name__}:{str(exc)[:120]}"
+            # 主模型 HTTP 400 + 结构化 error.code=model_not_found 才切换；
+            # 其余 400 不误切。错误文本只保留状态码，不回显响应体/密钥。
+            model_not_found = postprocess.is_model_not_found_error(exc)
+            err_msg = (f"llm_error:{type(exc).__name__}:"
+                       f"{postprocess.safe_error_message(exc)}")
             out.parse_error = err_msg
             last_out = out
-            if has_next and is_switchable_error(err_msg):
+            if has_next and (model_not_found or is_switchable_error(err_msg)):
                 switched_from.append(f"{model_name}({err_msg[:60]})")
                 continue
             return out
