@@ -24,6 +24,12 @@ FULL_PROMPT_VERSION = "insights-full-v1"
 # 处理时长有关，不是内容问题。压小后单请求更短，失败率明显下降。
 CHUNK_CHARS = 2500
 MAX_ROWS_PER_CHUNK = 20
+# 网关把 reasoning_tokens 计入 max_tokens。实测 2026-12-10 同块对比：
+# 3000 时 DeepSeek-V4.1-Flash 思考耗尽正文报 502，Gemini 仅出 3~4 条即 finish=length；
+# 放宽到 8000 后 Gemini 在 22~23s 内 finish=stop 完整输出 23~24 条。
+FULL_MAX_TOKENS = 8000
+# 存在备用模型时，单次尝试的超时上限（秒）。避免主模型卡死时等满 180s×2=6 分钟才切换。
+SWITCH_TIMEOUT_SECONDS = 75
 
 # 块之间的间隔（秒）。见 extract_session 里的实测说明。
 CHUNK_GAP_SECONDS = 2.0
@@ -293,8 +299,9 @@ def extract_chunk_raw(
     cfg: LlmConfig,
     *,
     label: str = "insights:full",
-    max_tokens: int = 3000,
+    max_tokens: int = FULL_MAX_TOKENS,
     preferred_model: str = "",
+    cancel_event=None,
 ) -> ChunkResult:
     """按原始 prompt 调用 LLM 抽取单块并解析 JSON 数组，支持异常时按备用链自动切换模型。"""
     messages = [{"role": "user", "content": prompt}]
@@ -303,10 +310,13 @@ def extract_chunk_raw(
     last_out = ChunkResult()
 
     for idx, model_name in enumerate(candidates):
+        if cancel_event is not None and cancel_event.is_set():
+            break
         out = ChunkResult(model_used=model_name, switched_from=list(switched_from))
         has_next = idx + 1 < len(candidates)
-        # 有备用模型时少等一次重试，快速切换；最后一个候选才完整退避
-        delays = (2.0,) if has_next else (3.0, 8.0)
+        # 有备用模型时零重试直接秒切、并收紧单次超时，避免单块卡死数分钟；最后一个候选才完整退避
+        delays: tuple[float, ...] = () if has_next else (3.0, 8.0)
+        call_timeout = min(cfg.timeout, SWITCH_TIMEOUT_SECONDS) if has_next else cfg.timeout
         try:
             text, meta, retries = postprocess._complete_multi_with_retry(
                 messages,
@@ -314,7 +324,7 @@ def extract_chunk_raw(
                 endpoint=cfg.endpoint,
                 api_key=cfg.api_key,
                 max_tokens=max_tokens,
-                timeout=cfg.timeout,
+                timeout=call_timeout,
                 reasoning_effort=cfg.effort,
                 max_continuations=1,
                 retry_delays=delays,
@@ -504,8 +514,9 @@ def extract_session_full(
             prompt,
             cfg,
             label=f"insights:full:{sd.session}:{chunk_idx}",
-            max_tokens=3000,
+            max_tokens=FULL_MAX_TOKENS,
             preferred_model=preferred,
+            cancel_event=cancel_event,
         )
         used_model = r.model_used or preferred or cfg.model
         if used_model and used_model not in res.models_used:

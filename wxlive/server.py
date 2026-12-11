@@ -1139,7 +1139,7 @@ _DASHBOARD_HTML = r"""<!DOCTYPE html>
         </div>
         <div class="field">
           <label>备用模型链（逗号分隔，按优先级依次降级）</label>
-          <input id="set-insights-fallbacks" type="text" placeholder="google/gemini-4-hydrogen, agy-cli/gemini-4-hydrogen, workbuddy/deepseek-v4.1-flash">
+          <input id="set-insights-fallbacks" type="text" placeholder="google/gemini-4-hydrogen">
           <span class="hint">点击下方拉取的网关模型标签可直接追加到备用模型链</span>
           <div id="gateway-model-chips" class="row" style="gap:6px;margin-top:4px;"></div>
         </div>
@@ -2053,7 +2053,12 @@ function renderInsightsRunPanel(run) {
 
   const swBox = document.getElementById('ins-run-switched');
   swBox.innerHTML = switched.length
-    ? `<div class="notice warn" style="margin-top:0;">模型自动切换记录：${esc(switched.map(ev => typeof ev === 'string' ? ev : `${ev.from || '?'} → ${ev.to || '?'} (${ev.reason || '异常'})`).join('；'))}</div>`
+    ? `<div class="notice warn" style="margin-top:0;">模型自动切换记录：${esc(switched.map(ev => {
+        if (typeof ev === 'string') return ev;
+        const fromStr = Array.isArray(ev.from) ? ev.from.join(' → ') : (ev.from || '?');
+        const st = ev.ok === true ? '切换成功' : (ev.ok === false ? '备用均失败' : (ev.reason || '已切换'));
+        return `${fromStr} → ${ev.to || '?'}（${st}）`;
+      }).join('；'))}</div>`
     : '';
   const errBox = document.getElementById('ins-run-error');
   errBox.innerHTML = hasErr

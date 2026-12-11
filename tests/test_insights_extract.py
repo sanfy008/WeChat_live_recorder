@@ -196,7 +196,7 @@ def test_extract_session_full_partial_502_recovery_and_cache(tmp_path, monkeypat
 
     def fake_round2(messages, **kw):
         calls_round2.append(kw["label"])
-        assert kw["max_tokens"] == 3000
+        assert kw["max_tokens"] == extract.FULL_MAX_TOKENS
         return (
             json.dumps([
                 {
@@ -278,3 +278,49 @@ def test_extract_session_full_no_fetch_and_force(tmp_path, monkeypatch):
     assert res_force.fetched_chunks == 2
     assert res_force.missing_chunks == 0
     assert len(res_force.rows) == 2
+
+
+def test_extract_chunk_raw_fast_failover_and_cancel(monkeypatch):
+    """存在备用模型时零重试快切且收紧超时；触发 cancel_event 时不再继续尝试备用模型。"""
+    import threading
+
+    seen: list[dict] = []
+
+    def fake_retry(messages, **kw):
+        seen.append({
+            "model": kw["model"],
+            "delays": kw["retry_delays"],
+            "timeout": kw["timeout"],
+        })
+        if kw["model"] == "m1":
+            raise TimeoutError("timed out")
+        return '[{"kind":"school","entity":"华实","claim":"c1"}]', {"truncated": False, "usage": {}}, 0
+
+    monkeypatch.setattr(extract.postprocess, "_complete_multi_with_retry", fake_retry)
+    cfg = extract.LlmConfig(
+        "http://fake",
+        "key",
+        "m1",
+        timeout=180,
+        fallback_models=["m2"],
+        auto_switch=True,
+    )
+    res = extract.extract_chunk_raw("prompt", cfg)
+    assert res.model_used == "m2"
+    assert len(res.rows) == 1
+    assert seen[0] == {"model": "m1", "delays": (), "timeout": extract.SWITCH_TIMEOUT_SECONDS}
+    assert seen[1] == {"model": "m2", "delays": (3.0, 8.0), "timeout": 180}
+
+    # 若在主模型失败后触发 cancel_event，应立即中断而不继续调备用模型
+    seen.clear()
+    ev = threading.Event()
+
+    def cancel_on_m1(messages, **kw):
+        seen.append({"model": kw["model"]})
+        ev.set()
+        raise TimeoutError("timed out")
+
+    monkeypatch.setattr(extract.postprocess, "_complete_multi_with_retry", cancel_on_m1)
+    res2 = extract.extract_chunk_raw("prompt", cfg, cancel_event=ev)
+    assert [x["model"] for x in seen] == ["m1"]
+    assert res2.parse_error.startswith("llm_error:TimeoutError")
