@@ -14,7 +14,7 @@ from pathlib import Path
 
 from .. import postprocess
 from . import blocks as blocks_mod
-from . import schema, store
+from . import schema, store, verify
 from .registry import DEFAULT_TOPICS, Entity
 
 PROMPT_VERSION = "insights-v2"
@@ -300,6 +300,32 @@ def _repair_truncated_array(text: str) -> list[dict] | None:
     return None
 
 
+def relocate_row_quotes(rows: list[dict], chunk_text: str) -> int:
+    """把模型改写过的 quote 重新锚定到本块原文，返回改锚条数。
+
+    2026-12-11 审计：365/3641 条断言的 quote 在要点和逐字稿里都找不到，
+    全是模型把原文改写成了自己的话，整条被丢弃。离线实测：在本块原文里
+    找「同时含该行全部数字与实体名」的句子，可救回 217/365（59%），
+    零 token 成本。无法唯一确定时保持原样，交给校验器丢。
+    """
+    fixed = 0
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        quote = str((row.get("anchor") or {}).get("quote") or row.get("quote") or "")
+        if quote and verify.locate(quote, chunk_text) is not None:
+            continue
+        newq = verify.relocate_quote(row, chunk_text)
+        if not newq:
+            continue
+        anchor_ = dict(row.get("anchor") or {})
+        anchor_["quote"] = newq
+        row["anchor"] = anchor_
+        row["quote_relocated"] = True
+        fixed += 1
+    return fixed
+
+
 def extract_chunk_raw(
     prompt: str,
     cfg: LlmConfig,
@@ -508,10 +534,16 @@ def extract_session_full(
                 cm = str(cached.get("model") or "")
                 if cm and cm not in res.models_used:
                     res.models_used.append(cm)
-                for row in cached.get("rows") or []:
-                    if isinstance(row, dict):
-                        res.rows.append(
-                            _attach_anchor(row, session_meta, chunk_idx))
+                cached_rows = [r for r in (cached.get("rows") or [])
+                               if isinstance(r, dict)]
+                # 缓存里的行也可能是改写过的 quote：本块原文就在手上，同样重锚定，
+                # 这样秒级重算也能吃到修好（无需再调 LLM）。
+                relocated = relocate_row_quotes(cached_rows, chunk_text_str)
+                if relocated:
+                    res.quote_relocated = getattr(res, "quote_relocated", 0) + relocated
+                for row in cached_rows:
+                    res.rows.append(
+                        _attach_anchor(row, session_meta, chunk_idx))
                 if on_chunk is not None:
                     on_chunk({
                         "session": sd.session,
@@ -562,6 +594,10 @@ def extract_session_full(
         used_model = r.model_used or preferred or cfg.model
         if used_model and used_model not in res.models_used:
             res.models_used.append(used_model)
+        # 落盘前先把改写过的 quote 拉回本块原文，避免校验阶段整条被丢
+        relocated = relocate_row_quotes(r.rows, chunk_text_str)
+        if relocated:
+            res.quote_relocated = getattr(res, "quote_relocated", 0) + relocated
         if r.switched_from:
             ev = {
                 "session": sd.session,

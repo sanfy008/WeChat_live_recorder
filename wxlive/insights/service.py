@@ -337,8 +337,16 @@ def aggregate_and_render(
     )
     extracted_chunks = cached_chunks_total + fetched_chunks_total
     verify_status = "通过（0 异常）" if not problems else f"需注意（{len(problems)} 项）"
+    # 实体复核清单：只出表、不合并（校区不可混，见项目规则）
+    suspects = profile.suspect_entities(entity_rows, resolver)
+    if suspects:
+        store.write_named_markdown(
+            data_dir, "entity_review.md", profile.render_entity_review(suspects)
+        )
+
     health = {
         "total_sessions": len(disk_sessions),
+        "suspect_entities": len(suspects),
         "sessions_total": len(disk_sessions),
         "sessions_complete": sessions_complete,
         "extracted_chunks": extracted_chunks,

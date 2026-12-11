@@ -536,3 +536,63 @@ def render(entity: Entity, rows: list[dict], stats: ProfileStats,
                + (f"（{stats.drop_reasons}）" if stats.dropped else ""))
     out.append("")
     return "\n".join(out)
+
+
+# ---------- 实体复核清单（2026-12-11 审计） ----------
+#
+# 逆向审查发现 181 个学校实体里有相当一部分不该单独成档：
+#   - 非校名：「大奥/广奥/执奥」是奥班，「二本」是录取批次，「二系」是学校系；
+#   - ASR 噪声：「恒国管播」「军中」「军纪」；
+#   - 目录外的新学校：「从化六中」「华工附中」——这些是**真学校**，只是还没进目录。
+# 自动合并有风险（校区之间不能混，项目规则明确禁止），所以这里只出清单，
+# 由人定表，不自动改数据。
+
+_SUSPECT_TOKENS = ("奥班", "奥", "本", "系", "军")
+
+
+def suspect_entities(
+    entity_rows: list[tuple["registry.Entity", list[dict]]],
+    resolver: "registry.EntityResolver",
+) -> list[dict]:
+    """挑出「疑似非校名 / 目录外单条」的实体，供人工定表。
+
+    判据全部可核对：断言条数、是否在目录、名字里是否含已知非校名词。
+    不猜测语义，只标记。
+    """
+    out: list[dict] = []
+    for ent, rows in entity_rows:
+        if getattr(ent, "kind", "school") != "school":
+            continue
+        n = len(rows)
+        name = str(ent.key or "")
+        in_catalog = resolver.get(name) is not None
+        reasons: list[str] = []
+        if n <= 1 and not in_catalog:
+            reasons.append("目录外且仅 1 条")
+        if len(name) <= 2 and not in_catalog:
+            reasons.append("过短且不在目录")
+        if any(t in name for t in ("奥班", "奥")) and not in_catalog:
+            reasons.append("疑似班型而非学校")
+        if name in ("二本", "一本", "二系", "军中", "军纪"):
+            reasons.append("疑似录取批次/系别/ASR")
+        if reasons:
+            out.append({"key": name, "rows": n, "reasons": reasons})
+    return sorted(out, key=lambda x: (x["rows"], x["key"]))
+
+
+def render_entity_review(suspects: list[dict]) -> str:
+    lines = [
+        "# 实体复核清单",
+        "",
+        "> 自动生成，**不做任何合并**。校区之间不得混为一所（项目规则），",
+        "> 这里只标出「可能不是学校」「可能还没进目录」的实体，由人决定怎么处理。",
+        "",
+        f"共 {len(suspects)} 个待定。",
+        "",
+        "| 实体 | 断言 | 标记 |",
+        "|---|---|---|",
+    ]
+    for s in suspects:
+        lines.append(f"| {s['key']} | {s['rows']} | {'、'.join(s['reasons'])} |")
+    lines.append("")
+    return "\n".join(lines)

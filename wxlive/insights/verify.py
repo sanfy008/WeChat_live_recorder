@@ -409,6 +409,8 @@ def check_full_row(
         return CheckResult(False, reason, fixed, kind=kind)
 
     flags: list[str] = []
+    if row.get("quote_relocated"):
+        flags.append("quote_relocated")
     if kind == "school":
         mention = ent.mention_hit(fixed)
         if ent.excluded_hit(fixed) and mention is None:
@@ -532,3 +534,51 @@ def check_full_rows(
         out["flags"] = res.flags
         kept.append(out)
     return kept, dropped
+
+
+# ---------- quote 重锚定（2026-12-11 审计） ----------
+#
+# 365/3641 条断言的 quote 在要点和逐字稿里都找不到 —— 模型把原文改写成了
+# 自己的话。整条丢弃会损失真信息，直接放行又没法回原文。折中：
+# 到原文里找「同时包含该行全部数字与实体名」的唯一句子，用它当 quote。
+# 只有在唯一命中（或有明显优势的命中）时才改，宁可漏，不可错锚。
+
+_SENT_SPLIT = re.compile(r"[。；;!?！？\n]")
+
+
+def _bigrams(text: str) -> set[str]:
+    text = re.sub(r"[\s　]+", "", text or "")
+    return {text[i:i + 2] for i in range(len(text) - 1)}
+
+
+def _claim_overlap(claim: str, seg: str) -> float:
+    x, y = _bigrams(claim), _bigrams(seg)
+    if not x or not y:
+        return 0.0
+    return len(x & y) / len(x)
+
+
+def relocate_quote(row: dict, text: str, *, margin: float = 0.2) -> str | None:
+    """把改写过的 quote 重新锚定到原文片段；无法唯一确定时返回 None。"""
+    claim = str(row.get("claim") or "").strip()
+    nums = [str(n).strip() for n in (row.get("numbers") or []) if str(n).strip()]
+    names = [str(s).strip() for s in (row.get("entity_raw"), row.get("entity")) if s]
+    cands: list[tuple[float, str]] = []
+    for seg in _SENT_SPLIT.split(text or ""):
+        seg = seg.strip(" \t-—·|")
+        if len(seg) < 6 or len(seg) > MAX_QUOTE_CHARS:
+            continue
+        if nums and not all(n in seg for n in nums):
+            continue
+        if names and not any(n in seg for n in names):
+            continue
+        cands.append((_claim_overlap(claim, seg), seg))
+    if not cands:
+        return None
+    if len(cands) == 1:
+        return cands[0][1]
+    cands.sort(key=lambda x: -x[0])
+    top, second = cands[0][0], cands[1][0]
+    if top >= 0.3 and top - second >= margin:
+        return cands[0][1]
+    return None

@@ -469,3 +469,33 @@ def test_entity_absent_without_raw_alias_is_still_rejected():
     res = verify.check_full_row(row, src, r)
     assert not res.ok
     assert res.reason in ("entity_not_in_quote", "unknown_entity")
+
+
+# ---------- quote 重锚定（零 token 救回改写过的引用） ----------
+
+
+def test_relocate_quote_finds_unique_sentence():
+    src = ("- 天河中学 — 老牌公办，无分班考看校内。\n"
+           "- 天河中学23年最高787分，普高率不超过70%，约30%没高中读。\n")
+    row = {"claim": "天河中学23年最高787分，普高率不超过70%",
+           "numbers": ["787", "70%"], "entity_raw": "天河中学", "entity": "天河中学"}
+    got = verify.relocate_quote(row, src)
+    assert got is not None and "787" in got and "天河中学" in got
+
+
+def test_relocate_quote_refuses_when_number_absent():
+    """宁可漏，不可错锚：数字在原文里没有，就不许重锚。"""
+    src = "- 天河中学 — 老牌公办，无分班考看校内。\n"
+    row = {"claim": "天河中学23年最高999分", "numbers": ["999"],
+           "entity_raw": "天河中学", "entity": "天河中学"}
+    assert verify.relocate_quote(row, src) is None
+
+
+def test_relocated_row_passes_with_flag():
+    r = _resolver()
+    src = "- 天河中学23年最高787分，普高率不超过70%。\n"
+    row = _full_row("天河中学", "天河中学23年最高787分，普高率不超过70%",
+                    claim="天河中学23年最高787分", attr="成绩", numbers=["787"])
+    row["quote_relocated"] = True
+    res = verify.check_full_row(row, src, r)
+    assert res.ok and "quote_relocated" in res.flags

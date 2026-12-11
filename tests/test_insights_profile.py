@@ -308,3 +308,28 @@ def test_render_pins_overrides_section_near_top():
     text_none = profile.render(ENT, rows, profile.ProfileStats(3, 3, 0, {}),
                                overrides={"OTHER-999": {"status": "confirmed"}})
     assert "## 人工核实裁决" not in text_none
+
+
+def test_suspect_entities_flags_non_school_and_catalog_gap():
+    """实体复核只出表：非校名（奥班/录取批次）、目录外单条都要被标出，且不改数据。"""
+    from wxlive.insights import profile, registry
+
+    r = registry.build_resolver(include_lexicon_tail=False)
+    known = registry.Entity(key="华附", prefix="HF", aliases=["华附"])
+    rows_known = [{"claim": f"华附第{i}条", "anchor": {"session": "s1"}} for i in range(3)]
+
+    junk = registry.Entity(key="大奥", prefix="DA", aliases=["大奥"])
+    rows_junk = [{"claim": "大奥班型", "anchor": {"session": "s1"}}]
+
+    newbie = registry.Entity(key="从化六中", prefix="CH", aliases=["从化六中"])
+    rows_new = [{"claim": "从化六中某条", "anchor": {"session": "s1"}}]
+
+    out = profile.suspect_entities(
+        [(known, rows_known), (junk, rows_junk), (newbie, rows_new)], r
+    )
+    keys = {x["key"] for x in out}
+    assert "华附" not in keys           # 目录内、多条 → 不标
+    assert "大奥" in keys               # 疑似班型
+    assert "从化六中" in keys           # 目录外且仅 1 条
+    md = profile.render_entity_review(out)
+    assert "不做任何合并" in md and "大奥" in md
