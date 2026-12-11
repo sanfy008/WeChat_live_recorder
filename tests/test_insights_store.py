@@ -182,6 +182,73 @@ def test_load_session_segments_and_locate_ts(tmp_path):
     assert store.locate_transcript_ts("玉岩中学宿舍有空调和独立卫浴", ["800"], loaded) is None
 
 
+def test_meta_incomplete_and_preserve_decision(tmp_path):
+    old = {
+        "digest_sha": "same",
+        "chunks": 3,
+        "cached_chunks": 2,
+        "fetched_chunks": 1,
+        "kept": 5,
+    }
+    partial = {
+        "digest_sha": "same",
+        "chunks": 3,
+        "cached_chunks": 1,
+        "fetched_chunks": 0,
+        "missing_chunks": 2,
+        "kept": 2,
+    }
+    assert store.meta_is_incomplete(partial)
+    assert not store.meta_is_incomplete(old)
+    assert store.should_preserve_full_session(
+        existing_meta=old,
+        existing_rows_present=True,
+        digest_sha="same",
+        new_meta=partial,
+    )
+    # 首次产物不保留（没有旧 rows/meta）
+    assert not store.should_preserve_full_session(
+        existing_meta={},
+        existing_rows_present=False,
+        digest_sha="same",
+        new_meta=partial,
+    )
+    # 不同源稿不允许保留
+    assert not store.should_preserve_full_session(
+        existing_meta=old,
+        existing_rows_present=True,
+        digest_sha="changed",
+        new_meta=partial,
+    )
+    # 新结果完整时正常覆盖
+    assert not store.should_preserve_full_session(
+        existing_meta=old,
+        existing_rows_present=True,
+        digest_sha="same",
+        new_meta={**old, "kept": 4},
+    )
+    # 旧结果反而不如新结果时也不保留
+    assert not store.should_preserve_full_session(
+        existing_meta={**old, "parse_errors": 2, "kept": 1},
+        existing_rows_present=True,
+        digest_sha="same",
+        new_meta={**partial, "missing_chunks": 1, "cached_chunks": 2, "kept": 3},
+    )
+
+
+def test_cancelled_or_missing_session_is_not_cached(tmp_path):
+    store.write_session(tmp_path, "华实", "s1", [],
+                        {"digest_sha": "aaa", "model": "m", "prompt_version": "v",
+                         "cancelled": True})
+    assert not store.is_cached(tmp_path, "华实", "s1", digest_sha_value="aaa",
+                               model="m", prompt_version="v")
+    store.write_session(tmp_path, "华实", "s2", [],
+                        {"digest_sha": "aaa", "model": "m", "prompt_version": "v",
+                         "missing_chunks": 1})
+    assert not store.is_cached(tmp_path, "华实", "s2", digest_sha_value="aaa",
+                               model="m", prompt_version="v")
+
+
 def test_overrides_snapshots_and_named_markdown(tmp_path):
     assert store.load_overrides(tmp_path) == {}
     store.save_overrides(tmp_path, {"rules": [{"id": "OV-1", "action": "hide"}]})
@@ -195,6 +262,13 @@ def test_overrides_snapshots_and_named_markdown(tmp_path):
     assert latest == ("2026-12-02", {"count": 15})
     prev = store.read_latest_snapshot(tmp_path, exclude_label="2026-12-02")
     assert prev == ("2026-12-01", {"count": 10})
+
+    # 按 generated_at 升序读取全部快照，供旧编号按裁决时间迁移
+    store.write_snapshot(tmp_path, "2026-12-03", {
+        "generated_at": "2026-12-03T08:00:00", "rows": [],
+    })
+    labels = [label for label, _ in store.read_snapshots(tmp_path)]
+    assert labels == ["2026-12-01", "2026-12-02", "2026-12-03"]
 
     md_out = store.write_named_markdown(tmp_path, "schools/华实.md", "# 华实\n")
     assert md_out == (store.root(tmp_path) / "schools" / "华实.md").resolve()

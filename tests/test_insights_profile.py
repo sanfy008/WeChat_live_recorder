@@ -196,6 +196,96 @@ def test_channel_comparison_context_in_conflicts():
     assert "[跨主播差异: 老胡侃升学 vs 粤知升初]" in diff_pairs[0][2]
 
 
+def test_row_identity_binds_content_and_source_not_assertion_id():
+    base = {
+        "id": "HS-001",
+        "kind": "school",
+        "entity": "华实",
+        "claim": "华实学费每学期4.2万",
+        "anchor": {"session": "20261201_s1"},
+    }
+    ident = profile.row_identity(base)
+    # 编号变化不影响身份
+    assert profile.row_identity({**base, "id": "HS-099"}) == ident
+    # 场次 / 内容 / 来源变化则身份变化
+    assert profile.row_identity({**base, "anchor": {"session": "20261202_s2"}}) != ident
+    assert profile.row_identity({**base, "claim": "华实学费每学期5万"}) != ident
+    assert profile.row_identity({**base, "entity": "执信"}) != ident
+
+
+def test_normalize_overrides_migrates_legacy_id_only_with_published_snapshot():
+    current = [
+        {"id": "HS-002", "kind": "school", "entity": "华实",
+         "claim": "华实学费每学期4.2万", "anchor": {"session": "s1"}},
+    ]
+    published = [
+        {"id": "HS-001", "kind": "school", "entity": "华实",
+         "claim": "华实学费每学期4.2万", "anchor": {"session": "s1"}},
+    ]
+    raw = {"HS-001": {"status": "confirmed", "note": "官网已确认"}}
+
+    render, storage, info = profile.normalize_overrides(raw, current, published)
+    ident = profile.row_identity(current[0])
+    assert render[ident]["status"] == "confirmed"
+    # 迁移后展示当前行编号（旧编号只用于安全对应）
+    assert render[ident]["assertion_id"] == "HS-002"
+    assert "HS-001" not in storage and ident in storage
+    assert info["changed"] is True
+
+    # 已发布快照里编号对应的内容在本次聚合中不存在 -> 不套用，但保留待迁移
+    current_other = [
+        {"id": "HS-001", "kind": "school", "entity": "执信",
+         "claim": "执信今年摇号比例稳定", "anchor": {"session": "s2"}},
+    ]
+    render2, storage2, info2 = profile.normalize_overrides(raw, current_other, published)
+    assert render2 == {}
+    assert storage2["HS-001"]["status"] == "confirmed"
+    assert "HS-001" in info2["dropped"]
+
+    # 没有已发布快照 -> 不静默套用
+    render3, storage3, _ = profile.normalize_overrides(raw, current_other, [])
+    assert render3 == {}
+    assert "HS-001" in storage3
+
+
+def test_normalize_overrides_uses_snapshot_from_override_time():
+    row_a = {"id": "HS-002", "kind": "school", "entity": "华实",
+             "claim": "华实重点班均分721", "anchor": {"session": "s1"}}
+    row_b = {"id": "HS-001", "kind": "school", "entity": "华实",
+             "claim": "华实今年开放日三月", "anchor": {"session": "s0"}}
+    default_published = [row_b, row_a]  # 最新快照里 HS-001 已是另一条内容
+    original_published = [{"id": "HS-001", **{k: v for k, v in row_a.items() if k != "id"}}]
+
+    raw = {"HS-001": {"status": "confirmed", "updated_at": "2026-12-05T10:00:00"}}
+    render, _, _ = profile.normalize_overrides(
+        raw,
+        [row_a, row_b],
+        default_published,
+        published_rows_for=lambda entry: original_published,
+    )
+    assert render[profile.row_identity(row_a)]["status"] == "confirmed"
+    assert profile.row_identity(row_b) not in render
+
+
+def test_normalize_overrides_claim_key_requires_unambiguous_current_row():
+    rows = [
+        {"id": "HS-001", "kind": "school", "entity": "华实",
+         "claim": "华实学费每学期4.2万", "anchor": {"session": "s1"}},
+    ]
+    render, _, _ = profile.normalize_overrides(
+        {"华实学费每学期4.2万": {"status": "refuted"}}, rows, []
+    )
+    assert render[profile.row_identity(rows[0])]["status"] == "refuted"
+
+    dup = [rows[0], {**rows[0], "id": "HS-002", "anchor": {"session": "s2"}}]
+    render_dup, storage_dup, info_dup = profile.normalize_overrides(
+        {"华实学费每学期4.2万": {"status": "refuted"}}, dup, []
+    )
+    assert render_dup == {}
+    assert "华实学费每学期4.2万" in storage_dup
+    assert "华实学费每学期4.2万" in info_dup["dropped"]
+
+
 def test_render_pins_overrides_section_near_top():
     rows = profile.assign_ids([
         _row("华实走读管理偏宽松", attr="定位", conf="high", session="s1"),

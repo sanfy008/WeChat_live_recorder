@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass
@@ -49,6 +50,183 @@ def _similar(a: str, b: str, floor: float = 0.25) -> bool:
 
 def _has_negation(text: str) -> bool:
     return any(n in (text or "") for n in _NEG)
+
+
+_ASSERTION_ID_RE = re.compile(r"^[A-Za-z0-9]+-\d+$")
+_IDENTITY_SEP = "\x1f"
+
+
+def row_identity(row: dict) -> str:
+    """断言稳定身份：内容（claim）+ 来源（kind/entity/session）。
+
+    断言编号（HS-001）会随排序和新场次插入而漂移，不能用来绑定人工裁决。
+    """
+    anchor = row.get("anchor") or {}
+    kind = str(row.get("kind") or "school").strip()
+    entity = str(row.get("entity") or row.get("entity_raw") or "").strip()
+    session = str(anchor.get("session") or "").strip()
+    claim = " ".join(str(row.get("claim") or "").split())
+    raw = _IDENTITY_SEP.join((kind, entity, session, claim))
+    return "ov:" + hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def _looks_like_assertion_id(value: str) -> bool:
+    return bool(_ASSERTION_ID_RE.match(str(value or "").strip()))
+
+
+def find_row_by_assertion_id(rows: list[dict], assertion_id: str) -> dict | None:
+    """按断言编号找唯一行；编号缺失或重复时返回 None（不猜）。"""
+    aid = str(assertion_id or "").strip()
+    if not aid:
+        return None
+    matches = [r for r in rows if str(r.get("id") or "").strip() == aid]
+    return matches[0] if len(matches) == 1 else None
+
+
+def build_override_entry(
+    row: dict,
+    status: str,
+    note: str = "",
+    *,
+    assertion_id: str = "",
+    updated_at: str = "",
+) -> dict:
+    """构造一条带稳定身份与展示快照的裁决记录。"""
+    anchor = row.get("anchor") or {}
+    return {
+        "status": str(status or ""),
+        "note": str(note or ""),
+        "updated_at": str(updated_at or ""),
+        "identity": row_identity(row),
+        "assertion_id": str(assertion_id or row.get("id") or ""),
+        "claim": str(row.get("claim") or ""),
+        "session": str(anchor.get("session") or ""),
+        "entity": str(row.get("entity") or ""),
+        "kind": str(row.get("kind") or ""),
+        "resolved": True,
+    }
+
+
+def _claim_key(value: str) -> str:
+    return " ".join(str(value or "").split())
+
+
+def _index_rows_by_id(rows: list[dict]) -> dict[str, list[dict]]:
+    out: dict[str, list[dict]] = defaultdict(list)
+    for r in rows:
+        rid = str(r.get("id") or "").strip()
+        if rid:
+            out[rid].append(r)
+    return out
+
+
+def normalize_overrides(
+    overrides: dict | None,
+    current_rows: list[dict],
+    published_rows: list[dict],
+    *,
+    published_rows_for=None,
+) -> tuple[dict[str, dict], dict[str, dict], dict]:
+    """把裁决归一为稳定身份，并区分「可安全套用」与「仅保留待迁移」。
+
+    返回 `(render_overrides, storage_overrides, info)`：
+
+    - `render_overrides`：只含可安全套用的稳定身份条目，交给 `render`。
+    - `storage_overrides`：可安全迁移的旧键已改写为稳定身份；无法安全对应的
+      旧条目原样保留（但不会进入 render，因此不会静默套用）。
+    - `info`：`changed` / `migrated` / `dropped`，供调用方决定是否回写。
+
+    `published_rows_for(entry)` 可按裁决的 `updated_at` 选择「裁决记录当时
+    已发布的那份快照」；默认统一使用 `published_rows`。
+
+    旧编号只有在对应快照里能唯一对应、且对应内容仍存在于本次聚合结果中
+    时才迁移；否则不套用。
+    """
+    raw = overrides if isinstance(overrides, dict) else {}
+    current_by_identity = {row_identity(r): r for r in current_rows}
+
+    def _published_for(entry: dict) -> list[dict]:
+        if published_rows_for is None:
+            return published_rows
+        rows = published_rows_for(entry)
+        return rows if rows is not None else published_rows
+
+    current_by_claim: dict[str, list[dict]] = defaultdict(list)
+    for r in current_rows:
+        ck = _claim_key(r.get("claim"))
+        if ck:
+            current_by_claim[ck].append(r)
+
+    render: dict[str, dict] = {}
+    storage: dict[str, dict] = {}
+    migrated: list[tuple[str, str]] = []
+    dropped: list[str] = []
+    migrated_old_keys: set[str] = set()
+
+    for key, entry in raw.items():
+        if not isinstance(entry, dict):
+            dropped.append(str(key))
+            continue
+        key_s = str(key)
+        entry_ident = str(entry.get("identity") or "").strip()
+
+        ident = ""
+        if key_s.startswith("ov:"):
+            ident = key_s
+        elif entry_ident.startswith("ov:"):
+            ident = entry_ident
+        else:
+            entry_published = _published_for(entry)
+            published_by_id = _index_rows_by_id(entry_published)
+            if _looks_like_assertion_id(key_s) or key_s in published_by_id:
+                rows = published_by_id.get(key_s) or []
+                if len(rows) == 1:
+                    candidate = row_identity(rows[0])
+                    if candidate in current_by_identity:
+                        ident = candidate
+                        migrated.append((key_s, ident))
+                    else:
+                        dropped.append(key_s)
+                else:
+                    dropped.append(key_s)
+            else:
+                rows = current_by_claim.get(_claim_key(key_s)) or []
+                if len(rows) == 1:
+                    ident = row_identity(rows[0])
+                    migrated.append((key_s, ident))
+                else:
+                    dropped.append(key_s)
+
+        if not ident:
+            # 保留原键供以后安全迁移，但不进入 render
+            storage[key_s] = dict(entry)
+            continue
+
+        new_entry = dict(entry)
+        new_entry["identity"] = ident
+        source_row = current_by_identity.get(ident)
+        if source_row is not None:
+            # 编号会漂移：展示始终跟随当前已发布编号，绑定仍靠稳定身份
+            new_entry["assertion_id"] = str(source_row.get("id") or key_s)
+        elif not new_entry.get("assertion_id"):
+            new_entry["assertion_id"] = key_s
+        if not new_entry.get("claim") and source_row is not None:
+            new_entry["claim"] = str(source_row.get("claim") or "")
+
+        render[ident] = new_entry
+        storage[ident] = new_entry
+        if key_s != ident:
+            migrated_old_keys.add(key_s)
+
+    for old_key in migrated_old_keys:
+        storage.pop(old_key, None)
+
+    info = {
+        "changed": storage != raw,
+        "migrated": migrated,
+        "dropped": dropped,
+    }
+    return render, storage, info
 
 
 def assign_ids(rows: list[dict], prefix: str) -> list[dict]:
@@ -181,6 +359,10 @@ def _session_date(session: str) -> str:
 def _match_override(row: dict, overrides: dict[str, dict] | None) -> dict | None:
     if not overrides:
         return None
+    # 稳定内容+来源身份优先；编号与 claim 键保留给直接调用 render 的兼容路径。
+    ident = row_identity(row)
+    if ident in overrides:
+        return overrides[ident]
     rid = str(row.get("id") or "").strip()
     if rid and rid in overrides:
         return overrides[rid]

@@ -111,8 +111,9 @@ def read_meta(data_dir: Path | str, key: str, session: str) -> dict:
 def is_cached(data_dir: Path | str, key: str, session: str, *,
               digest_sha_value: str, model: str, prompt_version: str) -> bool:
     meta = read_meta(data_dir, key, session)
-    if meta.get("parse_errors") or meta.get("truncated_chunks"):
-        # 有失败/截断的场次不能算「已完成」，否则一次限流就被永久缓存成空结果
+    if (meta.get("parse_errors") or meta.get("truncated_chunks")
+            or meta.get("missing_chunks") or meta.get("cancelled")):
+        # 有失败/截断/缺块/取消的场次不能算「已完成」，否则一次限流就被永久缓存成空结果
         return False
     return (meta.get("digest_sha") == digest_sha_value
             and meta.get("model") == model
@@ -290,6 +291,87 @@ def read_full_session_rows(data_dir: Path | str, session: str) -> list[dict]:
     return rows
 
 
+def has_full_session_rows(data_dir: Path | str, session: str) -> bool:
+    """场次是否已有落盘断言文件（空文件也算存在）。"""
+    return (full_session_dir(data_dir, session) / "assertions.jsonl").is_file()
+
+
+def _meta_int(meta: dict | None, key: str) -> int:
+    try:
+        return int((meta or {}).get(key) or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def meta_stats(meta: dict | None) -> dict[str, int]:
+    """抽取完成度指标：已覆盖块、失败块、保留断言数。"""
+    m = meta or {}
+    return {
+        "chunks": _meta_int(m, "chunks"),
+        "covered": _meta_int(m, "cached_chunks") + _meta_int(m, "fetched_chunks"),
+        "failed": (
+            _meta_int(m, "parse_errors")
+            + _meta_int(m, "missing_chunks")
+            + _meta_int(m, "truncated_chunks")
+        ),
+        "kept": _meta_int(m, "kept"),
+    }
+
+
+def meta_is_incomplete(meta: dict | None) -> bool:
+    """本次抽取是否不完整（缺块 / 失败 / 截断 / 取消）。"""
+    m = meta or {}
+    return bool(
+        _meta_int(m, "parse_errors")
+        or _meta_int(m, "missing_chunks")
+        or _meta_int(m, "truncated_chunks")
+        or m.get("cancelled")
+    )
+
+
+def describe_incomplete(meta: dict | None) -> str:
+    """把不完整原因压缩成一行，供 health / problems 展示。"""
+    m = meta or {}
+    parts: list[str] = []
+    mc = _meta_int(m, "missing_chunks")
+    pe = _meta_int(m, "parse_errors")
+    tc = _meta_int(m, "truncated_chunks")
+    if mc:
+        parts.append(f"{mc}块未覆盖")
+    if pe:
+        parts.append(f"{pe}块失败")
+    if tc:
+        parts.append(f"{tc}块截断")
+    if m.get("cancelled"):
+        parts.append("任务取消")
+    return "、".join(parts) or "结果不完整"
+
+
+def should_preserve_full_session(
+    *,
+    existing_meta: dict | None,
+    existing_rows_present: bool,
+    digest_sha: str,
+    new_meta: dict | None,
+) -> bool:
+    """本次重算不完整、且磁盘上已有更完整的同源结果时，应保留旧结果。
+
+    只有 digest 相同（同一份要点）才允许保留，避免把旧内容套到新稿上。
+    首次产物（没有旧 rows/meta）不保留，部分结果照常落盘。
+    """
+    if not existing_meta or not existing_rows_present:
+        return False
+    if str((existing_meta or {}).get("digest_sha") or "") != str(digest_sha or ""):
+        return False
+    if not meta_is_incomplete(new_meta):
+        return False
+    old = meta_stats(existing_meta)
+    new = meta_stats(new_meta)
+    old_score = (old["covered"] - old["failed"], old["kept"])
+    new_score = (new["covered"] - new["failed"], new["kept"])
+    return old_score > new_score
+
+
 # ── 逐字稿时间戳反查 ──────────────────────────────────────────────────────────────
 
 def load_session_segments(md_path: Path | str) -> list[dict]:
@@ -422,10 +504,184 @@ def save_overrides(data_dir: Path | str, data: dict) -> Path:
     return p
 
 
+def _read_jsonl_rows(path: Path) -> list[dict]:
+    if not path.is_file():
+        return []
+    rows: list[dict] = []
+    try:
+        content = path.read_text(encoding="utf-8")
+    except OSError:
+        return []
+    for line in content.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(row, dict):
+            rows.append(row)
+    return rows
+
+
+def read_published_rows(data_dir: Path | str) -> list[dict]:
+    """读取当前已发布断言（all_assertions.jsonl，缺失时回退到最近快照）。"""
+    rows = _read_jsonl_rows(root(data_dir) / "all_assertions.jsonl")
+    if rows:
+        return rows
+    return read_latest_snapshot_rows(data_dir)
+
+
+def read_latest_snapshot_rows(data_dir: Path | str) -> list[dict]:
+    """读取最近一份已发布快照里的断言列表。"""
+    snap = read_latest_snapshot(data_dir)
+    if not snap:
+        return []
+    raw = snap[1].get("rows")
+    if not isinstance(raw, list):
+        return []
+    return [r for r in raw if isinstance(r, dict)]
+
+
+def set_override_for_id(
+    data_dir: Path | str,
+    assertion_id: str,
+    status: str,
+    note: str = "",
+    *,
+    updated_at: str = "",
+) -> dict:
+    """把 UI/CLI 传入的断言编号解析成稳定内容+来源身份后落盘。
+
+    能解析到已发布断言时，键为 `profile.row_identity` 生成的稳定身份；
+    解析不到时仍保存为旧编号键，但标记 `resolved=False`，重算时不会静默套用。
+    """
+    from . import profile as profile_mod
+
+    aid = str(assertion_id or "").strip()
+    if not aid:
+        raise ValueError("assertion_id 不能为空")
+    overrides = load_overrides(data_dir)
+    rows = read_published_rows(data_dir)
+    match = profile_mod.find_row_by_assertion_id(rows, aid)
+
+    if match is not None:
+        ident = profile_mod.row_identity(match)
+        entry = profile_mod.build_override_entry(
+            match, status, note, assertion_id=aid, updated_at=updated_at
+        )
+        # 旧编号键若存在，迁移后删除，避免同一裁决出现两份
+        overrides.pop(aid, None)
+        overrides[ident] = entry
+        save_overrides(data_dir, overrides)
+        return {"key": ident, "entry": entry, "resolved": True, "identity": ident}
+
+    if aid.startswith("ov:"):
+        entry = dict(overrides.get(aid) or {})
+        entry.update({
+            "status": status,
+            "note": str(note or ""),
+            "updated_at": updated_at,
+            "identity": aid,
+            "resolved": True,
+        })
+        overrides[aid] = entry
+        save_overrides(data_dir, overrides)
+        return {"key": aid, "entry": entry, "resolved": True, "identity": aid}
+
+    entry = {
+        "status": status,
+        "note": str(note or ""),
+        "updated_at": updated_at,
+        "identity": "",
+        "assertion_id": aid,
+        "resolved": False,
+    }
+    overrides[aid] = entry
+    save_overrides(data_dir, overrides)
+    return {"key": aid, "entry": entry, "resolved": False, "identity": ""}
+
+
+def delete_override_for_id(data_dir: Path | str, assertion_id: str) -> dict:
+    """按稳定身份 / 断言编号 / 旧键删除裁决，编号对应多条时不猜。"""
+    from . import profile as profile_mod
+
+    aid = str(assertion_id or "").strip()
+    overrides = load_overrides(data_dir)
+    if not aid:
+        return {
+            "key": "",
+            "deleted": False,
+            "ambiguous": False,
+            "count": len(overrides),
+        }
+    removed_key = ""
+    removed: dict | None = None
+
+    if aid in overrides:
+        removed_key = aid
+        removed = overrides.pop(aid)
+    else:
+        # 优先用当前已发布断言把编号解析成稳定身份
+        match = profile_mod.find_row_by_assertion_id(read_published_rows(data_dir), aid)
+        if match is not None:
+            ident = profile_mod.row_identity(match)
+            if ident in overrides:
+                removed_key = ident
+                removed = overrides.pop(ident)
+
+        if removed is None:
+            matches = [
+                k for k, v in overrides.items()
+                if isinstance(v, dict)
+                and (str(v.get("identity") or "") == aid
+                     or str(v.get("assertion_id") or "") == aid)
+            ]
+            if len(matches) == 1:
+                removed_key = matches[0]
+                removed = overrides.pop(matches[0])
+            elif len(matches) > 1:
+                return {
+                    "key": "",
+                    "deleted": False,
+                    "ambiguous": True,
+                    "count": len(overrides),
+                }
+
+    if removed is not None:
+        save_overrides(data_dir, overrides)
+    return {
+        "key": removed_key,
+        "deleted": removed is not None,
+        "ambiguous": False,
+        "count": len(overrides),
+    }
+
+
 def write_snapshot(data_dir: Path | str, label: str, payload: dict) -> Path:
     p = root(data_dir) / "snapshots" / f"{safe_filename(label)}.json"
     atomic_write_json(p, payload)
     return p
+
+
+def read_snapshots(data_dir: Path | str) -> list[tuple[str, dict]]:
+    """读取全部快照，按 `generated_at` 升序（缺失时按标签）排列。"""
+    snap_dir = root(data_dir) / "snapshots"
+    if not snap_dir.is_dir():
+        return []
+    out: list[tuple[str, dict]] = []
+    for p in snap_dir.glob("*.json"):
+        if not p.is_file():
+            continue
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if isinstance(data, dict):
+            out.append((p.stem, data))
+    out.sort(key=lambda item: (str(item[1].get("generated_at") or ""), item[0]))
+    return out
 
 
 def read_latest_snapshot(

@@ -227,3 +227,17 @@ def test_render_index_sorting_links_and_health():
         diff_summary=diff_summary,
         health=health,
     ) == md
+
+
+def test_render_index_reports_incomplete_recompute():
+    health = {
+        "total_sessions": 3,
+        "extracted_chunks": 9,
+        "failed_chunks": 0,
+        "recompute_incomplete_count": 2,
+        "recompute_incomplete": ["s1", "s2"],
+        "verify_status": "需注意（2 项）",
+    }
+    md = views.render_index([], [], health=health)
+    assert "重算不完整场次：2" in md
+    assert "已保留上次较完整结果" in md

@@ -26,14 +26,14 @@ import json
 import os
 import sys
 import time
-from collections import Counter, defaultdict
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from pathlib import Path
 
 from ..config import OUTPUT_DIR
 from . import blocks as blocks_mod
-from . import extract, profile, registry, schema, store, verify, views
+from . import extract, profile, registry, schema, service as service_mod, store, verify
 
 
 def _data_dir(arg: str | None) -> Path:
@@ -361,12 +361,26 @@ def cmd_build(args) -> int:
             dropped=dropped_total,
             drop_reasons=dict(drop_reasons),
         )
+        published_rows = store.read_latest_snapshot_rows(data_dir)
+        if not published_rows:
+            published_rows = store.read_published_rows(data_dir)
+        render_overrides, storage_overrides, migration = profile.normalize_overrides(
+            overrides,
+            rows_all,
+            published_rows,
+            published_rows_for=service_mod.published_rows_resolver(data_dir, published_rows),
+        )
+        if migration.get("changed"):
+            try:
+                store.save_overrides(data_dir, storage_overrides)
+            except OSError:
+                pass
         text = profile.render(
             entity,
             rows_all,
             stats,
             uncovered=sorted(uncovered),
-            overrides=overrides or None,
+            overrides=render_overrides or None,
         )
         p = store.write_profile(data_dir, entity.key, text)
         store.write_report(
@@ -461,10 +475,38 @@ def _process_full_session(
         "drop_reasons": dict(Counter(d["reason"] for d in dropped)),
         "dropped_samples": dropped[:20],
         "error_samples": res.error_samples[:5],
+        "cancelled": res.cancelled,
     }
+
+    existing_meta = store.read_full_session_meta(data_dir, sd.session)
+    preserve = store.should_preserve_full_session(
+        existing_meta=existing_meta,
+        existing_rows_present=store.has_full_session_rows(data_dir, sd.session),
+        digest_sha=sd.sha,
+        new_meta=meta,
+    )
+    if preserve:
+        return {
+            "session": sd.session,
+            "rows": store.read_full_session_rows(data_dir, sd.session),
+            "dropped": [],
+            "meta": existing_meta,
+            "preserved": True,
+            "recompute_incomplete": True,
+            "incomplete_reason": store.describe_incomplete(meta),
+        }
+
     store.write_full_session_rows(data_dir, sd.session, kept)
     store.write_full_session_meta(data_dir, sd.session, meta)
-    return {"session": sd.session, "rows": kept, "dropped": dropped, "meta": meta}
+    return {
+        "session": sd.session,
+        "rows": kept,
+        "dropped": dropped,
+        "meta": meta,
+        "preserved": False,
+        "recompute_incomplete": store.meta_is_incomplete(meta),
+        "incomplete_reason": store.describe_incomplete(meta),
+    }
 
 
 def _dedupe_entity_rows(rows: list[dict], prefix: str) -> tuple[list[dict], int]:
@@ -498,7 +540,6 @@ def cmd_build_all(args) -> int:
 
     cfg = _load_llm_optional(data_dir, args)
     resolver = registry.build_resolver(store.root(data_dir) / "entities.json")
-    overrides = store.load_overrides(data_dir)
     school_hints = [e.key for e in registry.curated_schools()]
     topic_names = [t.key for t in resolver.topics()]
 
@@ -612,8 +653,16 @@ def cmd_build_all(args) -> int:
                 probs.append(f"{sd.session}:truncated({m['truncated_chunks']})")
             if m["missing_chunks"]:
                 probs.append(f"{sd.session}:not_fetched({m['missing_chunks']}块未抽)")
+            if out.get("recompute_incomplete"):
+                reason = out.get("incomplete_reason") or "本次重算结果不完整"
+                probs.append(f"{sd.session}:recompute_incomplete({reason})")
+            if out.get("preserved"):
+                probs.append(f"{sd.session}:preserved_previous")
             if probs:
-                problems_by_session[sd.session] = probs
+                existing = problems_by_session.setdefault(sd.session, [])
+                for p in probs:
+                    if p not in existing:
+                        existing.append(p)
             else:
                 problems_by_session.pop(sd.session, None)
             print(
@@ -622,171 +671,26 @@ def cmd_build_all(args) -> int:
                 + (f" | ⚠ {probs}" if probs else "")
             )
 
-    # 汇总全量断言，按 (kind, entity) 分组渲染
-    grouped: dict[tuple[str, str], list[dict]] = defaultdict(list)
-    total_dropped = 0
-    drop_reasons_all: Counter = Counter()
-    total_chunks = 0
-    cached_chunks_total = 0
-    failed_chunks_total = 0
-    missing_chunks_total = 0
-
-    for sess in sorted(session_outcomes):
-        out = session_outcomes[sess]
-        m = out["meta"]
-        total_chunks += int(m.get("chunks") or 0)
-        cached_chunks_total += int(m.get("cached_chunks") or 0)
-        failed_chunks_total += int(m.get("parse_errors") or 0)
-        missing_chunks_total += int(m.get("missing_chunks") or 0)
-        total_dropped += int(m.get("dropped") or 0)
-        drop_reasons_all.update(m.get("drop_reasons") or {})
-        for row in out["rows"]:
-            kind = str(row.get("kind") or "school")
-            ent_key = str(row.get("entity") or row.get("entity_raw") or "").strip()
-            if ent_key:
-                grouped[(kind, ent_key)].append(row)
-
-    all_assigned_rows: list[dict] = []
-    school_summaries: list[dict] = []
-    topic_summaries: list[dict] = []
-
-    for (kind, ent_key), rows in sorted(grouped.items()):
-        ent = resolver.get(ent_key)
-        if ent is None:
-            ent = registry.Entity(
-                key=ent_key,
-                type="专题" if kind == "topic" else "学校",
-                kind=kind,
-                aliases=[ent_key],
-            )
-        assigned, _merged = _dedupe_entity_rows(rows, ent.id_prefix())
-        all_assigned_rows.extend(assigned)
-
-        sess_set = {
-            str((r.get("anchor") or {}).get("session") or "")
-            for r in assigned
-            if (r.get("anchor") or {}).get("session")
-        }
-        conflicts = profile.find_conflicts(assigned)
-        stats = profile.ProfileStats(
-            sessions=len(sess_set),
-            rows=len(assigned),
-            dropped=0,
-            drop_reasons={},
-        )
-        md_text = profile.render(ent, assigned, stats, overrides=overrides or None)
-        rel_dir = "topics" if kind == "topic" else "schools"
-        store.write_named_markdown(data_dir, f"{rel_dir}/{ent.filename}.md", md_text)
-
-        summary_item = {
-            "key": ent.key,
-            "filename": ent.filename,
-            "kind": kind,
-            "sessions": len(sess_set),
-            "rows": len(assigned),
-            "conflicts": len(conflicts),
-        }
-        if kind == "topic":
-            topic_summaries.append(summary_item)
-        else:
-            school_summaries.append(summary_item)
-
-    # 全量断言落盘（供 verify-all 与外部检索）
-    all_assigned_rows.sort(
-        key=lambda r: (
-            str(r.get("kind") or ""),
-            str(r.get("entity") or ""),
-            str(r.get("id") or ""),
-        )
-    )
-    jsonl_body = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in all_assigned_rows)
-    store.atomic_write_text(store.root(data_dir) / "all_assertions.jsonl", jsonl_body)
-
-    # 视图 1：招生动作与时间节点日历
-    cal_rows = [r for r in all_assigned_rows if r.get("attr") in ("招生动作", "时间节点")]
-    store.write_named_markdown(data_dir, "calendar.md", views.render_calendar(all_assigned_rows))
-
-    # 视图 2：增量周报 Diff（与最近一份历史 snapshot 对比）
-    cur_label = datetime.now().strftime("%Y%m%d")
-    prev_snap = store.read_latest_snapshot(data_dir, exclude_label=cur_label)
-    prev_label = prev_snap[0] if prev_snap else ""
-    prev_rows = (prev_snap[1].get("rows") or []) if prev_snap else []
-    diff = views.compute_diff(prev_rows, all_assigned_rows)
-    store.write_named_markdown(
+    # 跨磁盘全量场次汇总（即使本次只处理部分场次/失败/取消，也保留历史与较完整结果）
+    result = service_mod.aggregate_and_render(
         data_dir,
-        "weekly_diff.md",
-        views.render_diff(diff, prev_label=prev_label, cur_label=cur_label),
+        transcripts,
+        resolver,
+        extra_problems=problems_by_session,
+        write_snapshot=not args.no_snapshot,
     )
-
-    if not args.no_snapshot:
-        store.write_snapshot(
-            data_dir,
-            cur_label,
-            {
-                "label": cur_label,
-                "generated_at": datetime.now().isoformat(timespec="seconds"),
-                "sessions_total": len(sessions),
-                "rows_count": len(all_assigned_rows),
-                "rows": all_assigned_rows,
-            },
-        )
-
-    # 视图 3：总导航 INDEX.md
-    problems = sorted(p for plist in problems_by_session.values() for p in plist)
-    extracted_chunks = sum(
-        int((session_outcomes[s]["meta"].get("cached_chunks") or 0))
-        + int((session_outcomes[s]["meta"].get("fetched_chunks") or 0))
-        for s in session_outcomes
-    )
-    verify_status = "通过（0 异常）" if not problems else f"需注意（{len(problems)} 项）"
-    health = {
-        "total_sessions": len(sessions),
-        "sessions_total": len(sessions),
-        "sessions_complete": sum(
-            1
-            for s in sessions
-            if s.session in session_outcomes and s.session not in problems_by_session
-        ),
-        "extracted_chunks": extracted_chunks,
-        "chunks_total": total_chunks,
-        "chunks_cached": cached_chunks_total,
-        "failed_chunks": failed_chunks_total + missing_chunks_total,
-        "chunks_failed": failed_chunks_total,
-        "chunks_missing": missing_chunks_total,
-        "kept_rows": len(all_assigned_rows),
-        "dropped_rows": total_dropped,
-        "dropped_total": total_dropped,
-        "drop_reasons": dict(drop_reasons_all),
-        "verify_status": verify_status,
-        "problems": problems,
-    }
-    index_md = views.render_index(
-        school_summaries,
-        topic_summaries,
-        calendar_count=len(cal_rows),
-        diff_summary=diff.get("stats"),
-        health=health,
-    )
-    index_path = store.write_named_markdown(data_dir, "INDEX.md", index_md)
-
-    store.atomic_write_json(
-        store.root(data_dir) / "full_report.json",
-        {
-            "generated_at": datetime.now().isoformat(timespec="seconds"),
-            "schools_count": len(school_summaries),
-            "topics_count": len(topic_summaries),
-            "assertions_count": len(all_assigned_rows),
-            "calendar_count": len(cal_rows),
-            "diff_stats": diff.get("stats"),
-            "health": health,
-            "schools": sorted(school_summaries, key=lambda x: (-x["sessions"], -x["rows"], x["key"])),
-            "topics": sorted(topic_summaries, key=lambda x: (-x["rows"], x["key"])),
-        },
-    )
+    health = result["health"]
+    problems = health.get("problems") or []
+    school_summaries = result["schools"]
+    topic_summaries = result["topics"]
+    index_path = result["index_path"]
+    total_dropped = int(health.get("dropped_rows") or 0)
+    all_rows_count = int(health.get("kept_rows") or 0)
+    cal_count = int(result.get("calendar_count") or 0)
 
     print(
         f"[build-all] 完成 | 学校 {len(school_summaries)} 所 / 专题 {len(topic_summaries)} 个 / "
-        f"总断言 {len(all_assigned_rows)} 条 / 招生节点 {len(cal_rows)} 条 | 丢弃 {total_dropped}"
+        f"总断言 {all_rows_count} 条 / 招生节点 {cal_count} 条 | 丢弃 {total_dropped}"
     )
     print(f"            总导航 -> {index_path}")
     if problems:
@@ -865,21 +769,41 @@ def cmd_verify_all(args) -> int:
 
 
 def cmd_override(args) -> int:
-    """记录人工核实裁决（confirmed / refuted），下次 --no-fetch 构建即置顶生效。"""
+    """记录人工核实裁决（confirmed / refuted），绑定稳定内容+来源身份。
+
+    UI/CLI 仍用断言编号（如 HS-001）；落盘时解析成稳定身份，避免新场次
+    插入导致编号漂移后把裁决套到另一条断言上。
+    """
     data_dir = _data_dir(args.data_dir)
-    overrides = store.load_overrides(data_dir)
+    if not str(args.id or "").strip():
+        raise SystemExit("断言 ID 不能为空")
     if args.delete:
-        removed = overrides.pop(args.id, None)
-        store.save_overrides(data_dir, overrides)
-        print(f"已删除裁决：{args.id}" if removed is not None else f"未找到裁决：{args.id}")
+        result = store.delete_override_for_id(data_dir, args.id)
+        if result.get("ambiguous"):
+            print(f"编号 {args.id} 对应多条裁决，未删除；请改用稳定身份删除")
+        elif result["deleted"]:
+            print(f"已删除裁决：{args.id}")
+        else:
+            print(f"未找到裁决：{args.id}")
         return 0
-    overrides[args.id] = {
-        "status": args.status,
-        "note": args.note or "",
-        "updated_at": datetime.now().isoformat(timespec="seconds"),
-    }
-    p = store.save_overrides(data_dir, overrides)
-    print(f"已记录裁决 {args.id} -> {args.status}（{p}）")
+
+    result = store.set_override_for_id(
+        data_dir,
+        args.id,
+        args.status,
+        args.note or "",
+        updated_at=datetime.now().isoformat(timespec="seconds"),
+    )
+    if result["resolved"]:
+        print(
+            f"已记录裁决 {args.id} -> {args.status}"
+            f"（稳定身份 {result['identity']}，{store.overrides_path(data_dir)}）"
+        )
+    else:
+        print(
+            f"已保存裁决 {args.id} -> {args.status}，但未匹配到已发布断言，"
+            "暂不生效（避免编号漂移后误套用）"
+        )
     return 0
 
 
@@ -894,11 +818,12 @@ def cmd_status(args) -> int:
     if full_rep.exists():
         fr = json.loads(full_rep.read_text(encoding="utf-8"))
         h = fr.get("health") or {}
+        ri = int(h.get("recompute_incomplete_count") or 0)
         print(
             f"[全量双轴] 学校 {fr.get('schools_count', 0)} 所 / 专题 {fr.get('topics_count', 0)} 个 | "
             f"断言 {fr.get('assertions_count', 0)} 条 | 招生节点 {fr.get('calendar_count', 0)} 条 | "
             f"完整场次 {h.get('sessions_complete', 0)}/{h.get('sessions_total', 0)} | "
-            f"问题 {len(h.get('problems') or [])}"
+            f"重算不完整 {ri} 场 | 问题 {len(h.get('problems') or [])}"
         )
 
     for d in sorted(p for p in base.iterdir() if p.is_dir()):

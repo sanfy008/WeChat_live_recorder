@@ -387,6 +387,12 @@ def render_index(
         out.append(f"- 总场次：{total_sessions}")
         out.append(f"- 已抽取分块：{extracted_chunks}")
         out.append(f"- 异常/失败分块：{failed_chunks}")
+        recompute_incomplete = _int_field(health, "recompute_incomplete_count")
+        if recompute_incomplete:
+            out.append(
+                f"- 重算不完整场次：{recompute_incomplete}"
+                "（本次重算缺块/取消，已保留上次较完整结果）"
+            )
         out.append(f"- 核验状态：{verify_status}")
         if health.get("kept_rows") is not None or health.get("dropped_rows") is not None:
             out.append(

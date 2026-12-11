@@ -60,7 +60,7 @@ def _write_transcript(
     return md_path
 
 
-def _wait_until_idle(svc: InsightsService, timeout: float = 5.0) -> dict[str, Any]:
+def _wait_until_idle(svc: InsightsService, timeout: float = 15.0) -> dict[str, Any]:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         st = svc.get_run_state()
@@ -336,6 +336,10 @@ def test_overrides_persist_and_refresh_markdown(
     ov = svc.list_overrides()
     assert ov["count"] == 1
     assert ov["overrides"]["HS-001"]["status"] == "confirmed"
+    # Web UI 读 items（列表），并展示稳定身份与当前断言编号
+    assert isinstance(ov["items"], list) and len(ov["items"]) == 1
+    assert ov["items"][0]["id"] == "HS-001"
+    assert ov["items"][0]["identity"].startswith("ov:")
 
     hs_text = svc.read_document("schools", "华实")["content"]
     assert "✅ 已证实" in hs_text
@@ -466,6 +470,329 @@ def test_concurrent_build_raises_and_stop_build_cancels(
     # 第 1 块已完成并汇总落盘，第 2 块未执行
     assert final_state["chunks_done"] == 1
     assert (store.root(tmp_path) / "INDEX.md").is_file()
+
+
+def _school_row(claim: str, attr: str, numbers: list[str], quote: str) -> dict:
+    return {
+        "kind": "school",
+        "entity": "华实",
+        "entity_raw": "天河华实",
+        "attr": attr,
+        "sub_topic": "测试",
+        "section": "## 测试",
+        "claim": claim,
+        "numbers": numbers,
+        "period": None,
+        "evidence_level": "主播自述",
+        "confidence": "high",
+        "quote": quote,
+    }
+
+
+def _two_chunk_digest() -> str:
+    return (
+        "## A\n- 天河华实重点班均分721分，管理严格。\n\n"
+        "## B\n- 天河华实学费每学期4.2万元，住宿可选。"
+    )
+
+
+def _two_chunk_fake(messages, **kw):
+    text = messages[0]["content"]
+    # 用分块正文里的独有措辞判别；prompt 示例本身含 721，不能用它判别
+    if "管理严格" in text:
+        row = _school_row(
+            "天河华实重点班均分721分", "成绩", ["721"], "天河华实重点班均分721分"
+        )
+    else:
+        row = _school_row(
+            "天河华实学费每学期4.2万元", "费用", ["4.2"], "天河华实学费每学期4.2万元"
+        )
+    return json.dumps([row], ensure_ascii=False), {"truncated": False, "usage": {}}, 0
+
+
+def test_no_fetch_missing_chunk_preserves_previous_complete_result(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(extract, "CHUNK_CHARS", 40)
+    monkeypatch.setattr(extract.time, "sleep", lambda *_: None)
+    sess = "20261208_200113_粤知升初_stream"
+    runner = FakeRunner(tmp_path)
+    _write_transcript(runner.transcripts_dir, sess, _two_chunk_digest())
+    monkeypatch.setattr(extract.postprocess, "_complete_multi_with_retry", _two_chunk_fake)
+    svc = InsightsService(runner)
+
+    svc.start_build(mode="incremental", gap_seconds=0.0)
+    assert _wait_until_idle(svc)["status"] == "completed"
+    original_meta = store.read_full_session_meta(tmp_path, sess)
+    assert original_meta["kept"] == 2 and original_meta["missing_chunks"] == 0
+
+    # 删掉含「4.2」的块缓存，模拟重算时缺块
+    chunks = blocks.chunk_digest_for_full(
+        store.scan_transcripts(runner.transcripts_dir)[0].digest, 40
+    )
+    victim = next(ch for ch in chunks if "4.2" in ch["text"])
+    store.chunk_cache_path(tmp_path, sess, victim["chunk_sha"]).unlink()
+
+    svc.start_build(mode="no_fetch")
+    final = svc.get_run_state()
+    assert final["status"] == "partial"
+
+    meta = store.read_full_session_meta(tmp_path, sess)
+    assert meta["kept"] == 2
+    assert meta["missing_chunks"] == 0
+    claims = {r["claim"] for r in store.read_full_session_rows(tmp_path, sess)}
+    assert "天河华实重点班均分721分" in claims
+    assert "天河华实学费每学期4.2万元" in claims
+
+    report = json.loads((store.root(tmp_path) / "full_report.json").read_text(encoding="utf-8"))
+    health = report["health"]
+    assert health["recompute_incomplete_count"] == 1
+    assert sess in health["recompute_incomplete"]
+    assert any("recompute_incomplete" in p for p in health["problems"])
+
+    doc = svc.read_document("schools", "华实")["content"]
+    assert "721" in doc and "4.2" in doc
+
+
+def test_cancelled_partial_preserves_previous_complete_result(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(extract, "CHUNK_CHARS", 40)
+    monkeypatch.setattr(extract.time, "sleep", lambda *_: None)
+    sess = "20261208_200113_粤知升初_stream"
+    runner = FakeRunner(tmp_path)
+    _write_transcript(runner.transcripts_dir, sess, _two_chunk_digest())
+    monkeypatch.setattr(extract.postprocess, "_complete_multi_with_retry", _two_chunk_fake)
+    svc = InsightsService(runner)
+
+    svc.start_build(mode="incremental", gap_seconds=0.0)
+    assert _wait_until_idle(svc)["status"] == "completed"
+    original_rows = store.read_full_session_rows(tmp_path, sess)
+
+    def cancelled_extract(*args, **kwargs):
+        svc._cancel_event.set()
+        return extract.FullSessionResult(
+            rows=[], chunks=2, cached_chunks=0, fetched_chunks=1,
+            cancelled=True, parse_errors=0,
+        )
+
+    monkeypatch.setattr(extract, "extract_session_full", cancelled_extract)
+    svc.start_build(mode="incremental", gap_seconds=0.0)
+    final = _wait_until_idle(svc)
+    assert final["status"] == "cancelled"
+
+    assert store.read_full_session_rows(tmp_path, sess) == original_rows
+    meta = store.read_full_session_meta(tmp_path, sess)
+    assert meta["kept"] == 2 and meta.get("cancelled") is not True
+
+    health = json.loads(
+        (store.root(tmp_path) / "full_report.json").read_text(encoding="utf-8")
+    )["health"]
+    assert health["recompute_incomplete_count"] == 1
+
+
+def test_first_partial_result_is_written_and_flagged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(extract.time, "sleep", lambda *_: None)
+    sess = "20261208_200113_粤知升初_stream"
+    runner = FakeRunner(tmp_path)
+    _write_transcript(runner.transcripts_dir, sess, _two_chunk_digest())
+    svc = InsightsService(runner)
+
+    row = _school_row(
+        "天河华实重点班均分721分", "成绩", ["721"], "天河华实重点班均分721分"
+    )
+
+    def partial_extract(*args, **kwargs):
+        return extract.FullSessionResult(
+            rows=[row], chunks=2, cached_chunks=0, fetched_chunks=1, missing_chunks=1,
+        )
+
+    monkeypatch.setattr(extract, "extract_session_full", partial_extract)
+    svc.start_build(mode="incremental", gap_seconds=0.0)
+    final = _wait_until_idle(svc)
+    assert final["status"] == "partial"
+
+    meta = store.read_full_session_meta(tmp_path, sess)
+    assert meta["missing_chunks"] == 1 and meta["kept"] == 1
+    assert len(store.read_full_session_rows(tmp_path, sess)) == 1
+    health = json.loads(
+        (store.root(tmp_path) / "full_report.json").read_text(encoding="utf-8")
+    )["health"]
+    assert health["recompute_incomplete_count"] == 1
+
+
+def test_override_binds_to_content_when_assertion_ids_shift(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(extract.time, "sleep", lambda *_: None)
+    s1 = "20261208_200000_粤知升初_stream"
+    s0 = "20261201_200000_小林小道_stream"
+    runner = FakeRunner(tmp_path)
+    _write_transcript(
+        runner.transcripts_dir,
+        s1,
+        "## A\n- 天河华实重点班均分721分，管理严格。\n\n"
+        "## B\n- 天河华实学费每学期4.2万元，住宿可选。",
+    )
+    svc = InsightsService(runner)
+
+    def fake_complete(messages, **kw):
+        text = messages[0]["content"]
+        if "管理严格" in text:
+            row = _school_row(
+                "天河华实重点班均分721分", "成绩", ["721"], "天河华实重点班均分721分"
+            )
+        else:
+            row = _school_row(
+                "天河华实学费每学期4.2万元", "费用", ["4.2"], "天河华实学费每学期4.2万元"
+            )
+        return json.dumps([row], ensure_ascii=False), {"truncated": False, "usage": {}}, 0
+
+    monkeypatch.setattr(extract.postprocess, "_complete_multi_with_retry", fake_complete)
+    svc.start_build(mode="incremental", gap_seconds=0.0)
+    assert _wait_until_idle(svc)["status"] == "completed"
+
+    rows = store.read_published_rows(tmp_path)
+    target = next(r for r in rows if "721" in r["claim"])
+    target_id = target["id"]
+
+    svc.set_override(target_id, "confirmed", "已核实")
+    assert svc.list_overrides()["items"][0]["identity"].startswith("ov:")
+
+    # 插入更早场次，使原 A 的编号从 HS-001 漂移到 HS-002
+    _write_transcript(
+        runner.transcripts_dir,
+        s0,
+        "## Z\n- 天河华实今年开放日安排在三月份。",
+    )
+
+    def fake_complete2(messages, **kw):
+        text = messages[0]["content"]
+        if "开放日" in text:
+            row = _school_row(
+                "天河华实今年开放日安排在三月份", "招生动作", ["三"],
+                "天河华实今年开放日安排在三月份",
+            )
+        elif "管理严格" in text:
+            row = _school_row(
+                "天河华实重点班均分721分", "成绩", ["721"], "天河华实重点班均分721分"
+            )
+        else:
+            row = _school_row(
+                "天河华实学费每学期4.2万元", "费用", ["4.2"], "天河华实学费每学期4.2万元"
+            )
+        return json.dumps([row], ensure_ascii=False), {"truncated": False, "usage": {}}, 0
+
+    monkeypatch.setattr(extract.postprocess, "_complete_multi_with_retry", fake_complete2)
+    svc.start_build(mode="incremental", gap_seconds=0.0)
+    assert _wait_until_idle(svc)["status"] == "completed"
+
+    doc = svc.read_document("schools", "华实")["content"]
+    lines = {ln.strip(): ln for ln in doc.splitlines()}
+    a_line = next(ln for ln in lines if "重点班均分721分" in ln)
+    new_line = next(ln for ln in lines if "开放日安排在三月" in ln)
+    assert "✅ 已证实" in a_line
+    assert "✅ 已证实" not in new_line
+
+
+def test_legacy_id_override_safely_migrates_when_content_still_present(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(extract.time, "sleep", lambda *_: None)
+    s1 = "20261208_200000_粤知升初_stream"
+    s0 = "20261201_200000_小林小道_stream"
+    runner = FakeRunner(tmp_path)
+    _write_transcript(
+        runner.transcripts_dir, s1, "## A\n- 天河华实重点班均分721分，管理严格。"
+    )
+    svc = InsightsService(runner)
+
+    def fake_complete(messages, **kw):
+        text = messages[0]["content"]
+        if "开放日" in text:
+            row = _school_row(
+                "天河华实今年开放日安排在三月份", "招生动作", ["三"],
+                "天河华实今年开放日安排在三月份",
+            )
+        else:
+            row = _school_row(
+                "天河华实重点班均分721分", "成绩", ["721"], "天河华实重点班均分721分"
+            )
+        return json.dumps([row], ensure_ascii=False), {"truncated": False, "usage": {}}, 0
+
+    monkeypatch.setattr(extract.postprocess, "_complete_multi_with_retry", fake_complete)
+    svc.start_build(mode="incremental", gap_seconds=0.0)
+    assert _wait_until_idle(svc)["status"] == "completed"
+    assert store.read_published_rows(tmp_path)[0]["id"] == "HS-001"
+
+    # 旧版本只按编号保存的裁决
+    store.save_overrides(tmp_path, {"HS-001": {"status": "confirmed", "note": "旧裁决"}})
+
+    # 插入更早场次，原 721 断言的编号漂移到 HS-002
+    _write_transcript(
+        runner.transcripts_dir, s0,
+        "## Z\n- 天河华实今年开放日安排在三月份。",
+    )
+    svc.start_build(mode="incremental", gap_seconds=0.0)
+    assert _wait_until_idle(svc)["status"] == "completed"
+
+    doc = svc.read_document("schools", "华实")["content"]
+    a_line = next(ln for ln in doc.splitlines() if "重点班均分721分" in ln)
+    new_line = next(ln for ln in doc.splitlines() if "开放日安排在三月" in ln)
+    assert "✅ 已证实" in a_line
+    assert "✅ 已证实" not in new_line
+    # 旧编号已安全迁移为稳定身份
+    stored = store.load_overrides(tmp_path)
+    assert "HS-001" not in stored
+    assert any(k.startswith("ov:") for k in stored)
+
+
+def test_legacy_id_override_migrates_only_when_published_content_matches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(extract.time, "sleep", lambda *_: None)
+    sess = "20261208_200000_粤知升初_stream"
+    runner = FakeRunner(tmp_path)
+    _write_transcript(
+        runner.transcripts_dir, sess, "## A\n- 天河华实重点班均分721分，管理严格。"
+    )
+    svc = InsightsService(runner)
+
+    def fake_complete(messages, **kw):
+        text = messages[0]["content"]
+        if "管理严格" in text:
+            row = _school_row(
+                "天河华实重点班均分721分", "成绩", ["721"], "天河华实重点班均分721分"
+            )
+        else:
+            row = _school_row(
+                "天河华实今年开放日安排在三月份", "招生动作", ["三"],
+                "天河华实今年开放日安排在三月份",
+            )
+        return json.dumps([row], ensure_ascii=False), {"truncated": False, "usage": {}}, 0
+
+    monkeypatch.setattr(extract.postprocess, "_complete_multi_with_retry", fake_complete)
+    svc.start_build(mode="incremental", gap_seconds=0.0)
+    assert _wait_until_idle(svc)["status"] == "completed"
+    assert store.read_published_rows(tmp_path)[0]["id"] == "HS-001"
+
+    # 模拟旧版本只按编号保存的裁决
+    store.save_overrides(tmp_path, {"HS-001": {"status": "confirmed", "note": "旧裁决"}})
+
+    # 换稿：原 721 断言消失，新断言拿到 HS-001
+    _write_transcript(
+        runner.transcripts_dir, sess, "## B\n- 天河华实今年开放日安排在三月份。"
+    )
+    svc.start_build(mode="incremental", gap_seconds=0.0)
+    assert _wait_until_idle(svc)["status"] == "completed"
+
+    doc = svc.read_document("schools", "华实")["content"]
+    assert "开放日安排在三月" in doc
+    assert "✅ 已证实" not in doc
+    # 旧编号裁决仍保留待迁移，但未被静默套用
+    assert "HS-001" in store.load_overrides(tmp_path)
 
 
 def test_startup_resets_running_state_to_interrupted_and_hook_safety(

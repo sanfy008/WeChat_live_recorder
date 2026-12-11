@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from wxlive.insights import cli, extract, registry, store
+from wxlive.insights import blocks, cli, extract, registry, store
 
 ENT = registry.Entity(key="华实", prefix="HS", aliases=["华实"])
 
@@ -215,6 +215,178 @@ def test_reused_sessions_not_double_counted_and_force_works(tmp_path, monkeypatc
     cli.main(["build", "--data-dir", str(tmp_path), "--entity", "华实",
               "--transcripts", str(base), "--round-wait", "0", "--force"])
     assert calls["n"] == 4
+
+
+def _cli_row(claim: str, attr: str, numbers: list[str], quote: str) -> dict:
+    return {
+        "kind": "school",
+        "entity": "华实",
+        "entity_raw": "天河华实",
+        "attr": attr,
+        "sub_topic": "测试",
+        "section": "## 测试",
+        "claim": claim,
+        "numbers": numbers,
+        "period": None,
+        "evidence_level": "主播自述",
+        "confidence": "high",
+        "quote": quote,
+    }
+
+
+def _build_all(tmp_path, base, *extra):
+    return cli.main([
+        "build-all", "--data-dir", str(tmp_path), "--transcripts", str(base),
+        "--gap", "0", "--round-wait", "0", *extra,
+    ])
+
+
+def test_build_all_session_subset_keeps_previous_sessions(tmp_path, monkeypatch):
+    """回归：build-all 只处理子集时，汇总必须跨磁盘保留其他历史场次。"""
+    import json
+
+    base = tmp_path / "transcripts"
+    s1 = "20261201_200000_粤知升初_stream"
+    s2 = "20261202_200000_小林小道_stream"
+    for sess, digest in (
+        (s1, "## A\n- 天河华实重点班均分721分，管理严格。"),
+        (s2, "## B\n- 天河华实学费每学期4.2万元，住宿可选。"),
+    ):
+        d = base / sess
+        d.mkdir(parents=True)
+        (d / "a.md").write_text("# AI 整理要点\n\n" + digest + "\n", encoding="utf-8")
+
+    monkeypatch.setattr(cli, "_load_llm", lambda d, **kw: extract.LlmConfig("e", "k", "m"))
+
+    def fake_complete(messages, **kw):
+        text = messages[0]["content"]
+        if "管理严格" in text:
+            row = _cli_row("天河华实重点班均分721分", "成绩", ["721"],
+                           "天河华实重点班均分721分")
+        else:
+            row = _cli_row("天河华实学费每学期4.2万元", "费用", ["4.2"],
+                           "天河华实学费每学期4.2万元")
+        return json.dumps([row], ensure_ascii=False), {"truncated": False, "usage": {}}, 0
+
+    monkeypatch.setattr(extract.postprocess, "_complete_multi_with_retry", fake_complete)
+    assert _build_all(tmp_path, base) == 0
+
+    def claims():
+        return {r["claim"] for r in store.read_published_rows(tmp_path)}
+
+    assert claims() == {"天河华实重点班均分721分", "天河华实学费每学期4.2万元"}
+
+    # 只处理 s2 的秒级重算：s1 不应从汇总里消失
+    rc = _build_all(tmp_path, base, "--session", s2, "--no-fetch")
+    assert rc == 0
+    assert claims() == {"天河华实重点班均分721分", "天河华实学费每学期4.2万元"}
+    doc = (store.root(tmp_path) / "schools" / "华实.md").read_text(encoding="utf-8")
+    assert "721" in doc and "4.2" in doc
+
+
+def test_build_all_no_fetch_missing_chunk_preserves_previous(tmp_path, monkeypatch):
+    """回归：no-fetch 缺块时不得用部分结果覆盖已完整的场次。"""
+    import json
+
+    monkeypatch.setattr(extract, "CHUNK_CHARS", 40)
+    base = tmp_path / "transcripts"
+    sess = "20261208_200113_粤知升初_stream"
+    d = base / sess
+    d.mkdir(parents=True)
+    digest = (
+        "## A\n- 天河华实重点班均分721分，管理严格。\n\n"
+        "## B\n- 天河华实学费每学期4.2万元，住宿可选。"
+    )
+    (d / "a.md").write_text("# AI 整理要点\n\n" + digest + "\n", encoding="utf-8")
+
+    monkeypatch.setattr(cli, "_load_llm", lambda x, **kw: extract.LlmConfig("e", "k", "m"))
+
+    def fake_complete(messages, **kw):
+        text = messages[0]["content"]
+        if "管理严格" in text:
+            row = _cli_row("天河华实重点班均分721分", "成绩", ["721"],
+                           "天河华实重点班均分721分")
+        else:
+            row = _cli_row("天河华实学费每学期4.2万元", "费用", ["4.2"],
+                           "天河华实学费每学期4.2万元")
+        return json.dumps([row], ensure_ascii=False), {"truncated": False, "usage": {}}, 0
+
+    monkeypatch.setattr(extract.postprocess, "_complete_multi_with_retry", fake_complete)
+    assert _build_all(tmp_path, base) == 0
+    original = store.read_full_session_meta(tmp_path, sess)
+    assert original["kept"] == 2
+
+    chunks = blocks.chunk_digest_for_full(
+        store.scan_transcripts(base)[0].digest, 40
+    )
+    victim = next(ch for ch in chunks if "住宿可选" in ch["text"])
+    store.chunk_cache_path(tmp_path, sess, victim["chunk_sha"]).unlink()
+
+    rc = _build_all(tmp_path, base, "--no-fetch")
+    assert rc == 1  # 不完整必须进入 problems/退出码
+
+    meta = store.read_full_session_meta(tmp_path, sess)
+    assert meta["kept"] == 2 and meta["missing_chunks"] == 0
+    claims = {r["claim"] for r in store.read_full_session_rows(tmp_path, sess)}
+    assert "天河华实学费每学期4.2万元" in claims
+    health = json.loads(
+        (store.root(tmp_path) / "full_report.json").read_text(encoding="utf-8")
+    )["health"]
+    assert health["recompute_incomplete_count"] == 1
+
+
+def test_cli_override_binds_to_content_across_renumbering(tmp_path, monkeypatch):
+    """CLI 裁决在断言编号漂移后仍绑定原内容，而不是套到新编号上。"""
+    import json
+
+    base = tmp_path / "transcripts"
+    s1 = "20261208_200000_粤知升初_stream"
+    s0 = "20261201_200000_小林小道_stream"
+    d = base / s1
+    d.mkdir(parents=True)
+    (d / "a.md").write_text(
+        "# AI 整理要点\n\n## A\n- 天河华实重点班均分721分，管理严格。\n\n"
+        "## B\n- 天河华实学费每学期4.2万元，住宿可选。\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(cli, "_load_llm", lambda x, **kw: extract.LlmConfig("e", "k", "m"))
+
+    def fake_complete(messages, **kw):
+        text = messages[0]["content"]
+        if "开放日" in text:
+            row = _cli_row("天河华实今年开放日安排在三月份", "招生动作", ["三"],
+                           "天河华实今年开放日安排在三月份")
+        elif "管理严格" in text:
+            row = _cli_row("天河华实重点班均分721分", "成绩", ["721"],
+                           "天河华实重点班均分721分")
+        else:
+            row = _cli_row("天河华实学费每学期4.2万元", "费用", ["4.2"],
+                           "天河华实学费每学期4.2万元")
+        return json.dumps([row], ensure_ascii=False), {"truncated": False, "usage": {}}, 0
+
+    monkeypatch.setattr(extract.postprocess, "_complete_multi_with_retry", fake_complete)
+    assert _build_all(tmp_path, base) == 0
+
+    target = next(r for r in store.read_published_rows(tmp_path) if "721" in r["claim"])
+    assert cli.main([
+        "override", "--data-dir", str(tmp_path),
+        "--id", target["id"], "--status", "confirmed", "--note", "已核实",
+    ]) == 0
+
+    d0 = base / s0
+    d0.mkdir(parents=True)
+    (d0 / "a.md").write_text(
+        "# AI 整理要点\n\n## Z\n- 天河华实今年开放日安排在三月份。\n",
+        encoding="utf-8",
+    )
+    assert _build_all(tmp_path, base) == 0
+
+    doc = (store.root(tmp_path) / "schools" / "华实.md").read_text(encoding="utf-8")
+    a_line = next(ln for ln in doc.splitlines() if "重点班均分721分" in ln)
+    new_line = next(ln for ln in doc.splitlines() if "开放日安排在三月" in ln)
+    assert "✅ 已证实" in a_line
+    assert "✅ 已证实" not in new_line
 
 
 def test_build_all_dual_axis_end_to_end_verify_and_override(tmp_path, monkeypatch):

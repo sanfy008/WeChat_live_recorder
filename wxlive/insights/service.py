@@ -91,6 +91,304 @@ def _dedupe_entity_rows(rows: list[dict], prefix: str) -> tuple[list[dict], int]
     return profile.assign_ids(deduped, prefix), len(merged)
 
 
+def published_rows_resolver(data_dir: Path, default_rows: list[dict]):
+    """按裁决 `updated_at` 选出「记录裁决时已发布」的那份快照。
+
+    旧编号只在当时那份快照里唯一对应、且内容仍在本次聚合结果中时才迁移。
+    没有更早快照时返回空列表（宁可不套用，也不拿新快照的编号猜）。
+    """
+    snapshots = store.read_snapshots(data_dir)
+
+    def resolve(entry: dict) -> list[dict]:
+        ts = str(entry.get("updated_at") or "").strip()
+        if not ts:
+            # 旧数据可能没有时间戳：退回最近快照，但仍受内容身份校验约束
+            return default_rows
+        eligible = [
+            payload for _label, payload in snapshots
+            if str(payload.get("generated_at") or "")
+            and str(payload.get("generated_at") or "") <= ts
+        ]
+        if not eligible:
+            return []
+        payload = max(eligible, key=lambda p: str(p.get("generated_at") or ""))
+        raw = payload.get("rows")
+        return [r for r in raw if isinstance(r, dict)] if isinstance(raw, list) else []
+
+    return resolve
+
+
+def _load_render_overrides(
+    data_dir: Path,
+    rows: list[dict],
+) -> dict[str, dict]:
+    """加载并安全归一人工裁决；仅在可安全对应时迁移旧编号。"""
+    raw = store.load_overrides(data_dir)
+    if not raw:
+        return {}
+    published_rows = store.read_latest_snapshot_rows(data_dir)
+    if not published_rows:
+        published_rows = store.read_published_rows(data_dir)
+    render_overrides, storage_overrides, info = profile.normalize_overrides(
+        raw,
+        rows,
+        published_rows,
+        published_rows_for=published_rows_resolver(data_dir, published_rows),
+    )
+    if info.get("changed"):
+        try:
+            store.save_overrides(data_dir, storage_overrides)
+        except OSError:
+            pass
+    return render_overrides
+
+
+def aggregate_and_render(
+    data_dir: Path,
+    transcripts_dir: Path,
+    resolver: registry.EntityResolver,
+    *,
+    extra_problems: dict[str, list[str]] | None = None,
+    write_snapshot: bool = True,
+) -> dict[str, Any]:
+    """跨磁盘全量场次汇总渲染（服务与 CLI 共用）。
+
+    无论本次只处理了部分场次、取消还是部分失败，都以磁盘上已落盘的
+    `full_sessions/*` 为准汇总，确保历史场次与较完整的旧结果不会被抹掉。
+    """
+    root_dir = store.root(data_dir)
+    disk_sessions = store.scan_transcripts(transcripts_dir)
+    disk_names = [sd.session for sd in disk_sessions]
+
+    full_sessions_dir = root_dir / "full_sessions"
+    persisted_names: list[str] = []
+    if full_sessions_dir.is_dir():
+        for d in sorted(full_sessions_dir.iterdir()):
+            if d.is_dir() and ((d / "assertions.jsonl").is_file() or (d / "meta.json").is_file()):
+                persisted_names.append(d.name)
+
+    all_session_names = sorted(set(disk_names) | set(persisted_names))
+
+    grouped: dict[tuple[str, str], list[dict]] = defaultdict(list)
+    problems_by_session: dict[str, list[str]] = {
+        k: list(v) for k, v in (extra_problems or {}).items()
+    }
+    total_dropped = 0
+    drop_reasons_all: Counter = Counter()
+    total_chunks = 0
+    cached_chunks_total = 0
+    fetched_chunks_total = 0
+    failed_chunks_total = 0
+    missing_chunks_total = 0
+    sessions_complete = 0
+
+    loaded_any_session_rows = False
+    for sess in all_session_names:
+        rows = store.read_full_session_rows(data_dir, sess)
+        meta = store.read_full_session_meta(data_dir, sess)
+        if rows:
+            loaded_any_session_rows = True
+        for row in rows:
+            kind = str(row.get("kind") or "school")
+            ent_key = str(row.get("entity") or row.get("entity_raw") or "").strip()
+            if ent_key:
+                grouped[(kind, ent_key)].append(row)
+
+        if meta:
+            total_chunks += int(meta.get("chunks") or 0)
+            cached_chunks_total += int(meta.get("cached_chunks") or 0)
+            fetched_chunks_total += int(meta.get("fetched_chunks") or 0)
+            pe = int(meta.get("parse_errors") or 0)
+            tc = int(meta.get("truncated_chunks") or 0)
+            mc = int(meta.get("missing_chunks") or 0)
+            failed_chunks_total += pe
+            missing_chunks_total += mc
+            total_dropped += int(meta.get("dropped") or 0)
+            drop_reasons_all.update(meta.get("drop_reasons") or {})
+
+            probs: list[str] = []
+            if pe:
+                probs.append(f"{sess}:partial({pe}块失败)")
+            if tc:
+                probs.append(f"{sess}:truncated({tc})")
+            if mc:
+                probs.append(f"{sess}:not_fetched({mc}块未抽)")
+            if meta.get("cancelled"):
+                probs.append(f"{sess}:cancelled")
+            if probs:
+                existing = problems_by_session.setdefault(sess, [])
+                for p in probs:
+                    if p not in existing:
+                        existing.append(p)
+            elif sess not in problems_by_session:
+                sessions_complete += 1
+
+    # 兜底：若尚无 full_sessions 目录但存在 all_assertions.jsonl（如最小测试夹具）
+    all_assertions_file = root_dir / "all_assertions.jsonl"
+    if not loaded_any_session_rows and all_assertions_file.is_file():
+        for line in all_assertions_file.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(row, dict):
+                kind = str(row.get("kind") or "school")
+                ent_key = str(row.get("entity") or row.get("entity_raw") or "").strip()
+                if ent_key:
+                    grouped[(kind, ent_key)].append(row)
+
+    # 先给所有实体分配稳定编号，再归一人工裁决：裁决展示的编号要跟当前发布一致
+    entity_rows: list[tuple[registry.Entity, list[dict]]] = []
+    all_assigned_rows: list[dict] = []
+    for (kind, ent_key), rows in sorted(grouped.items()):
+        ent = resolver.get(ent_key)
+        if ent is None:
+            ent = registry.Entity(
+                key=ent_key,
+                type="专题" if kind == "topic" else "学校",
+                kind=kind,
+                aliases=[ent_key],
+            )
+        assigned, _merged = _dedupe_entity_rows(rows, ent.id_prefix())
+        entity_rows.append((ent, assigned))
+        all_assigned_rows.extend(assigned)
+
+    render_overrides = _load_render_overrides(data_dir, all_assigned_rows)
+    school_summaries: list[dict] = []
+    topic_summaries: list[dict] = []
+
+    for ent, assigned in entity_rows:
+        kind = ent.kind
+        sess_set = {
+            str((r.get("anchor") or {}).get("session") or "")
+            for r in assigned
+            if (r.get("anchor") or {}).get("session")
+        }
+        conflicts = profile.find_conflicts(assigned)
+        stats = profile.ProfileStats(
+            sessions=len(sess_set),
+            rows=len(assigned),
+            dropped=0,
+            drop_reasons={},
+        )
+        md_text = profile.render(
+            ent, assigned, stats, overrides=render_overrides or None
+        )
+        rel_dir = "topics" if kind == "topic" else "schools"
+        store.write_named_markdown(data_dir, f"{rel_dir}/{ent.filename}.md", md_text)
+
+        summary_item = {
+            "key": ent.key,
+            "filename": ent.filename,
+            "kind": kind,
+            "sessions": len(sess_set),
+            "rows": len(assigned),
+            "conflicts": len(conflicts),
+        }
+        if kind == "topic":
+            topic_summaries.append(summary_item)
+        else:
+            school_summaries.append(summary_item)
+
+    all_assigned_rows.sort(
+        key=lambda r: (
+            str(r.get("kind") or ""),
+            str(r.get("entity") or ""),
+            str(r.get("id") or ""),
+        )
+    )
+    jsonl_body = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in all_assigned_rows)
+    store.atomic_write_text(all_assertions_file, jsonl_body)
+
+    cal_rows = [r for r in all_assigned_rows if r.get("attr") in views.ACTION_ATTRS]
+    store.write_named_markdown(data_dir, "calendar.md", views.render_calendar(all_assigned_rows))
+
+    cur_label = datetime.now().strftime("%Y%m%d")
+    prev_snap = store.read_latest_snapshot(data_dir, exclude_label=cur_label)
+    prev_label = prev_snap[0] if prev_snap else ""
+    prev_rows = (prev_snap[1].get("rows") or []) if prev_snap else []
+    diff = views.compute_diff(prev_rows, all_assigned_rows)
+    store.write_named_markdown(
+        data_dir,
+        "weekly_diff.md",
+        views.render_diff(diff, prev_label=prev_label, cur_label=cur_label),
+    )
+
+    if write_snapshot:
+        store.write_snapshot(
+            data_dir,
+            cur_label,
+            {
+                "label": cur_label,
+                "generated_at": _now_iso(),
+                "sessions_total": len(disk_sessions),
+                "rows_count": len(all_assigned_rows),
+                "rows": all_assigned_rows,
+            },
+        )
+
+    problems = sorted(p for plist in problems_by_session.values() for p in plist)
+    recompute_incomplete = sorted(
+        sess for sess, plist in problems_by_session.items()
+        if any(":recompute_incomplete(" in p for p in plist)
+    )
+    extracted_chunks = cached_chunks_total + fetched_chunks_total
+    verify_status = "通过（0 异常）" if not problems else f"需注意（{len(problems)} 项）"
+    health = {
+        "total_sessions": len(disk_sessions),
+        "sessions_total": len(disk_sessions),
+        "sessions_complete": sessions_complete,
+        "extracted_chunks": extracted_chunks,
+        "chunks_total": total_chunks,
+        "chunks_cached": cached_chunks_total,
+        "failed_chunks": failed_chunks_total + missing_chunks_total,
+        "chunks_failed": failed_chunks_total,
+        "chunks_missing": missing_chunks_total,
+        "kept_rows": len(all_assigned_rows),
+        "dropped_rows": total_dropped,
+        "dropped_total": total_dropped,
+        "drop_reasons": dict(drop_reasons_all),
+        "recompute_incomplete": recompute_incomplete,
+        "recompute_incomplete_count": len(recompute_incomplete),
+        "verify_status": verify_status,
+        "problems": problems,
+    }
+    index_md = views.render_index(
+        school_summaries,
+        topic_summaries,
+        calendar_count=len(cal_rows),
+        diff_summary=diff.get("stats"),
+        health=health,
+    )
+    index_path = store.write_named_markdown(data_dir, "INDEX.md", index_md)
+
+    report_payload = {
+        "generated_at": _now_iso(),
+        "schools_count": len(school_summaries),
+        "topics_count": len(topic_summaries),
+        "assertions_count": len(all_assigned_rows),
+        "calendar_count": len(cal_rows),
+        "diff_stats": diff.get("stats"),
+        "health": health,
+        "schools": sorted(school_summaries, key=lambda x: (-x["sessions"], -x["rows"], x["key"])),
+        "topics": sorted(topic_summaries, key=lambda x: (-x["rows"], x["key"])),
+    }
+    store.atomic_write_json(root_dir / "full_report.json", report_payload)
+
+    return {
+        "health": health,
+        "schools": school_summaries,
+        "topics": topic_summaries,
+        "calendar_count": len(cal_rows),
+        "diff": diff,
+        "report": report_payload,
+        "index_path": index_path,
+    }
+
+
 class InsightsService:
     """跨场知识库后端服务。"""
 
@@ -197,6 +495,8 @@ class InsightsService:
                 "sessions_total": len(disk_sessions),
                 "sessions_complete": int(health.get("sessions_complete") or 0),
                 "problems_count": len(health.get("problems") or []),
+                "recompute_incomplete_count": int(health.get("recompute_incomplete_count") or 0),
+                "recompute_incomplete": list(health.get("recompute_incomplete") or []),
                 "generated_at": str(report_dict.get("generated_at") or ""),
             },
             "config": {
@@ -442,6 +742,7 @@ class InsightsService:
         no_fetch = mode == "no_fetch"
         active_model_holder = [llm_cfg.model] if llm_cfg.model else []
         problems_by_session: dict[str, list[str]] = {}
+        recompute_incomplete: dict[str, str] = {}
         has_missing_or_failed = False
 
         try:
@@ -527,16 +828,13 @@ class InsightsService:
                     active_model_holder=active_model_holder if active_model_holder else None,
                 )
 
-                # no_fetch 下若本地无 chunk 缓存但已有落盘断言，保留原断言避免被清空
-                existing_rows_file = store.full_session_dir(self.data_dir, sd.session) / "assertions.jsonl"
-                if no_fetch and res.cached_chunks == 0 and res.missing_chunks > 0 and existing_rows_file.is_file():
+                # 取消发生在任何块之前：不写空结果，只记不完整，保留已有产物
+                if res.cancelled and res.fetched_chunks == 0 and res.cached_chunks == 0:
                     has_missing_or_failed = True
+                    recompute_incomplete[sd.session] = "任务取消（尚未处理任何分块）"
                     with self._lock:
                         self._state["sessions_done"] += 1
                         self._persist_state_locked()
-                    continue
-
-                if res.cancelled and res.fetched_chunks == 0 and res.cached_chunks == 0:
                     break
 
                 kept, dropped = verify.check_full_rows(res.rows, sd.digest, resolver)
@@ -581,11 +879,34 @@ class InsightsService:
                     "error_samples": res.error_samples[:5],
                     "cancelled": res.cancelled,
                 }
+                existing_meta = store.read_full_session_meta(self.data_dir, sd.session)
+                preserve = store.should_preserve_full_session(
+                    existing_meta=existing_meta,
+                    existing_rows_present=store.has_full_session_rows(self.data_dir, sd.session),
+                    digest_sha=sd.sha,
+                    new_meta=meta,
+                )
+
+                if preserve:
+                    has_missing_or_failed = True
+                    reason = store.describe_incomplete(meta)
+                    recompute_incomplete[sd.session] = reason
+                    with self._lock:
+                        self._state["sessions_done"] += 1
+                        self._append_log_locked(
+                            f"场次 {sd.session} 本次重算不完整（{reason}），已保留上次较完整结果"
+                        )
+                        self._persist_state_locked()
+                    if res.cancelled:
+                        break
+                    continue
+
                 store.write_full_session_rows(self.data_dir, sd.session, kept)
                 store.write_full_session_meta(self.data_dir, sd.session, meta)
 
-                if res.parse_errors or res.truncated_chunks or res.missing_chunks:
+                if store.meta_is_incomplete(meta):
                     has_missing_or_failed = True
+                    recompute_incomplete[sd.session] = store.describe_incomplete(meta)
 
                 with self._lock:
                     self._state["sessions_done"] += 1
@@ -593,6 +914,13 @@ class InsightsService:
 
                 if res.cancelled:
                     break
+
+            # 本次重算不完整的场次单独标记，health 里能看出「重算不完整」而不是假绿
+            for sess, reason in recompute_incomplete.items():
+                marker = f"{sess}:recompute_incomplete({reason})"
+                plist = problems_by_session.setdefault(sess, [])
+                if marker not in plist:
+                    plist.append(marker)
 
             # 无论是否提前取消或部分失败，均跨磁盘全量场次汇总渲染，确保增量构建不会抹掉历史场次
             self._aggregate_and_render(resolver, problems_by_session)
@@ -629,209 +957,11 @@ class InsightsService:
         resolver: registry.EntityResolver,
         extra_problems: dict[str, list[str]] | None = None,
     ) -> None:
-        root_dir = store.root(self.data_dir)
-        disk_sessions = store.scan_transcripts(self.transcripts_dir)
-        disk_names = [sd.session for sd in disk_sessions]
-
-        full_sessions_dir = root_dir / "full_sessions"
-        persisted_names: list[str] = []
-        if full_sessions_dir.is_dir():
-            for d in sorted(full_sessions_dir.iterdir()):
-                if d.is_dir() and ((d / "assertions.jsonl").is_file() or (d / "meta.json").is_file()):
-                    persisted_names.append(d.name)
-
-        all_session_names = sorted(set(disk_names) | set(persisted_names))
-
-        grouped: dict[tuple[str, str], list[dict]] = defaultdict(list)
-        problems_by_session: dict[str, list[str]] = {
-            k: list(v) for k, v in (extra_problems or {}).items()
-        }
-        total_dropped = 0
-        drop_reasons_all: Counter = Counter()
-        total_chunks = 0
-        cached_chunks_total = 0
-        fetched_chunks_total = 0
-        failed_chunks_total = 0
-        missing_chunks_total = 0
-        sessions_complete = 0
-
-        loaded_any_session_rows = False
-        for sess in all_session_names:
-            rows = store.read_full_session_rows(self.data_dir, sess)
-            meta = store.read_full_session_meta(self.data_dir, sess)
-            if rows:
-                loaded_any_session_rows = True
-            for row in rows:
-                kind = str(row.get("kind") or "school")
-                ent_key = str(row.get("entity") or row.get("entity_raw") or "").strip()
-                if ent_key:
-                    grouped[(kind, ent_key)].append(row)
-
-            if meta:
-                total_chunks += int(meta.get("chunks") or 0)
-                cached_chunks_total += int(meta.get("cached_chunks") or 0)
-                fetched_chunks_total += int(meta.get("fetched_chunks") or 0)
-                pe = int(meta.get("parse_errors") or 0)
-                tc = int(meta.get("truncated_chunks") or 0)
-                mc = int(meta.get("missing_chunks") or 0)
-                failed_chunks_total += pe
-                missing_chunks_total += mc
-                total_dropped += int(meta.get("dropped") or 0)
-                drop_reasons_all.update(meta.get("drop_reasons") or {})
-
-                probs: list[str] = []
-                if pe:
-                    probs.append(f"{sess}:partial({pe}块失败)")
-                if tc:
-                    probs.append(f"{sess}:truncated({tc})")
-                if mc:
-                    probs.append(f"{sess}:not_fetched({mc}块未抽)")
-                if probs:
-                    problems_by_session[sess] = probs
-                elif sess not in problems_by_session and not meta.get("cancelled"):
-                    sessions_complete += 1
-
-        # 兜底：若尚无 full_sessions 目录但存在 all_assertions.jsonl（如最小测试夹具）
-        all_assertions_file = root_dir / "all_assertions.jsonl"
-        if not loaded_any_session_rows and all_assertions_file.is_file():
-            for line in all_assertions_file.read_text(encoding="utf-8").splitlines():
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    row = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if isinstance(row, dict):
-                    kind = str(row.get("kind") or "school")
-                    ent_key = str(row.get("entity") or row.get("entity_raw") or "").strip()
-                    if ent_key:
-                        grouped[(kind, ent_key)].append(row)
-
-        overrides = store.load_overrides(self.data_dir)
-        all_assigned_rows: list[dict] = []
-        school_summaries: list[dict] = []
-        topic_summaries: list[dict] = []
-
-        for (kind, ent_key), rows in sorted(grouped.items()):
-            ent = resolver.get(ent_key)
-            if ent is None:
-                ent = registry.Entity(
-                    key=ent_key,
-                    type="专题" if kind == "topic" else "学校",
-                    kind=kind,
-                    aliases=[ent_key],
-                )
-            assigned, _merged = _dedupe_entity_rows(rows, ent.id_prefix())
-            all_assigned_rows.extend(assigned)
-
-            sess_set = {
-                str((r.get("anchor") or {}).get("session") or "")
-                for r in assigned
-                if (r.get("anchor") or {}).get("session")
-            }
-            conflicts = profile.find_conflicts(assigned)
-            stats = profile.ProfileStats(
-                sessions=len(sess_set),
-                rows=len(assigned),
-                dropped=0,
-                drop_reasons={},
-            )
-            md_text = profile.render(ent, assigned, stats, overrides=overrides or None)
-            rel_dir = "topics" if kind == "topic" else "schools"
-            store.write_named_markdown(self.data_dir, f"{rel_dir}/{ent.filename}.md", md_text)
-
-            summary_item = {
-                "key": ent.key,
-                "filename": ent.filename,
-                "kind": kind,
-                "sessions": len(sess_set),
-                "rows": len(assigned),
-                "conflicts": len(conflicts),
-            }
-            if kind == "topic":
-                topic_summaries.append(summary_item)
-            else:
-                school_summaries.append(summary_item)
-
-        all_assigned_rows.sort(
-            key=lambda r: (
-                str(r.get("kind") or ""),
-                str(r.get("entity") or ""),
-                str(r.get("id") or ""),
-            )
-        )
-        jsonl_body = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in all_assigned_rows)
-        store.atomic_write_text(all_assertions_file, jsonl_body)
-
-        cal_rows = [r for r in all_assigned_rows if r.get("attr") in views.ACTION_ATTRS]
-        store.write_named_markdown(self.data_dir, "calendar.md", views.render_calendar(all_assigned_rows))
-
-        cur_label = datetime.now().strftime("%Y%m%d")
-        prev_snap = store.read_latest_snapshot(self.data_dir, exclude_label=cur_label)
-        prev_label = prev_snap[0] if prev_snap else ""
-        prev_rows = (prev_snap[1].get("rows") or []) if prev_snap else []
-        diff = views.compute_diff(prev_rows, all_assigned_rows)
-        store.write_named_markdown(
+        aggregate_and_render(
             self.data_dir,
-            "weekly_diff.md",
-            views.render_diff(diff, prev_label=prev_label, cur_label=cur_label),
-        )
-
-        store.write_snapshot(
-            self.data_dir,
-            cur_label,
-            {
-                "label": cur_label,
-                "generated_at": _now_iso(),
-                "sessions_total": len(disk_sessions),
-                "rows_count": len(all_assigned_rows),
-                "rows": all_assigned_rows,
-            },
-        )
-
-        problems = sorted(p for plist in problems_by_session.values() for p in plist)
-        extracted_chunks = cached_chunks_total + fetched_chunks_total
-        verify_status = "通过（0 异常）" if not problems else f"需注意（{len(problems)} 项）"
-        health = {
-            "total_sessions": len(disk_sessions),
-            "sessions_total": len(disk_sessions),
-            "sessions_complete": sessions_complete,
-            "extracted_chunks": extracted_chunks,
-            "chunks_total": total_chunks,
-            "chunks_cached": cached_chunks_total,
-            "failed_chunks": failed_chunks_total + missing_chunks_total,
-            "chunks_failed": failed_chunks_total,
-            "chunks_missing": missing_chunks_total,
-            "kept_rows": len(all_assigned_rows),
-            "dropped_rows": total_dropped,
-            "dropped_total": total_dropped,
-            "drop_reasons": dict(drop_reasons_all),
-            "verify_status": verify_status,
-            "problems": problems,
-        }
-        index_md = views.render_index(
-            school_summaries,
-            topic_summaries,
-            calendar_count=len(cal_rows),
-            diff_summary=diff.get("stats"),
-            health=health,
-        )
-        store.write_named_markdown(self.data_dir, "INDEX.md", index_md)
-
-        store.atomic_write_json(
-            root_dir / "full_report.json",
-            {
-                "generated_at": _now_iso(),
-                "schools_count": len(school_summaries),
-                "topics_count": len(topic_summaries),
-                "assertions_count": len(all_assigned_rows),
-                "calendar_count": len(cal_rows),
-                "diff_stats": diff.get("stats"),
-                "health": health,
-                "schools": sorted(school_summaries, key=lambda x: (-x["sessions"], -x["rows"], x["key"])),
-                "topics": sorted(topic_summaries, key=lambda x: (-x["rows"], x["key"])),
-            },
+            self.transcripts_dir,
+            resolver,
+            extra_problems=extra_problems,
         )
 
     def stop_build(self) -> dict[str, Any]:
@@ -909,11 +1039,38 @@ class InsightsService:
 
     def list_overrides(self) -> dict[str, Any]:
         overrides = store.load_overrides(self.data_dir)
+        items: list[dict[str, Any]] = []
+        for key, entry in overrides.items():
+            if not isinstance(entry, dict):
+                continue
+            ident = str(entry.get("identity") or (key if str(key).startswith("ov:") else ""))
+            items.append({
+                "id": str(entry.get("assertion_id") or key),
+                "key": str(key),
+                "identity": ident,
+                "status": str(entry.get("status") or ""),
+                "note": str(entry.get("note") or ""),
+                "updated_at": str(entry.get("updated_at") or ""),
+                "claim": str(entry.get("claim") or ""),
+                "session": str(entry.get("session") or ""),
+                "entity": str(entry.get("entity") or ""),
+                "kind": str(entry.get("kind") or ""),
+                "resolved": bool(ident),
+            })
+        items.sort(key=lambda it: (it["updated_at"], it["id"]), reverse=True)
+        # 兼容旧调用方：overrides 字典仍可按断言编号查到同一条裁决
+        compat = dict(overrides)
+        for key, entry in overrides.items():
+            if not isinstance(entry, dict):
+                continue
+            aid = str(entry.get("assertion_id") or "")
+            if aid and aid not in compat:
+                compat[aid] = entry
         return {
             "ok": True,
-            "count": len(overrides),
-            "items": overrides,
-            "overrides": overrides,
+            "count": len(items),
+            "items": items,
+            "overrides": compat,
         }
 
     def set_override(self, assertion_id: str, status: str, note: str = "") -> dict[str, Any]:
@@ -924,20 +1081,17 @@ class InsightsService:
         if st not in ("confirmed", "refuted"):
             raise ValueError("status 必须为 confirmed 或 refuted")
 
-        overrides = store.load_overrides(self.data_dir)
-        entry = {
-            "status": st,
-            "note": str(note or "").strip(),
-            "updated_at": _now_iso(),
-        }
-        overrides[aid] = entry
-        store.save_overrides(self.data_dir, overrides)
+        result = store.set_override_for_id(
+            self.data_dir, aid, st, str(note or "").strip(), updated_at=_now_iso()
+        )
         refreshed = self._maybe_refresh_views()
         return {
             "ok": True,
             "id": aid,
-            "override": entry,
-            "count": len(overrides),
+            "identity": result["identity"],
+            "resolved": result["resolved"],
+            "override": result["entry"],
+            "count": len(store.load_overrides(self.data_dir)),
             "refreshed": refreshed,
         }
 
@@ -946,15 +1100,14 @@ class InsightsService:
         if not aid:
             raise ValueError("assertion_id 不能为空")
 
-        overrides = store.load_overrides(self.data_dir)
-        removed = overrides.pop(aid, None)
-        store.save_overrides(self.data_dir, overrides)
-        refreshed = self._maybe_refresh_views() if removed is not None else False
+        result = store.delete_override_for_id(self.data_dir, aid)
+        refreshed = self._maybe_refresh_views() if result["deleted"] else False
         return {
             "ok": True,
             "id": aid,
-            "deleted": removed is not None,
-            "count": len(overrides),
+            "deleted": result["deleted"],
+            "ambiguous": bool(result.get("ambiguous")),
+            "count": int(result.get("count") or 0),
             "refreshed": refreshed,
         }
 
