@@ -86,6 +86,7 @@ class App(FetchTabMixin, tk.Tk):
 
     def _build_ui(self) -> None:
         nb = ttk.Notebook(self)
+        self.nb = nb
         nb.pack(fill="both", expand=True, padx=10, pady=(10, 6))
 
         self.tab_record = ttk.Frame(nb)
@@ -104,6 +105,8 @@ class App(FetchTabMixin, tk.Tk):
         self._build_transcribe_tab()
         self._build_settings_tab()
         self._build_log_tab()
+        # 日常主链路是「视频号抓流 → 推给 NAS」，启动默认落在该页少点一次切页
+        nb.select(self.tab_fetch)
 
         # 底部状态栏
         bar = ttk.Frame(self)
@@ -187,7 +190,8 @@ class App(FetchTabMixin, tk.Tk):
         r3.pack(fill="x", padx=10, pady=(0, 10))
         self.auto_stop_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(r3, text="静音自动停止，连续静音", variable=self.auto_stop_var).pack(side="left")
-        self.silence_var = tk.StringVar(value="40")
+        # 2026-12-06 实测 46 秒停顿误断录丢 18 分钟，默认阈值对齐 NAS 端 120 秒
+        self.silence_var = tk.StringVar(value="120")
         ttk.Spinbox(r3, from_=5, to=600, width=5, textvariable=self.silence_var).pack(side="left", padx=4)
         ttk.Label(r3, text="秒（回放播完自动收工，不用守着）", style="Hint.TLabel").pack(side="left")
 
@@ -412,8 +416,12 @@ class App(FetchTabMixin, tk.Tk):
         ttk.Combobox(r, textvariable=self.def_reasoning_var, width=8,
                      state="readonly",
                      values=list(VALID_REASONING_EFFORTS)).pack(side="left", padx=6)
-        ttk.Label(r, text="仅有 none/low/high/max；非法档网关会静默接受但不稳",
-                  style="Hint.TLabel").pack(side="left", padx=6)
+        self.reasoning_hint_label = ttk.Label(
+            r,
+            text=f"仅支持 {'/'.join(VALID_REASONING_EFFORTS)}（max 档已禁用）；非法档网关会静默接受但不稳",
+            style="Hint.TLabel",
+        )
+        self.reasoning_hint_label.pack(side="left", padx=6)
 
         r = ttk.Frame(asrb)
         r.pack(fill="x", padx=10, pady=(0, 8))

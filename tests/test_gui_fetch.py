@@ -1324,3 +1324,37 @@ def test_nas_health_distinguishes_bad_token_from_offline(app, monkeypatch):
     assert "令牌没通过" in status, f"应当点明令牌问题，实际：{status!r}；日志={_logs}"
     assert app.fetch_nas_verified is False
     assert "在线" in status, "仍要给出「机器在线」这个信息，别让人以为是网络问题"
+
+
+def test_gui_defaults_aligned_with_nas_workflow(app):
+    """启动默认落在视频号下载页、静音停录对齐 120s、思考强度提示不含已禁用的 max。"""
+    from wxlive.config import VALID_REASONING_EFFORTS
+
+    assert app.nb.select() == str(app.tab_fetch)
+    assert app.silence_var.get() == "120"
+    hint = str(app.reasoning_hint_label.cget("text"))
+    assert "/".join(VALID_REASONING_EFFORTS) in hint
+    assert "none/low/high/max" not in hint
+    assert hasattr(app, "fetch_nas_open_btn")
+
+
+def test_fetch_nas_open_web_opens_browser_and_guards_invalid_url(app, monkeypatch):
+    """点击「打开 NAS 控制台」校验协议前缀并打开目标地址。"""
+    import webbrowser
+    import wxlive.gui_fetch as GF
+
+    opened: list[str] = []
+    warned: list[tuple] = []
+    monkeypatch.setattr(webbrowser, "open", lambda u: opened.append(u) or True)
+    monkeypatch.setattr(GF.messagebox, "showwarning", lambda *a, **kw: warned.append(a))
+
+    app.fetch_nas_var.set("http://192.168.68.49:8910/")
+    app._fetch_nas_open_web()
+    assert opened == ["http://192.168.68.49:8910/"]
+    assert warned == []
+
+    opened.clear()
+    app.fetch_nas_var.set("ftp://invalid")
+    app._fetch_nas_open_web()
+    assert opened == []
+    assert len(warned) == 1

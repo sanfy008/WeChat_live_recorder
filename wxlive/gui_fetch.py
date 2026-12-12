@@ -322,6 +322,11 @@ class FetchTabMixin:
             command=self._fetch_push_selected_to_nas)
         self.fetch_nas_sel_btn.pack(side="left", padx=(6, 0))
 
+        self.fetch_nas_open_btn = ttk.Button(
+            nas2, text="打开 NAS 控制台", width=15,
+            command=self._fetch_nas_open_web)
+        self.fetch_nas_open_btn.pack(side="left", padx=(6, 0))
+
         self.fetch_nas_var_status = tk.StringVar(value="")
         self.fetch_nas_status_lbl = ttk.Label(
             nas2, textvariable=self.fetch_nas_var_status, style="Hint.TLabel")
@@ -463,6 +468,19 @@ class FetchTabMixin:
             self.fetch_nas_var_status.set(text)
         except Exception:  # noqa: BLE001
             pass
+
+    def _fetch_nas_open_web(self) -> None:
+        """在默认浏览器打开 NAS Web 控制台（进度、逐字稿与跨场 AI 分析）。"""
+        import webbrowser
+
+        base = self._fetch_nas_base()
+        if not (base.startswith("http://") or base.startswith("https://")):
+            self._fetch_nas_set_status("请先填有效的 NAS 地址", warn=True)
+            messagebox.showwarning("NAS 地址无效", "请先填写以 http:// 或 https:// 开头的 NAS 地址。")
+            return
+        url = base + "/"
+        webbrowser.open(url)
+        self._log(f"[NAS] 打开控制台：{url}")
 
     def _fetch_nas_health(self) -> None:
         """验证「连得上」**且**「令牌真的能过鉴权」。
