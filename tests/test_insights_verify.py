@@ -575,3 +575,15 @@ def test_check_full_row_rejects_cross_school_prefix_collisions():
     ok_row["entity_raw"] = "十六妹"
     res_ok = verify.check_full_row(ok_row, "- 十六妹是越秀老牌公办学校。\n", r)
     assert res_ok.ok and "raw_alias_in_quote" in res_ok.flags
+
+
+def test_raw_alias_fallback_ignores_dynamically_registered_shorthand():
+    """动态注册的长尾缩写（如「暨大附」）不得在后续校验中误杀目录内标准实体（「暨大附中」）。"""
+    r = _resolver()
+    # 先模拟另一条断言把缩写作为动态实体写进 resolver._by_key
+    r.resolve("暨大附", kind="school", quote="暨大附在天河区。", allow_dynamic=True)
+    row = _full_row("暨大附中", "暨大附考浅奥，WMO题居多。", claim="暨大附中主要考浅奥", attr="定位")
+    row["entity_raw"] = "暨大附"
+    res = verify.check_full_row(row, "- 暨大附考浅奥，WMO题居多。\n", r)
+    assert res.ok, res.reason
+    assert "raw_alias_in_quote" in res.flags

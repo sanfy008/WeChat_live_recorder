@@ -442,12 +442,21 @@ def check_full_row(
             # 审计实测 59 条 entity_not_in_quote 里 36 条属于这类误杀。
             # 仍然要求 raw 在原文片段里逐字出现，不是让模型自证。
             raw_hit = str(row.get("entity_raw") or "").strip()
+            # 只与「目录快照内」的其他学校比对，避免 allow_dynamic=True 动态挂上的
+            # 缩写/别名（如「暨大附」先被当成动态实体注册）在后续校验里误杀标准实体
+            # （如「暨大附中」），确保 build-all 与 verify-all 顺序无关且完全一致。
+            curated = (
+                resolver.curated_keys() if hasattr(resolver, "curated_keys")
+                else None
+            )
             if (
                 raw_hit
                 and (raw_hit in fixed)
                 and _shares_name_core(raw_hit, ent)
                 and not any(
-                    other.key != ent.key and other.mention_hit(raw_hit) is not None
+                    other.key != ent.key
+                    and (curated is None or other.key in curated)
+                    and other.mention_hit(raw_hit) is not None
                     for other in resolver.schools()
                 )
             ):
