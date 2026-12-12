@@ -552,3 +552,87 @@ def test_streaming_falls_back_when_gateway_ignores_stream(monkeypatch):
     assert len(calls) == 1
     assert res.parse_error == ""
     assert [r["claim"] for r in res.rows] == ["c9"]
+
+
+def test_extract_session_full_preserves_raw_chunk_cache_on_relocation(tmp_path, monkeypatch):
+    """chunks/*.json 缓存必须保留模型原始输出；重锚定只在内存中生效并计入 res.quote_relocated。"""
+    digest = "## 学校信息\n- 天河中学23年最高787分，普高率不超过70%，约30%没高中读。\n"
+    chunks = blocks.chunk_digest_for_full(digest, limit=extract.CHUNK_CHARS)
+    assert len(chunks) == 1
+    chunk_sha = chunks[0]["chunk_sha"]
+
+    sd = store.SessionDigest(
+        session="20261208_200113_粤知升初_stream",
+        md_path=tmp_path / "rec.md",
+        digest=digest,
+    )
+    cfg = extract.LlmConfig("http://fake", "key", "model-x")
+    paraphrased_quote = "天河中学23年最高分达到了787，普高率不到70%"
+
+    def fake_llm(messages, **kw):
+        return (
+            json.dumps([
+                {
+                    "kind": "school",
+                    "entity": "天河中学",
+                    "entity_raw": "天河中学",
+                    "attr": "成绩",
+                    "sub_topic": "中考出口",
+                    "section": "## 学校信息",
+                    "claim": "天河中学23年最高787分，普高率不超过70%",
+                    "numbers": ["787", "70%"],
+                    "period": "23年",
+                    "evidence_level": "主播自述",
+                    "confidence": "high",
+                    "quote": paraphrased_quote,
+                }
+            ], ensure_ascii=False),
+            {"truncated": False, "usage": {"total_tokens": 50}},
+            0,
+        )
+
+    monkeypatch.setattr(extract.postprocess, "_complete_multi_with_retry", fake_llm)
+    res_fresh = extract.extract_session_full(sd, cfg, data_dir=tmp_path, gap_seconds=0)
+    assert res_fresh.quote_relocated == 1
+    assert len(res_fresh.rows) == 1
+    assert res_fresh.rows[0]["quote_relocated"] is True
+    assert res_fresh.rows[0]["anchor"]["quote"] == "天河中学23年最高787分，普高率不超过70%，约30%没高中读"
+
+    cache_file = store.chunk_cache_path(tmp_path, sd.session, chunk_sha)
+    cached_payload = json.loads(cache_file.read_text(encoding="utf-8"))
+    assert len(cached_payload["rows"]) == 1
+    cached_row = cached_payload["rows"][0]
+    assert cached_row["quote"] == paraphrased_quote
+    assert "quote_relocated" not in cached_row
+    assert "anchor" not in cached_row
+
+    # 二次 --no-fetch 命中缓存重算时，同样触发重锚定并保留磁盘原始缓存不变
+    def should_not_call(*args, **kwargs):
+        raise AssertionError("no_fetch=True 时不应调用 LLM")
+
+    monkeypatch.setattr(extract.postprocess, "_complete_multi_with_retry", should_not_call)
+    res_cached = extract.extract_session_full(sd, cfg, data_dir=tmp_path, no_fetch=True)
+    assert res_cached.cached_chunks == 1
+    assert res_cached.quote_relocated == 1
+    assert res_cached.rows[0]["quote_relocated"] is True
+    assert res_cached.rows[0]["anchor"]["quote"] == "天河中学23年最高787分，普高率不超过70%，约30%没高中读"
+
+    cached_payload_after = json.loads(cache_file.read_text(encoding="utf-8"))
+    assert cached_payload_after["rows"][0]["quote"] == paraphrased_quote
+    assert "quote_relocated" not in cached_payload_after["rows"][0]
+
+
+def test_relocate_row_quotes_does_not_mutate_nested_anchor():
+    chunk_text = "- 天河中学23年最高787分，普高率不超过70%。\n"
+    orig_anchor = {"session": "s1", "quote": "天河中学23年最高分787且普高率不到70%"}
+    rows = [{
+        "entity": "天河中学",
+        "entity_raw": "天河中学",
+        "claim": "天河中学23年最高787分，普高率不超过70%",
+        "numbers": ["787", "70%"],
+        "anchor": orig_anchor,
+    }]
+    fixed = extract.relocate_row_quotes(rows, chunk_text)
+    assert fixed == 1
+    assert orig_anchor["quote"] == "天河中学23年最高分787且普高率不到70%"
+    assert rows[0]["anchor"]["quote"] == "天河中学23年最高787分，普高率不超过70%"

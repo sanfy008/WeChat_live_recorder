@@ -499,3 +499,79 @@ def test_relocated_row_passes_with_flag():
     row["quote_relocated"] = True
     res = verify.check_full_row(row, src, r)
     assert res.ok and "quote_relocated" in res.flags
+
+
+def test_relocate_quote_rejects_numberless_low_overlap_and_accepts_high_overlap():
+    """无数字断言即使只有一条候选句，重叠度低于 0.35 也必须拒收；高重叠改写可放行。"""
+    src = "- 华附2026年校园开放日安排在5月10日，上午8点半开始入场参观。\n"
+    hallucinated = {
+        "claim": "华附今年全面取消点招",
+        "numbers": [],
+        "entity_raw": "华附",
+        "entity": "华附",
+    }
+    assert verify.relocate_quote(hallucinated, src) is None
+
+    paraphrase_src = "- 华附今年住宿条件很好，宿舍配备独立卫浴和空调。\n"
+    paraphrase = {
+        "claim": "华附今年住宿条件很好，宿舍有独立卫浴",
+        "numbers": [],
+        "entity_raw": "华附",
+        "entity": "华附",
+    }
+    got = verify.relocate_quote(paraphrase, paraphrase_src)
+    assert got == "华附今年住宿条件很好，宿舍配备独立卫浴和空调"
+
+
+def test_relocate_quote_number_boundary_prevents_substring_collision():
+    """数字必须遵守边界：'3' 不得误命中 '2023'/'30%'/'3.5万'/'4.3万'，但能命中 '3个'/'787分'/'70%'/'4.43万'。"""
+    src_2023 = "- 天河中学2023年录取线公布，普高率约30%，住宿费3.5万元或4.3万元。\n"
+    row_3 = {
+        "claim": "天河中学今年共设3个重点班",
+        "numbers": ["3"],
+        "entity_raw": "天河中学",
+        "entity": "天河中学",
+    }
+    assert verify.relocate_quote(row_3, src_2023) is None
+
+    src_3_classes = "- 天河中学今年重点班共有3个班，每班约45人。\n"
+    got_3 = verify.relocate_quote(row_3, src_3_classes)
+    assert got_3 == "天河中学今年重点班共有3个班，每班约45人"
+
+    src_units = "- 华实今年重点班最高787分，普高率70%，学费4.43万元。\n"
+    row_units = {
+        "claim": "华实今年重点班最高787分，普高率70%，学费4.43万",
+        "numbers": ["787", "70%", "4.43万"],
+        "entity_raw": "华实",
+        "entity": "华实",
+    }
+    got_units = verify.relocate_quote(row_units, src_units)
+    assert got_units == "华实今年重点班最高787分，普高率70%，学费4.43万元"
+
+
+def test_relocate_quote_returns_none_when_no_numbers_and_no_names():
+    src = "- 天河中学今年重点班共有3个班，管理非常严格。\n"
+    row = {"claim": "天河中学今年重点班共有3个班，管理非常严格", "numbers": [], "entity_raw": "", "entity": ""}
+    assert verify.relocate_quote(row, src) is None
+
+
+def test_check_full_row_rejects_cross_school_prefix_collisions():
+    """省市区及通用前缀不能当跨校别名；十六妹 -> 十六中 仍可正常放行。"""
+    r = _resolver()
+    cases = [
+        ("二中", "广州六中", "广州六中今年重高率大幅提升，口碑不错。", "二中重高率大幅提升"),
+        ("天河中学", "天河外国语", "天河外国语今年自主招生名额增加，成绩亮眼。", "天河中学自主招生名额增加"),
+        ("黄埔华实", "黄埔广附", "黄埔广附今年新开两个特色班，宿位充足。", "黄埔华实新开特色班"),
+        ("省实", "广东广雅中学", "广东广雅中学今年中考最高分突破750分。", "省实中考最高分突破750分"),
+    ]
+    for entity, entity_raw, quote, claim in cases:
+        row = _full_row(entity, quote, claim=claim, attr="定位")
+        row["entity_raw"] = entity_raw
+        res = verify.check_full_row(row, f"- {quote}\n", r)
+        assert not res.ok, f"误放行跨校碰撞: {entity} <- {entity_raw}"
+        assert res.reason == "entity_not_in_quote"
+
+    ok_row = _full_row("十六中", "十六妹是越秀老牌公办学校。", claim="十六妹是越秀老牌公办学校", attr="定位")
+    ok_row["entity_raw"] = "十六妹"
+    res_ok = verify.check_full_row(ok_row, "- 十六妹是越秀老牌公办学校。\n", r)
+    assert res_ok.ok and "raw_alias_in_quote" in res_ok.flags

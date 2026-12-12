@@ -26,6 +26,7 @@ _QUICK_DOCS: tuple[tuple[str, str], ...] = (
     ("INDEX", "总览导航"),
     ("calendar", "招生动作与时间节点日历"),
     ("weekly_diff", "增量情报速览"),
+    ("entity_review", "实体复核清单"),
 )
 _QUICK_NAMES = frozenset(name for name, _ in _QUICK_DOCS)
 _MAX_LOGS = 200
@@ -339,10 +340,17 @@ def aggregate_and_render(
     verify_status = "通过（0 异常）" if not problems else f"需注意（{len(problems)} 项）"
     # 实体复核清单：只出表、不合并（校区不可混，见项目规则）
     suspects = profile.suspect_entities(entity_rows, resolver)
+    review_path = root_dir / "entity_review.md"
     if suspects:
         store.write_named_markdown(
             data_dir, "entity_review.md", profile.render_entity_review(suspects)
         )
+    else:
+        try:
+            if review_path.is_file():
+                review_path.unlink(missing_ok=True)
+        except OSError:
+            pass
 
     health = {
         "total_sessions": len(disk_sessions),
@@ -878,6 +886,7 @@ class InsightsService:
                     "truncated_chunks": res.truncated_chunks,
                     "parse_errors": res.parse_errors,
                     "llm_retries": res.llm_retries,
+                    "quote_relocated": int(getattr(res, "quote_relocated", 0)),
                     "usage": res.usage,
                     "raw": len(res.rows),
                     "kept": len(kept),
@@ -1144,7 +1153,7 @@ class InsightsService:
         if not has_core:
             raise FileNotFoundError("知识库是空的，没有可导出的内容")
 
-        candidates = [*core_candidates, root_dir / "overrides.json"]
+        candidates = [*core_candidates, root_dir / "entity_review.md", root_dir / "overrides.json"]
 
         files: list[tuple[Path, str]] = []
         total_bytes = 0

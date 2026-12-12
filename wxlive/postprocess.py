@@ -143,6 +143,7 @@ def _call_stream(model: str, messages: list[dict], endpoint: str, api_key: str,
     finish_reason = None
     usage = None
     streamed = False
+    timed_out = False
 
     with urllib.request.urlopen(req, timeout=timeout) as r:  # noqa: S310
         ctype = (r.headers.get("Content-Type") or "").lower()
@@ -155,12 +156,14 @@ def _call_stream(model: str, messages: list[dict], endpoint: str, api_key: str,
                 out_meta["usage"] = d.get("usage")
                 out_meta["streamed"] = False
                 out_meta["reasoning_chars"] = 0
+                out_meta["timed_out"] = False
             return (choice["message"].get("content") or "").strip()
 
         streamed = True
         for raw in r:
             if time.monotonic() - started > STREAM_TOTAL_SECONDS:
                 finish_reason = finish_reason or "timeout_budget"
+                timed_out = True
                 break
             if not raw.startswith(b"data:"):
                 continue
@@ -178,7 +181,7 @@ def _call_stream(model: str, messages: list[dict], endpoint: str, api_key: str,
             piece = delta.get("content")
             if piece:
                 parts.append(piece)
-            think = delta.get("reasoning")
+            think = delta.get("reasoning") or delta.get("reasoning_content")
             if think:
                 reasoning_chars += len(think)
             if choice.get("finish_reason"):
@@ -189,6 +192,7 @@ def _call_stream(model: str, messages: list[dict], endpoint: str, api_key: str,
         out_meta["usage"] = usage
         out_meta["streamed"] = streamed
         out_meta["reasoning_chars"] = reasoning_chars
+        out_meta["timed_out"] = timed_out
     return "".join(parts).strip()
 
 
@@ -234,10 +238,20 @@ def _complete_multi(messages: list[dict], *, model: str, endpoint: str,
         text = _merge_continuation(text, piece)
         meta["finish_reason"] = call_meta.get("finish_reason")
         meta["streamed"] = call_meta.get("streamed", False)
-        meta["reasoning_chars"] = call_meta.get("reasoning_chars", 0)
+        meta["reasoning_chars"] = (
+            meta.get("reasoning_chars", 0) + call_meta.get("reasoning_chars", 0)
+        )
+        if call_meta.get("timed_out"):
+            meta["timed_out"] = True
         if call_meta.get("usage") is not None:
             meta["usage"] = call_meta["usage"]
+        if meta["finish_reason"] == "timeout_budget" or call_meta.get("timed_out"):
+            meta["truncated"] = True
+            break
         if meta["finish_reason"] != "length":
+            break
+        if not piece.strip():
+            meta["truncated"] = True
             break
         if cont >= max_continuations:
             meta["truncated"] = True

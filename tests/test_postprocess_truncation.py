@@ -316,3 +316,186 @@ def test_digest_chunk_truncated_marks_unhealthy(monkeypatch):
     assert stats["ok"] is False
     assert stats["truncated"] is False  # 终稿没截断，问题在分块
     assert "截断" in stats["error"]
+
+
+# ---------------- _call_stream / _complete_multi 流式与续写边界 ----------------
+
+class _FakeSseResp(io.BytesIO):
+    def __init__(self, lines: list[str], content_type: str = "text/event-stream"):
+        super().__init__("".join(lines).encode("utf-8"))
+        self.headers = {"Content-Type": content_type}
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+def _sse_chunk(*, content=None, reasoning=None, reasoning_content=None,
+               finish_reason=None) -> str:
+    delta = {}
+    if content is not None:
+        delta["content"] = content
+    if reasoning is not None:
+        delta["reasoning"] = reasoning
+    if reasoning_content is not None:
+        delta["reasoning_content"] = reasoning_content
+    payload = {"choices": [{"delta": delta, "finish_reason": finish_reason}]}
+    return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+
+def test_complete_multi_stream_empty_length_does_not_continue(monkeypatch):
+    """finish_reason="length" 且正文为空时立即中止，不发起浪费预算的空续写。"""
+    calls = {"n": 0}
+
+    def fake_call_stream(model, messages, endpoint, api_key, **kwargs):
+        calls["n"] += 1
+        meta = kwargs["out_meta"]
+        meta["finish_reason"] = "length"
+        meta["streamed"] = True
+        meta["reasoning_chars"] = 500
+        meta["timed_out"] = False
+        return ""
+
+    monkeypatch.setattr(postprocess, "_call_stream", fake_call_stream)
+    text, meta = postprocess._complete_multi(
+        [{"role": "user", "content": "hi"}],
+        model="m",
+        endpoint="http://x",
+        api_key="k",
+        max_tokens=100,
+        timeout=10,
+        reasoning_effort="low",
+        max_continuations=1,
+        stream=True,
+    )
+
+    assert calls["n"] == 1
+    assert text == ""
+    assert meta["continuations"] == 0
+    assert meta["empty"] is True
+    assert meta["truncated"] is True
+    assert meta["finish_reason"] == "length"
+    assert meta["reasoning_chars"] == 500
+
+
+def test_call_stream_counts_both_reasoning_and_reasoning_content(monkeypatch):
+    """兼容 delta.reasoning 与 OpenAI-compatible 网关的 delta.reasoning_content。"""
+    lines = [
+        _sse_chunk(reasoning="思考A"),
+        _sse_chunk(reasoning_content="思考BC"),
+        _sse_chunk(content="正文内容", finish_reason="stop"),
+        "data: [DONE]\n\n",
+    ]
+    monkeypatch.setattr(postprocess.urllib.request, "urlopen",
+                        lambda *a, **k: _FakeSseResp(lines))
+
+    meta: dict = {}
+    out = postprocess._call_stream(
+        "m", [{"role": "user", "content": "hi"}], "http://x", "k",
+        max_tokens=100, timeout=10, reasoning_effort="low", out_meta=meta,
+    )
+
+    assert out == "正文内容"
+    assert meta["reasoning_chars"] == len("思考A") + len("思考BC")
+    assert meta["finish_reason"] == "stop"
+    assert meta["streamed"] is True
+    assert meta["timed_out"] is False
+
+
+def test_call_stream_timeout_budget_marks_timed_out(monkeypatch):
+    """流式总预算超限时立即截断，标记 finish_reason=timeout_budget 与 timed_out=True。"""
+    lines = [
+        _sse_chunk(content="半截"),
+        _sse_chunk(content="不应到达"),
+        "data: [DONE]\n\n",
+    ]
+    monkeypatch.setattr(postprocess.urllib.request, "urlopen",
+                        lambda *a, **k: _FakeSseResp(lines))
+    monkeypatch.setattr(postprocess, "STREAM_TOTAL_SECONDS", 5)
+    ticks = iter([0.0, 1.0, 10.0])
+    monkeypatch.setattr(postprocess.time, "monotonic", lambda: next(ticks))
+
+    meta: dict = {}
+    out = postprocess._call_stream(
+        "m", [{"role": "user", "content": "hi"}], "http://x", "k",
+        max_tokens=100, timeout=10, reasoning_effort="low", out_meta=meta,
+    )
+
+    assert out == "半截"
+    assert meta["finish_reason"] == "timeout_budget"
+    assert meta["timed_out"] is True
+    assert meta["streamed"] is True
+
+
+def test_complete_multi_timeout_budget_marks_truncated(monkeypatch):
+    """_call_stream 因 timeout_budget 提前结束时，_complete_multi 必须标 truncated=True。"""
+    calls = {"n": 0}
+
+    def fake_call_stream(model, messages, endpoint, api_key, **kwargs):
+        calls["n"] += 1
+        meta = kwargs["out_meta"]
+        meta["finish_reason"] = "timeout_budget"
+        meta["streamed"] = True
+        meta["reasoning_chars"] = 120
+        meta["timed_out"] = True
+        return '{"partial": true'
+
+    monkeypatch.setattr(postprocess, "_call_stream", fake_call_stream)
+    text, meta = postprocess._complete_multi(
+        [{"role": "user", "content": "hi"}],
+        model="m",
+        endpoint="http://x",
+        api_key="k",
+        max_tokens=100,
+        timeout=10,
+        reasoning_effort="low",
+        max_continuations=2,
+        stream=True,
+    )
+
+    assert calls["n"] == 1
+    assert text == '{"partial": true'
+    assert meta["truncated"] is True
+    assert meta["finish_reason"] == "timeout_budget"
+    assert meta["timed_out"] is True
+    assert meta["continuations"] == 0
+    assert meta["reasoning_chars"] == 120
+
+
+def test_complete_multi_accumulates_reasoning_chars_across_continuations(monkeypatch):
+    """多轮续写时 reasoning_chars 必须累加而不是被最后一轮覆盖。"""
+    calls = {"n": 0}
+
+    def fake_call_stream(model, messages, endpoint, api_key, **kwargs):
+        calls["n"] += 1
+        meta = kwargs["out_meta"]
+        meta["streamed"] = True
+        meta["timed_out"] = False
+        if calls["n"] == 1:
+            meta["finish_reason"] = "length"
+            meta["reasoning_chars"] = 100
+            return "第一段"
+        meta["finish_reason"] = "stop"
+        meta["reasoning_chars"] = 250
+        return "第二段"
+
+    monkeypatch.setattr(postprocess, "_call_stream", fake_call_stream)
+    text, meta = postprocess._complete_multi(
+        [{"role": "user", "content": "hi"}],
+        model="m",
+        endpoint="http://x",
+        api_key="k",
+        max_tokens=100,
+        timeout=10,
+        reasoning_effort="low",
+        max_continuations=2,
+        stream=True,
+    )
+
+    assert calls["n"] == 2
+    assert text == "第一段第二段"
+    assert meta["continuations"] == 1
+    assert meta["truncated"] is False
+    assert meta["reasoning_chars"] == 350

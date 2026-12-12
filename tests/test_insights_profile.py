@@ -333,3 +333,17 @@ def test_suspect_entities_flags_non_school_and_catalog_gap():
     assert "从化六中" in keys           # 目录外且仅 1 条
     md = profile.render_entity_review(out)
     assert "不做任何合并" in md and "大奥" in md
+
+
+def test_suspect_entities_flags_dynamic_resolved_school_not_in_curated_catalog():
+    """7178240 回归：resolve(allow_dynamic=True) 插入 _by_key 后仍须标为目录外。"""
+    r = registry.build_resolver(include_lexicon_tail=False)
+    ent, status = r.resolve("从化六中", allow_dynamic=True)
+    assert ent is not None and status == "dynamic"
+    assert "从化六中" in r._by_key
+
+    rows = [_row("从化六中今年扩招", session="s1")]
+    out = profile.suspect_entities([(ent, rows)], r)
+    assert len(out) == 1
+    assert out[0]["key"] == "从化六中"
+    assert any("目录外·仅 1 条" in reason for reason in out[0]["reasons"])

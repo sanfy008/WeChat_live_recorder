@@ -468,6 +468,7 @@ def _process_full_session(
         "truncated_chunks": res.truncated_chunks,
         "parse_errors": res.parse_errors,
         "llm_retries": res.llm_retries,
+        "quote_relocated": res.quote_relocated,
         "usage": res.usage,
         "raw": len(res.rows),
         "kept": len(kept),

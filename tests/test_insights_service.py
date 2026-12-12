@@ -821,3 +821,81 @@ def test_startup_resets_running_state_to_interrupted_and_hook_safety(
     # 未配置 endpoint 时，on_session_completed 静默返回，绝不抛异常
     svc.on_session_completed("20261208_200113_粤知升初_stream")
     assert svc.get_run_state()["status"] == "interrupted"
+
+
+def test_entity_review_in_quick_docs_exported_and_cleaned_when_empty(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from wxlive.insights import registry
+    from wxlive.insights.service import aggregate_and_render
+
+    monkeypatch.setattr(extract.time, "sleep", lambda *_: None)
+
+    sess = "20261208_200113_粤知升初_stream"
+    digest = "## 白鹤岭中学\n- 白鹤岭中学今年新增特色班，面向区内招生。"
+    runner = FakeRunner(tmp_path)
+    _write_transcript(runner.transcripts_dir, sess, digest)
+    svc = InsightsService(runner)
+
+    def fake_complete(messages, **kw):
+        return (
+            json.dumps(
+                [
+                    {
+                        "kind": "school",
+                        "entity": "白鹤岭中学",
+                        "entity_raw": "白鹤岭中学",
+                        "attr": "班型",
+                        "sub_topic": "特色班",
+                        "section": "## 白鹤岭中学",
+                        "claim": "白鹤岭中学今年新增特色班",
+                        "numbers": [],
+                        "period": "今年",
+                        "evidence_level": "主播自述",
+                        "confidence": "high",
+                        "quote": "白鹤岭中学今年新增特色班",
+                    }
+                ],
+                ensure_ascii=False,
+            ),
+            {"truncated": False, "usage": {}},
+            0,
+        )
+
+    monkeypatch.setattr(extract.postprocess, "_complete_multi_with_retry", fake_complete)
+    svc.start_build(mode="incremental", gap_seconds=0.0)
+    assert _wait_until_idle(svc)["status"] == "completed"
+
+    quick_docs = {d["name"]: d for d in svc.list_documents()["quick"]}
+    assert "entity_review" in quick_docs
+    assert quick_docs["entity_review"]["exists"] is True
+
+    review_doc = svc.read_document("quick", "entity_review")
+    assert review_doc["name"] == "entity_review"
+    assert "白鹤岭中学" in review_doc["content"]
+
+    zip_bytes, _ = svc.export_zip()
+    with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
+        assert "entity_review.md" in set(zf.namelist())
+
+    # 后续重汇总若不再有疑似实体，旧的 entity_review.md 必须被清理，不能留陈旧文件
+    store.write_full_session_rows(
+        tmp_path,
+        sess,
+        [
+            _school_row("天河华实重点班均分721分", "成绩", ["721"], "天河华实重点班均分721分"),
+            _school_row("天河华实学费每学期4.2万元", "费用", ["4.2"], "天河华实学费每学期4.2万元"),
+        ],
+    )
+    res = aggregate_and_render(
+        tmp_path,
+        runner.transcripts_dir,
+        registry.build_resolver(include_lexicon_tail=False),
+    )
+    assert res["health"]["suspect_entities"] == 0
+    assert not (store.root(tmp_path) / "entity_review.md").exists()
+
+    quick_after = {d["name"]: d for d in svc.list_documents()["quick"]}
+    assert quick_after["entity_review"]["exists"] is False
+    with pytest.raises(FileNotFoundError):
+        svc.read_document("quick", "entity_review")

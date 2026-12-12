@@ -31,8 +31,6 @@ MAX_ROWS_PER_CHUNK = 20
 # 所以 8000/16000 下「抽不到东西」不是网关不稳，是正文没预算。
 # 同一块换 auto/gemini-4-hydrogen：23.1s、无思考、23 条、正文 8227 字。
 FULL_MAX_TOKENS = 24000
-# 存在备用模型时，单次尝试的超时上限（秒）。避免主模型卡死时等满 180s×2=6 分钟才切换。
-SWITCH_TIMEOUT_SECONDS = 75
 
 # 块之间的间隔（秒）。见 extract_session 里的实测说明。
 CHUNK_GAP_SECONDS = 2.0
@@ -102,6 +100,7 @@ class FullSessionResult:
     truncated_chunks: int = 0
     parse_errors: int = 0
     llm_retries: int = 0
+    quote_relocated: int = 0
     error_samples: list[str] = field(default_factory=list)
     usage: dict = field(default_factory=dict)
     models_used: list[str] = field(default_factory=list)
@@ -300,6 +299,19 @@ def _repair_truncated_array(text: str) -> list[dict] | None:
     return None
 
 
+def _copy_rows(rows: list) -> list[dict]:
+    """浅拷贝行列表及每行的 anchor 字典，避免重锚定或加锚污染原始缓存行。"""
+    copied: list[dict] = []
+    for r in rows:
+        if not isinstance(r, dict):
+            continue
+        row = dict(r)
+        if isinstance(row.get("anchor"), dict):
+            row["anchor"] = dict(row["anchor"])
+        copied.append(row)
+    return copied
+
+
 def relocate_row_quotes(rows: list[dict], chunk_text: str) -> int:
     """把模型改写过的 quote 重新锚定到本块原文，返回改锚条数。
 
@@ -312,13 +324,18 @@ def relocate_row_quotes(rows: list[dict], chunk_text: str) -> int:
     for row in rows:
         if not isinstance(row, dict):
             continue
-        quote = str((row.get("anchor") or {}).get("quote") or row.get("quote") or "")
+        raw_anchor = row.get("anchor")
+        quote = str(
+            (raw_anchor.get("quote") if isinstance(raw_anchor, dict) else "")
+            or row.get("quote")
+            or ""
+        )
         if quote and verify.locate(quote, chunk_text) is not None:
             continue
         newq = verify.relocate_quote(row, chunk_text)
         if not newq:
             continue
-        anchor_ = dict(row.get("anchor") or {})
+        anchor_ = dict(raw_anchor) if isinstance(raw_anchor, dict) else {}
         anchor_["quote"] = newq
         row["anchor"] = anchor_
         row["quote_relocated"] = True
@@ -534,13 +551,12 @@ def extract_session_full(
                 cm = str(cached.get("model") or "")
                 if cm and cm not in res.models_used:
                     res.models_used.append(cm)
-                cached_rows = [r for r in (cached.get("rows") or [])
-                               if isinstance(r, dict)]
+                cached_rows = _copy_rows(cached.get("rows") or [])
                 # 缓存里的行也可能是改写过的 quote：本块原文就在手上，同样重锚定，
                 # 这样秒级重算也能吃到修好（无需再调 LLM）。
                 relocated = relocate_row_quotes(cached_rows, chunk_text_str)
                 if relocated:
-                    res.quote_relocated = getattr(res, "quote_relocated", 0) + relocated
+                    res.quote_relocated += relocated
                 for row in cached_rows:
                     res.rows.append(
                         _attach_anchor(row, session_meta, chunk_idx))
@@ -594,10 +610,6 @@ def extract_session_full(
         used_model = r.model_used or preferred or cfg.model
         if used_model and used_model not in res.models_used:
             res.models_used.append(used_model)
-        # 落盘前先把改写过的 quote 拉回本块原文，避免校验阶段整条被丢
-        relocated = relocate_row_quotes(r.rows, chunk_text_str)
-        if relocated:
-            res.quote_relocated = getattr(res, "quote_relocated", 0) + relocated
         if r.switched_from:
             ev = {
                 "session": sd.session,
@@ -641,9 +653,14 @@ def extract_session_full(
                 },
             )
 
-        for row in r.rows:
-            if isinstance(row, dict):
-                res.rows.append(_attach_anchor(row, session_meta, chunk_idx))
+        # 落盘原始抽取结果后再复制并重锚定，确保 chunks/*.json 保留模型原始输出
+        out_rows = _copy_rows(r.rows)
+        relocated = relocate_row_quotes(out_rows, chunk_text_str)
+        if relocated:
+            res.quote_relocated += relocated
+
+        for row in out_rows:
+            res.rows.append(_attach_anchor(row, session_meta, chunk_idx))
 
         if on_chunk is not None:
             on_chunk({

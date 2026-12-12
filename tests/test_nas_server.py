@@ -2151,3 +2151,19 @@ def test_insights_and_settings_protected_by_token(tmp_path: Path, monkeypatch):
     finally:
         runner.shutdown()
 
+
+def test_insights_ui_delete_override_uses_identity_and_handles_responses(tmp_path: Path):
+    """撤销人工裁决时优先传稳定 identity，并正确处理 ambiguous / deleted===false。"""
+    runner = _mk_runner(tmp_path)
+    try:
+        app = create_app(runner=runner)
+        with TestClient(app) as client:
+            html = client.get("/").text
+
+        assert "it.identity || it.key" in html
+        assert "async function deleteOverride(key, label = '')" in html
+        assert "r && r.ambiguous" in html
+        assert "r && r.deleted === false" in html
+    finally:
+        runner.shutdown()
+

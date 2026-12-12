@@ -94,14 +94,33 @@ def locate(quote: str, source: str) -> tuple[int, int, str] | None:
 CONTEXT_MAX_CHARS = 1200
 
 
+_GENERIC_NAME_PREFIXES = frozenset({
+    "广州", "广州市",
+    "广东", "广东省",
+    "天河", "天河区",
+    "越秀", "越秀区",
+    "海珠", "海珠区",
+    "荔湾", "荔湾区",
+    "白云", "白云区",
+    "黄埔", "黄埔区",
+    "番禺", "番禺区",
+    "南沙", "南沙区",
+    "花都", "花都区",
+    "从化", "从化区",
+    "增城", "增城区",
+    "华南", "实验", "外国语",
+})
+
+
 def _shares_name_core(raw: str, ent: Entity, min_prefix: int = 2) -> bool:
     """raw 叫法与实体是否共享名字主干（「十六妹」↔「十六中」共享「十六」）。
 
     没有这道闸，任何在 quote 里出现过的词都能当别名用 —— 实测把
     「越秀区」当成「十六中」的别名直接放行，等于校验器失效。
+    同时屏蔽省市区及通用词前缀，避免「广州二中」↔「广州六中」等跨校误判。
     """
     raw = (raw or "").strip()
-    if len(raw) < 2:
+    if len(raw) < max(2, min_prefix):
         return False
     for cand in (ent.key, *ent.aliases):
         cand = (cand or "").strip()
@@ -112,7 +131,7 @@ def _shares_name_core(raw: str, ent: Entity, min_prefix: int = 2) -> bool:
             if a != b:
                 break
             n += 1
-        if n >= min_prefix:
+        if n >= min_prefix and raw[:n] not in _GENERIC_NAME_PREFIXES:
             return True
     return False
 
@@ -423,7 +442,15 @@ def check_full_row(
             # 审计实测 59 条 entity_not_in_quote 里 36 条属于这类误杀。
             # 仍然要求 raw 在原文片段里逐字出现，不是让模型自证。
             raw_hit = str(row.get("entity_raw") or "").strip()
-            if (raw_hit in fixed) and _shares_name_core(raw_hit, ent):
+            if (
+                raw_hit
+                and (raw_hit in fixed)
+                and _shares_name_core(raw_hit, ent)
+                and not any(
+                    other.key != ent.key and other.mention_hit(raw_hit) is not None
+                    for other in resolver.schools()
+                )
+            ):
                 mention = (raw_hit, False)
                 flags.append("raw_alias_in_quote")
         if mention is None:
@@ -558,17 +585,32 @@ def _claim_overlap(claim: str, seg: str) -> float:
     return len(x & y) / len(x)
 
 
+def _number_in_segment(num: str, seg: str) -> bool:
+    """带数字/小数点边界的数字匹配：避免 '3' 误命中 '2023'、'30%'、'3.5万' 或 '4.3万'。"""
+    if not num:
+        return False
+    prefix = r"(?<!\d)(?<!\d\.)" if ("0" <= num[0] <= "9") else ""
+    suffix = r"(?!\d)(?!\.\d)" if ("0" <= num[-1] <= "9") else ""
+    if not prefix and not suffix:
+        return num in seg
+    return re.search(f"{prefix}{re.escape(num)}{suffix}", seg) is not None
+
+
 def relocate_quote(row: dict, text: str, *, margin: float = 0.2) -> str | None:
     """把改写过的 quote 重新锚定到原文片段；无法唯一确定时返回 None。"""
     claim = str(row.get("claim") or "").strip()
     nums = [str(n).strip() for n in (row.get("numbers") or []) if str(n).strip()]
-    names = [str(s).strip() for s in (row.get("entity_raw"), row.get("entity")) if s]
+    names = [
+        s for s in (str(row.get(k) or "").strip() for k in ("entity_raw", "entity")) if s
+    ]
+    if not nums and not names:
+        return None
     cands: list[tuple[float, str]] = []
     for seg in _SENT_SPLIT.split(text or ""):
         seg = seg.strip(" \t-—·|")
         if len(seg) < 6 or len(seg) > MAX_QUOTE_CHARS:
             continue
-        if nums and not all(n in seg for n in nums):
+        if nums and not all(_number_in_segment(n, seg) for n in nums):
             continue
         if names and not any(n in seg for n in names):
             continue
@@ -576,9 +618,11 @@ def relocate_quote(row: dict, text: str, *, margin: float = 0.2) -> str | None:
     if not cands:
         return None
     if len(cands) == 1:
-        return cands[0][1]
+        min_overlap = 0.15 if nums else 0.35
+        return cands[0][1] if cands[0][0] >= min_overlap else None
     cands.sort(key=lambda x: -x[0])
     top, second = cands[0][0], cands[1][0]
-    if top >= 0.3 and top - second >= margin:
+    min_overlap = 0.3 if nums else 0.35
+    if top >= min_overlap and top - second >= margin:
         return cands[0][1]
     return None

@@ -547,9 +547,6 @@ def render(entity: Entity, rows: list[dict], stats: ProfileStats,
 # 自动合并有风险（校区之间不能混，项目规则明确禁止），所以这里只出清单，
 # 由人定表，不自动改数据。
 
-_SUSPECT_TOKENS = ("奥班", "奥", "本", "系", "军")
-
-
 def suspect_entities(
     entity_rows: list[tuple["registry.Entity", list[dict]]],
     resolver: "registry.EntityResolver",
@@ -559,16 +556,16 @@ def suspect_entities(
     判据全部可核对：断言条数、是否在目录、名字里是否含已知非校名词。
     不猜测语义，只标记。
     """
+    curated = (
+        resolver.curated_keys() if hasattr(resolver, "curated_keys")
+        else frozenset()
+    )
     out: list[dict] = []
     for ent, rows in entity_rows:
         if getattr(ent, "kind", "school") != "school":
             continue
         n = len(rows)
         name = str(ent.key or "")
-        curated = (
-            resolver.curated_keys() if hasattr(resolver, "curated_keys")
-            else frozenset()
-        )
         in_catalog = name in curated
         reasons: list[str] = []
         if n <= 1 and not in_catalog:

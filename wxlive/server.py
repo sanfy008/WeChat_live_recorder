@@ -2284,13 +2284,14 @@ async function loadOverridesList() {
     }
     box.innerHTML = items.map(it => {
       const aid = it.id || it.assertion_id || '';
+      const delKey = it.identity || it.key || aid;
       const st = it.status === 'refuted' ? '已辟谣' : '已证实';
       return `<div class="row" style="justify-content:space-between;padding:6px 8px;border:1px solid var(--border);border-radius:7px;margin-top:6px;background:var(--surface-1);">
         <div style="font-size:12px;">
           <span class="mono" style="color:var(--accent);">${esc(aid)}</span> · ${esc(st)}
           ${it.note ? `<span style="color:var(--muted);">(${esc(it.note)})</span>` : ''}
         </div>
-        <button class="sm danger" style="padding:2px 8px;" onclick="deleteOverride('${esc(aid)}')">撤销</button>
+        <button class="sm danger" style="padding:2px 8px;" onclick="deleteOverride('${esc(delKey)}', '${esc(aid)}')">撤销</button>
       </div>`;
     }).join('');
   } catch (e) {
@@ -2314,13 +2315,19 @@ async function submitOverride() {
     if (selectedInsDoc) await openInsightsDoc(selectedInsDoc.category, selectedInsDoc.name);
   } catch (e) { toast(e.message, 'err'); }
 }
-async function deleteOverride(aid) {
+async function deleteOverride(key, label = '') {
   try {
-    await api(`/api/insights/overrides/${encodeURIComponent(aid)}`, {method: 'DELETE'});
-    toast(`已撤销裁决：${aid}`);
-    await loadOverridesList();
-    await refreshInsights();
-    if (selectedInsDoc) await openInsightsDoc(selectedInsDoc.category, selectedInsDoc.name);
+    const r = await api(`/api/insights/overrides/${encodeURIComponent(key)}`, {method: 'DELETE'});
+    if (r && r.ambiguous) {
+      toast(`匹配到多条同名裁决，未删除：${label || key}`, 'err');
+    } else if (r && r.deleted === false) {
+      toast(`未找到该裁决记录：${label || key}`, 'err');
+    } else {
+      toast(`已撤销裁决：${label || key}`);
+      await loadOverridesList();
+      await refreshInsights();
+      if (selectedInsDoc) await openInsightsDoc(selectedInsDoc.category, selectedInsDoc.name);
+    }
   } catch (e) { toast(e.message, 'err'); }
 }
 
