@@ -26,14 +26,19 @@
 
 **✅ Milestones Achieved（已达成）**
 
-- **[S-20261211] insights 四个可复现缺陷修复（分支 `review-antigravity-feature-history`）**：
-  重算缺块不再覆盖已有断言（同源且覆盖更少时保留，`problems` 标 `recompute_incomplete`）；
-  人工裁决改绑 `sha1(kind, entity, session, claim)` 稳定身份（旧编号仅在已发布快照
-  可唯一对应时迁移，否则不静默套用）；三个「测试」按钮不再 `PUT` 整张设置表、不触发清理；
-  网关 400 + `error.code=model_not_found` 精确切备用（其余 400 不误切、响应体与密钥不回显）。
-  全量 **922 passed / 2 skipped**。同时用 NAS 47 场实测**推翻**「只读要点会大量漏」的假设
-  （要点/正文压缩比中位 5–13 倍，抽样数字事实几乎不缺）。**尚未部署**，线上仍 39/47 完整、
-  25 个失败块散在 7 场。复盘：`docs/daily__pipeline_reviews/2026-12-11-insights-fixes.md`。
+- **[S-20261212] 审查 12-11 Alma 会话成果并加固 6 处边界防线（本地已验证，待部署）**：
+  独立审计 `mxiabl43x9skgyxs4tj` 14 个提交后，修复 3 处 P1 数据污染防线与 3 处 P2/P3 工程缺口：
+  ① `verify.relocate_quote`：单候选补齐最低语义重叠门槛（有数字 ≥0.15、无数字 ≥0.35）与数字/小数点边界匹配（拦截 `"3"` 误命中 `"2023"` / `"3.5万"`），堵住无数字幻觉断言“伪造合法引用”的漏洞；
+  ② `extract.extract_session_full`：改为先落盘原始 `r.rows` 到 `chunks/*.json` 再在浅拷贝上执行 `relocate_row_quotes`，防止原始模型输出被原地覆盖不可回溯；声明 `FullSessionResult.quote_relocated` 并写入 `meta`，清理死常量 `SWITCH_TIMEOUT_SECONDS`；
+  ③ `verify._shares_name_core` & `check_full_row`：屏蔽广州省市区/通用前缀（`广州/广东/天河/黄埔/越秀` 等）单独命中主干，且若 `entity_raw` 命中词典内另一明确学校则拒收，堵住真实跨校串台（如 `广州六中`→`二中`、`天河外国语`→`天河中学`）；
+  ④ `postprocess._complete_multi` / `_call_stream`：空正文+`finish_reason="length"` 立即中止不再白发续写请求，兼容 `delta.reasoning_content`，累加续写思考字数，并在 `timeout_budget` 截断时置 `truncated=True`；
+  ⑤ `service.py` / `profile.py` / `server.py`：`entity_review.md` 接入 `_QUICK_DOCS` 与 `export_zip()`，待复核归零时清理残留旧文件，移除 `_SUSPECT_TOKENS` 死常量，前端撤销裁决改传稳定 `identity` 并处理 `ambiguous` / `deleted=false` 返回态；补齐 `allow_dynamic=True` 目录快照回归测试。
+  全量测试 **950 passed / 0 failed**（+28 项新回归用例）；**尚未重建 NAS 镜像**，上线后需跑一次 `--no-fetch` 秒级重算以按新阈值复审 293 条 `quote_relocated` 行。
+
+- **[S-20261211] insights 缺陷修复 + 流式改造 + 逆向质量治理（`79dfb6a..c2bf6ac`，已推 `main` 并上线 NAS）**：
+  上午修复四项架构缺陷（重算缺块保留较完整旧结果、人工裁决绑定 `sha1(kind, entity, session, claim)` 稳定身份与历史快照迁移、三探测按钮改为草稿不落盘不触发清理、HTTP 400 + `error.code=model_not_found` 精确切备用），并用 NAS 47 场量化数据推翻「只读要点大量漏信息」假设。
+  下午用固定 9 分 14 秒时间指纹证伪「链接不稳定」，定位为思考吃光 8000 token 预算导致非流式 180s 读超时 → 改 SSE 流式 + `STREAM_STALL_SECONDS=60` 判死线 + `FULL_MAX_TOKENS=24000` + 空正文显式报 `llm_empty_content`，补跑 7 场 38 块及当日 2 场 8 块全绿（0 失败）。
+  傍晚完成数字整段复核、`--no-fetch` 解耦模型名过滤、`anchor.chunk` 补齐、quote 重锚定与 `entity_review.md` 清单；线上终态 **49/49 场完整、217/217 块覆盖、3668 条断言、0 健康问题、84 待复核实体**。复盘：`docs/daily__pipeline_reviews/2026-12-11-insights-fixes.md` 与 `2026-12-11-retro.md`。
 
 - **[S-20261209] 跨场实体档案（insights）落地**。45 场要点里同一批学校被反复讲
   （华附 29 场 / 执信 28 / 华实 22 / 天省 21），所以「定期再出一份阶段总结」是错的

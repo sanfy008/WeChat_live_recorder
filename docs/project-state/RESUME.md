@@ -1,9 +1,9 @@
 ---
-updated: 2026-12-11T09:55:00+08:00
-session: S-20261211
+updated: 2026-12-12T23:31:00+08:00
+session: S-20261212
 project_version: v0.5.0
 status: active
-evidence_level: mixed
+evidence_level: verified
 ---
 
 # Resume Card
@@ -12,29 +12,17 @@ evidence_level: mixed
 
 ## Current Contract
 
-- **本轮（S-20261211，全量 922 passed / 2 skipped / 143s）**：审查 2026-12-10
-  Antigravity 新增的 insights 控制台，修掉 4 个可复现缺陷（分支
-  `review-antigravity-feature-history`，提交 `79dfb6a` / `197ff35` / `e288403` / `a9dab18`）：
-  ① 重算缺块会用不完整结果覆盖已有断言 → 同源且覆盖更少时保留旧断言 + 旧 meta，
-  并在 `problems` 标 `recompute_incomplete` / `preserved_previous`；
-  ② 人工裁决按断言编号存，补录更早场次后编号漂移会把标记贴到另一条断言
-  → 改绑 `sha1(kind, entity, session, claim)` 稳定身份，旧编号仅在已发布快照可唯一
-  对应时迁移，否则不静默套用；
-  ③ 「拉取模型 / 测试模型链 / 测试 LLM」三个按钮会静默 `PUT` 整张设置表
-  （含保留期清理）→ 改为只传本次草稿，不落盘、不触发清理；
-  ④ 网关 HTTP 400 + `error.code=model_not_found` 时不切备用（只在异常文本里找词）
-  → 结构化解析错误码，精确切换，其余 400 不误切，响应体与密钥不回显。
-  复盘：`docs/daily__pipeline_reviews/2026-12-11-insights-fixes.md`。
+- **本轮（S-20261212，提交 `00a807c` + `080aa18`，已推 `main` 并上线 NAS 镜像 `d6cd10e51830`）**：复盘审查 2026-12-11 Alma 会话 `mxiabl43x9skgyxs4tj` 的 14 个提交（`79dfb6a..c2bf6ac`），修掉 7 处可复现边界漏洞：
+  ① `verify.relocate_quote`：单候选补齐最低语义重叠（有数字 ≥0.15 / 无数字 ≥0.35）与数字/小数点边界匹配（拦截 `"3"` 误中 `"2023"` / `"3.5万"`），防止无数字幻觉被伪造合法引用；
+  ② `extract.extract_session_full`：先将原始 `r.rows` 写入 `chunks/*.json` 缓存，再对副本执行重锚定，保障原始 LLM 输出不被原地污染；声明 `FullSessionResult.quote_relocated` 并写入 `meta`（CLI/Service 对称），移除死常量 `SWITCH_TIMEOUT_SECONDS`；
+  ③ `verify._shares_name_core` / `check_full_row`：禁止纯行政区/通用前缀单独命中主干，且 `entity_raw` 若命中**目录快照内**（`curated_keys()`）其他明确学校则拒收（堵住 `广州六中`→`二中`、`天河外国语`→`天河中学` 等跨校串台，同时避免 `allow_dynamic=True` 动态注册缩写引起顺序漂移）；
+  ④ `postprocess._complete_multi` / `_call_stream`：空正文+`length` 立即退出不再白发续写，兼容 `delta.reasoning_content`，累加思考字数，`timeout_budget` 标记 `truncated=True`；
+  ⑤ `service.py` / `profile.py` / `server.py`：`entity_review.md` 接入 `_QUICK_DOCS` 与 `export_zip()`、归零自动清理旧文件、前端撤销裁决改传稳定 `identity` 并处理 `ambiguous`/`deleted=false`；补齐 `allow_dynamic=True` 目录快照回归测试。
+  **线上实测验收**：全量 950 passed（补测顺序无关用例后 `verify+extract` 54 passed）；容器 7 文件 SHA-256 100% 一致，Web/ZIP 均可读 `entity_review.md`；零成本 `--no-fetch` 重算拦截 29 条低重叠重锚定（`293 → 264`）与 9 条跨校/通用前缀别名（`24 → 15`），终态 **49/49 场完整、217/217 块、3632 条断言、163 丢弃、83 待复核实体、`verify-all` 0 问题**。
 
-- **本轮被量化推翻的假设**：审计初稿说「只读 AI 要点会大量漏小升初信息」。
-  NAS 47 场实测：要点/正文压缩比中位 5–13 倍、要点本身很密，抽样「正文有数字而要点没有」
-  的候选 3 场各剩 1 条且多为噪声；本地 `20261119_223040` 要点截断是历史产物，
-  NAS 同批要点全部正常收尾。**要点输入不是主要漏点**，丢数据的是失败块与重算覆盖。
-  遗留：`meta.digest_quality` 未进 insights，要点若真截断仍无法被发现（待办，未改）。
+- **上轮（S-20261211，`79dfb6a..c2bf6ac`，已推 `main` 并上线 NAS）**：修复 insights 四项架构缺陷（重算缺块保护、裁决绑定稳定身份、设置三探测按钮去副作用、HTTP 400 + `model_not_found` 精确切备用），并完成流式改造（SSE + `STREAM_STALL_SECONDS=60` + `FULL_MAX_TOKENS=24000` + `llm_empty_content` 显式报错）、数字整段复核、`--no-fetch` 解耦模型名过滤与 `anchor.chunk` 补齐。线上终态 **49/49 场完整、217/217 块覆盖、3668 条断言、0 健康问题、84 待复核实体**。复盘：`docs/daily__pipeline_reviews/2026-12-11-insights-fixes.md` 与 `2026-12-11-retro.md`。
 
-- **未上线**：NAS 容器 `/app/wxlive/insights/service.py` 仍为昨日 924 行版本；
-  线上 47 场 `sessions_complete=39`、`failed_chunks=25`（7 场 partial + 1 场 truncated），
-  `auto_switch=true` 但 `fallback_models=[]`。部署后需定向补跑这 8 场。
+- **仍留待办**：`meta.digest_quality` 未进 insights（要点若真截断无法自动发现）；84 个待复核实体人工定表（`entity_review.md`）；模型选择（deepseek vs hydrogen 成本/配额决策）。
 
 - **本轮（S-20261209，全量 815 passed / 82s）**：跨场实体档案 `wxlive/insights/` 落地。
   三层职责：`blocks.py` 按实体筛段落块（先筛再喂，整份要点直接喂时 7 场只出 12 条，
