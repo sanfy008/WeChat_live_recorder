@@ -26,14 +26,14 @@
 
 **✅ Milestones Achieved（已达成）**
 
-- **[S-20261212] 审查 12-11 Alma 会话成果并加固 6 处边界防线（本地已验证，待部署）**：
-  独立审计 `mxiabl43x9skgyxs4tj` 14 个提交后，修复 3 处 P1 数据污染防线与 3 处 P2/P3 工程缺口：
+- **[S-20261212] 审查 12-11 Alma 会话成果并加固 7 处边界防线（`00a807c` + `080aa18`，已推 `main` 并上线 NAS 镜像 `d6cd10e51830`）**：
+  独立审计 `mxiabl43x9skgyxs4tj` 14 个提交后，修复 3 处 P1 数据污染防线、3 处 P2/P3 工程缺口及 1 处三层实测抓出的顺序漂移：
   ① `verify.relocate_quote`：单候选补齐最低语义重叠门槛（有数字 ≥0.15、无数字 ≥0.35）与数字/小数点边界匹配（拦截 `"3"` 误命中 `"2023"` / `"3.5万"`），堵住无数字幻觉断言“伪造合法引用”的漏洞；
-  ② `extract.extract_session_full`：改为先落盘原始 `r.rows` 到 `chunks/*.json` 再在浅拷贝上执行 `relocate_row_quotes`，防止原始模型输出被原地覆盖不可回溯；声明 `FullSessionResult.quote_relocated` 并写入 `meta`，清理死常量 `SWITCH_TIMEOUT_SECONDS`；
-  ③ `verify._shares_name_core` & `check_full_row`：屏蔽广州省市区/通用前缀（`广州/广东/天河/黄埔/越秀` 等）单独命中主干，且若 `entity_raw` 命中词典内另一明确学校则拒收，堵住真实跨校串台（如 `广州六中`→`二中`、`天河外国语`→`天河中学`）；
+  ② `extract.extract_session_full`：改为先落盘原始 `r.rows` 到 `chunks/*.json` 再在浅拷贝上执行 `relocate_row_quotes`，防止原始模型输出被原地覆盖不可回溯；声明 `FullSessionResult.quote_relocated` 并写入 `meta`（CLI 与 Service 对称），清理死常量 `SWITCH_TIMEOUT_SECONDS`；
+  ③ `verify._shares_name_core` & `check_full_row`：屏蔽广州省市区/通用前缀（`广州/广东/天河/黄埔/越秀` 等）单独命中主干，且若 `entity_raw` 命中**目录快照内**（`curated_keys()`）另一明确学校则拒收——既堵住真实跨校串台（如 `广州六中`→`二中`、`天河外国语`→`天河中学`），又避免 `allow_dynamic=True` 动态注册缩写导致 `build-all` 与 `verify-all` 顺序漂移；
   ④ `postprocess._complete_multi` / `_call_stream`：空正文+`finish_reason="length"` 立即中止不再白发续写请求，兼容 `delta.reasoning_content`，累加续写思考字数，并在 `timeout_budget` 截断时置 `truncated=True`；
   ⑤ `service.py` / `profile.py` / `server.py`：`entity_review.md` 接入 `_QUICK_DOCS` 与 `export_zip()`，待复核归零时清理残留旧文件，移除 `_SUSPECT_TOKENS` 死常量，前端撤销裁决改传稳定 `identity` 并处理 `ambiguous` / `deleted=false` 返回态；补齐 `allow_dynamic=True` 目录快照回归测试。
-  全量测试 **950 passed / 0 failed**（+28 项新回归用例）；**尚未重建 NAS 镜像**，上线后需跑一次 `--no-fetch` 秒级重算以按新阈值复审 293 条 `quote_relocated` 行。
+  验证与线上复核：全量 **950 passed**（补测顺序无关用例后 `verify+extract` **54 passed**）；NAS 镜像 `d6cd10e51830` 三层验收全绿（7 文件 SHA-256 100% 一致、Web/ZIP 可见 `entity_review.md`）；零成本 `--no-fetch` 重算拦截 **29 条**低重叠重锚定（`293 → 264`）与 **9 条**跨校/通用前缀别名（`24 → 15`），终态 **49/49 场完整、217/217 块、3632 条断言、163 丢弃、83 待复核实体、`verify-all` 0 问题**。
 
 - **[S-20261211] insights 缺陷修复 + 流式改造 + 逆向质量治理（`79dfb6a..c2bf6ac`，已推 `main` 并上线 NAS）**：
   上午修复四项架构缺陷（重算缺块保留较完整旧结果、人工裁决绑定 `sha1(kind, entity, session, claim)` 稳定身份与历史快照迁移、三探测按钮改为草稿不落盘不触发清理、HTTP 400 + `error.code=model_not_found` 精确切备用），并用 NAS 47 场量化数据推翻「只读要点大量漏信息」假设。
