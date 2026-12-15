@@ -1,7 +1,7 @@
 ---
-updated: 2026-12-15T20:55:00+08:00
+updated: 2026-12-15T22:26:00+08:00
 session: S-20261215
-project_version: v0.6.0
+project_version: v0.6.1
 status: active
 evidence_level: verified
 ---
@@ -11,6 +11,11 @@ evidence_level: verified
 > 一分钟确认当前契约，再按证据继续工作。历史细节见 `Handover Book.md` 与日复盘。
 
 ## Current Contract
+
+- **本轮补充（S-20261215 晚，主表 `09-WeChat_analysis@3dd34c3` + 14 仓 `861dbe4` / `4b35af3`，NAS 镜像 `c74e09550116`）**：
+  ① **词表升至 v6 并单向同步**：基于 52 场全库 56,964 句零误伤核验，在 `09-WeChat_analysis/lexicon/xsc.json` 新增 **24 条**校名同音错形（`黄华路`/`白省`/`南沙朝阳`/`白云华新`/`京师`/`番雅`/`执鸿`/`天河华实`/`万胜围`/`军纪` 家族，门禁 Gate3 拦下与 `花广金狮` 撞子串的 `金狮` 并移入 `_待确认`）、**7 处**单校区合法简称（`荔广`/`名德`/`明德`/`绿翠`/`云英`/`军校`/`军纪`/`万胜围`）与 **7 项**待确认隔离；通过 `sync_lexicon.py` 4 项门禁（09 仓 34 passed、14 仓 224 passed）后单向同步并上线；
+  ② **历史失败纠错批补跑 + `refix_failed_job` 三项加固**：先修掉 `refix_failed_job` 中 `raw_text=None` 不留底原文、单批变化数覆写整场累计 `changed_count`、以及补跑漏跑 `lexicon.correct_text` 的问题；实测补跑后又抓出 `compose_md/normalize_digest` 改写老要点括号导致 12-01/12-04 7 个 insights 块缓存哈希失配的连锁反应，立即修为按标题边界逐字节保留旧摘要（`4b35af3`，补回归测试 66 passed）。**实库补跑结果**：全库 5 场共 6 个失败纠错批中 **5/6 恢复、4/5 场转 `ok`**（`11-30` +26、`12-02` +20、`12-04` +15、`12-09` +18、`12-01` batch 31 +26；仅 `12-01` batch 28 因 780 字密集短句触发 `group/deepseek` 39≠40 与 32000 token 思考截断仍为 `partial`）；
+  ③ **全库最终验收态**：精准补抽 12-01/12-04 失配块并跑完 `verify-all`：**52/52 场完整、229/229 块、204 校 / 7 专题 / 3954 条断言 / 687 招生节点 / 0 问题**；`entity_review.md` 中原先 6 个高频简称（`荔广`16/`绿翠`9/`名德`9/`云英`7/`军校`7/`明德`6）已全部吸收消失（总待复核 95→93）；`latest_brief.md` 已刷新为 `mode=ai`（`group/deepseek`、引用校验通过）。
 
 - **本轮（S-20261215，提交 `2936089` + `c5e3564` + `0980315`，已推 `main` 并上线 NAS 镜像 `c95902cf2b0d`）**：近 7 天（12-09~12-15，10 场）NAS 日志与文稿质量复盘后，完成「单场整理深化 + 自动复盘简报 + 跨场 Ask 问答」全链路闭环：
   ① **单场整理与防误报**（`postprocess.py` / `digestcheck.py` / `nas_runner.py` / `server.py`）：`build_digest` 约束实体口径并新增确定性清洗（别名归一、重复合并、`vs` 拆分、词表外标 `（转写待核）`、存疑点 ≤10 条），要求关键条目保留原文 `[MM:SS]` 时间戳与结论-条件-依据结构；`digestcheck` 支持中文数字/万单位数值比对（两个半→2.5、两百→200、一万五→1.5万）、模型列式推导单列 `derived_numbers`、剥离时间戳字面量防误报，保留 `700.12` 拼接硬失败；`fix_errors` / `suggest_title_parts` 切 SSE 流式（STALL 判据）+ 失败写 job log；新增 `refix_failed_batches` 与 `/api/jobs/{id}/refix` 轻量补跑失败批；
