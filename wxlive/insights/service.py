@@ -958,11 +958,13 @@ class InsightsService:
                 if marker not in plist:
                     plist.append(marker)
 
-            # 无论是否提前取消或部分失败，均跨磁盘全量场次汇总渲染，确保增量构建不会抹掉历史场次
+            cancelled = self._cancel_event.is_set()
+            # 无论是否提前取消或部分失败，均跨磁盘全量场次汇总渲染，确保增量构建不会抹掉历史场次；
+            # 若已被用户取消，只刷新确定性简报骨架，不再额外发起 LLM 请求。
             agg_result = self._aggregate_and_render(
                 resolver,
                 problems_by_session,
-                brief_use_llm=(mode in ("incremental", "full")),
+                brief_use_llm=(mode in ("incremental", "full") and not cancelled),
                 brief_cfg=(llm_cfg if (llm_cfg.endpoint and llm_cfg.model) else None),
             )
 

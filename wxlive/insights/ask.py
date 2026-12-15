@@ -360,7 +360,7 @@ def ask_knowledge_base(
 
     prompt = build_ask_prompt(q, matched)
     text, model_name, _switched, err = brief._stream_complete(
-        prompt, cfg, label="insights:ask", max_tokens=4000,
+        prompt, cfg, label="insights:ask", max_tokens=12000,
     )
     if not text:
         answer, cites = _fallback_answer(

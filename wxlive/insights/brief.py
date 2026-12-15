@@ -21,7 +21,12 @@ from typing import Any
 from .. import postprocess
 from . import extract, schema, store, views
 
-_CITE_RE = re.compile(r"\[([A-Za-z0-9]+-\d+)\]")
+# 编号必须以字母开头（如 HF-001 / E4BEF-009 / TXK-676），避免把方括号日期
+# `[12-15]` / `[2026-12]` 误判为非法断言 ID。
+_CITE_RE = re.compile(r"\[([A-Za-z][A-Za-z0-9]*-\d+)\]")
+# 网关将 reasoning_tokens 计入 max_tokens：6000 在 deepseek 思考变长时易触发
+# finish_reason=length 空正文，放到 16000 不增加正常停止时的输出成本。
+BRIEF_MAX_TOKENS = 16000
 
 _BRIEF_HEADERS = (
     "## 一句话总览",
@@ -335,7 +340,7 @@ def _stream_complete(
     cfg: extract.LlmConfig,
     *,
     label: str,
-    max_tokens: int = 6000,
+    max_tokens: int = BRIEF_MAX_TOKENS,
 ) -> tuple[str, str, list[str], str]:
     """流式补全 + 备用模型自动切换。返回 (text, model, switched_from, error)。"""
     candidates = cfg.candidate_models() or ([cfg.model] if cfg.model else [])
@@ -517,7 +522,7 @@ def generate_ai_brief(
     try:
         prompt = _build_ai_prompt(ctx, prev_label=prev_label, cur_label=cur_label)
         text, model_name, switched_from, err = _stream_complete(
-            prompt, cfg, label="insights:brief", max_tokens=6000,
+            prompt, cfg, label="insights:brief", max_tokens=BRIEF_MAX_TOKENS,
         )
         if not text:
             return deterministic_brief_result(

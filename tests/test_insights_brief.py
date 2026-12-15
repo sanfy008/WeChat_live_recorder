@@ -227,3 +227,15 @@ def test_write_brief_persists_latest_dated_and_meta(tmp_path):
     assert meta_file["mode"] == "deterministic"
     assert meta_file["brief_date"] == "2026-12-15"
     assert meta["added_rows"] == 3
+
+
+def test_validate_brief_citations_ignores_bracketed_dates():
+    text = (
+        "## 一句话总览\n"
+        "- [12-15] 与 [2026-12] 华附有更新 [HF-002]，另外伪造编号 [FAKE-999]。\n"
+    )
+    check = brief.validate_brief_citations(text, {"HF-002"})
+    assert check.cited_ids == ["HF-002", "FAKE-999"]
+    assert check.invalid_ids == ["FAKE-999"]
+    assert check.citation_ok is False
+
