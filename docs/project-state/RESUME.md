@@ -1,7 +1,7 @@
 ---
-updated: 2026-12-12T23:31:00+08:00
-session: S-20261212
-project_version: v0.5.0
+updated: 2026-12-15T20:55:00+08:00
+session: S-20261215
+project_version: v0.6.0
 status: active
 evidence_level: verified
 ---
@@ -12,7 +12,14 @@ evidence_level: verified
 
 ## Current Contract
 
-- **本轮（S-20261212，提交 `00a807c` + `080aa18`，已推 `main` 并上线 NAS 镜像 `d6cd10e51830`）**：复盘审查 2026-12-11 Alma 会话 `mxiabl43x9skgyxs4tj` 的 14 个提交（`79dfb6a..c2bf6ac`），修掉 7 处可复现边界漏洞：
+- **本轮（S-20261215，提交 `2936089` + `c5e3564` + `0980315`，已推 `main` 并上线 NAS 镜像 `c95902cf2b0d`）**：近 7 天（12-09~12-15，10 场）NAS 日志与文稿质量复盘后，完成「单场整理深化 + 自动复盘简报 + 跨场 Ask 问答」全链路闭环：
+  ① **单场整理与防误报**（`postprocess.py` / `digestcheck.py` / `nas_runner.py` / `server.py`）：`build_digest` 约束实体口径并新增确定性清洗（别名归一、重复合并、`vs` 拆分、词表外标 `（转写待核）`、存疑点 ≤10 条），要求关键条目保留原文 `[MM:SS]` 时间戳与结论-条件-依据结构；`digestcheck` 支持中文数字/万单位数值比对（两个半→2.5、两百→200、一万五→1.5万）、模型列式推导单列 `derived_numbers`、剥离时间戳字面量防误报，保留 `700.12` 拼接硬失败；`fix_errors` / `suggest_title_parts` 切 SSE 流式（STALL 判据）+ 失败写 job log；新增 `refix_failed_batches` 与 `/api/jobs/{id}/refix` 轻量补跑失败批；
+  ② **档案页可读性升级**（`insights/profile.py`）：0 LLM 新增顶部「近期动态（近 14 天 / 最近 3 场，最多 8 条）」，「说法变化时间线」升级为倒序 + 日期 + 频道 + 代表性断言摘要；
+  ③ **自动复盘简报层**（新增 `insights/brief.py`，接线 `service.py` / `views.py` / `cli.py` / `server.py`）：0 LLM 确定性骨架保底 + AI 综合简报（流式 + 备用模型切换 + `BRIEF_MAX_TOKENS=16000` + `[ID]` 强校验且不误判 `[12-15]` 日期，取消构建时跳过 LLM），落盘 `latest_brief.md` / `briefs/YYYY-MM-DD.md` / `brief_meta.json`，四点闭环接入 `_QUICK_DOCS`、`INDEX.md`、`export_zip()`、`/api/insights/brief`、CLI `brief` 与 Web 按钮；
+  ④ **跨场 Ask 问答**（新增 `insights/ask.py`，接线 `service.py` / `cli.py` / `server.py`）：基于 `all_assertions.jsonl` + `EntityResolver` 零向量库两阶段检索（实体/别名/属性/关键词/新鲜度/场次多样性），无匹配短路不编造，流式综合回答（`max_tokens=12000`）+ `[ID]` 校验 + 失败降级证据清单，接入 `/api/insights/ask`、CLI `ask` 与 Web 问答框。
+  **三层真库验收**：本地全量 1003 passed + 加固后定向 224 passed；容器 11 文件 SHA-256 100% 匹配、`/api/health` 200；真库 `digestcheck` 三场假阳性归零（12-07 `5→0` 且 `14000/7.5/9800` 归 `derived_numbers`、12-10 `1→0`、12-11 `3→0`）且 12-02 `700.12` 拼接硬失败仍在；`build-all --no-fetch` + `verify-all` 通过（**52 场 / 205 校 / 7 专题 / 3893 断言 / 685 动作 / 0 异常**）；实测 `insights brief` 一枪走 `group/deepseek` 出 AI 简报（+178 条、引用校验通过）、`insights ask` 带 `[ID]` 与 quote 作答、`POST /api/insights/ask` 200、Web 读取与 ZIP 导出（224 文件含简报三件套）全闭环；流式 `/api/jobs/20261215_093125_1bb622/auto-title` 200 补齐标题为 `2026-12-15 老胡侃升学 - 广州小升初密考择校分班答疑`。设计文档：`docs/文稿整理与跨场复盘闭环设计-2026-12-15.md`；复盘：`docs/daily__pipeline_reviews/2026-12-15-log-review.md`。
+
+- **上轮（S-20261212，提交 `00a807c` + `080aa18`，已推 `main` 并上线 NAS 镜像 `d6cd10e51830`）**：复盘审查 2026-12-11 Alma 会话 `mxiabl43x9skgyxs4tj` 的 14 个提交（`79dfb6a..c2bf6ac`），修掉 7 处可复现边界漏洞：
   ① `verify.relocate_quote`：单候选补齐最低语义重叠（有数字 ≥0.15 / 无数字 ≥0.35）与数字/小数点边界匹配（拦截 `"3"` 误中 `"2023"` / `"3.5万"`），防止无数字幻觉被伪造合法引用；
   ② `extract.extract_session_full`：先将原始 `r.rows` 写入 `chunks/*.json` 缓存，再对副本执行重锚定，保障原始 LLM 输出不被原地污染；声明 `FullSessionResult.quote_relocated` 并写入 `meta`（CLI/Service 对称），移除死常量 `SWITCH_TIMEOUT_SECONDS`；
   ③ `verify._shares_name_core` / `check_full_row`：禁止纯行政区/通用前缀单独命中主干，且 `entity_raw` 若命中**目录快照内**（`curated_keys()`）其他明确学校则拒收（堵住 `广州六中`→`二中`、`天河外国语`→`天河中学` 等跨校串台，同时避免 `allow_dynamic=True` 动态注册缩写引起顺序漂移）；
