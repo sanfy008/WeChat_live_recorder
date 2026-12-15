@@ -2346,7 +2346,6 @@ class NasJobRunner:
             from .session import _ts
 
             old_md = md_p.read_text(encoding="utf-8")
-            _, digest = _mdview.split_md(old_md)
             body = render.render_paragraphs(segments)
             dur_s = _ts(float(doc.get("duration_seconds") or 0))
             header = (
@@ -2357,8 +2356,21 @@ class NasJobRunner:
                 f"- 段落：{len(render.group_segments(segments))}\n"
                 f"- 音频文件：`{doc.get('audio_file', '')}`\n"
             )
-            md_p.write_text(
-                _mdview.compose_md(body, digest, header=header), encoding="utf-8")
+            # 严禁借 compose_md/normalize_digest 改写既有要点字节，否则会让老产物的
+            # insights 块级缓存哈希失效（2026-12-15 实测 12-01/12-04 7 块失配）。
+            m_body = _mdview._BODY_RE.search(old_md)
+            m_dig = _mdview._DIGEST_RE.search(old_md)
+            new_body_block = f"{header.rstrip()}\n\n{body.strip()}\n"
+            if m_body and m_dig and m_dig.start() < m_body.start():
+                prefix = old_md[:m_body.start()]
+                new_md = prefix + new_body_block
+            elif m_body and m_dig and m_body.start() < m_dig.start():
+                suffix = old_md[m_dig.start():]
+                new_md = new_body_block + "\n---\n\n" + suffix
+            else:
+                _, digest = _mdview.split_md(old_md)
+                new_md = _mdview.compose_md(body, digest, header=header)
+            md_p.write_text(new_md, encoding="utf-8")
 
         remaining = stats.get("failed_batches") or []
         self._append_log(

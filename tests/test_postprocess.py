@@ -430,7 +430,8 @@ def test_refix_failed_job_preserves_raw_text_and_total_changed(tmp_path, monkeyp
         },
     }
     jp.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
-    mp.write_text("# AI 整理要点\n\n## 一句话概括\n保留摘要。\n\n---\n\n# 微信直播逐字稿\n\n旧正文", encoding="utf-8")
+    orig_digest = "# AI 整理要点\n\n## 主要话题（保留原始括号不许被改写）\n保留摘要。\n\n---\n\n"
+    mp.write_text(orig_digest + "# 微信直播逐字稿\n\n旧正文", encoding="utf-8")
 
     job_id = "20261215_test_job"
     runner._jobs[job_id] = {
@@ -462,7 +463,8 @@ def test_refix_failed_job_preserves_raw_text_and_total_changed(tmp_path, monkeyp
     assert saved["meta"]["quality"]["ok"] is True
     assert res["changed_count"] == 2, "应保持累计纠错数，而非被单批变化覆盖为 1"
     assert res["llm_status"] == "ok"
-    assert "保留摘要。" in mp.read_text(encoding="utf-8")
-    assert "白省很好" in mp.read_text(encoding="utf-8")
+    updated_md = mp.read_text(encoding="utf-8")
+    assert updated_md.startswith(orig_digest), "补跑纠错不得改写旧要点字节，避免震碎 insights 缓存"
+    assert "白省很好" in updated_md
 
 
