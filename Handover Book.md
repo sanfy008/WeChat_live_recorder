@@ -26,6 +26,12 @@
 
 **✅ Milestones Achieved（已达成）**
 
+- **[S-20261215] 文稿整理闭环（实体净化/时间戳/复盘简报/Ask问答）+ v6 词表同步 + 失败批补跑（`2936089..68c39d1` + `09@3dd34c3`，已推 `main` 并上线 NAS 镜像 `c74e09550116`）**：
+  ① **单场整理与防误报（`2936089`、`c5e3564`）**：`build_digest` 约束实体口径并加确定性清洗（别名归一/合并重复/拆 `vs`/词表外标 `转写待核`/存疑点 ≤10 条），要求关键条目带 `[MM:SS]` 溯源与结论-条件-依据结构；`digestcheck` 支持中文数字/万单位比对、算式推导单列 `derived_numbers`、剥离时间戳防误报，12-07/10/11 三场假阳性归零且 12-02 `700.12` 拼接硬失败仍在；`fix_errors`/`suggest_title_parts` 切 SSE 流式 + 失败写 job log（顺手补齐 12-15 老胡场缺日期标题）。
+  ② **红队纠偏 + 复盘简报与 Ask 闭环（`c5e3564`、`0980315`）**：否决「历史档案回注 `build_digest`（回环污染）」与「`superseded_by` 自动覆盖（违背多主播口径分歧现实）」；升级 `profile.py` 顶部「近期动态」与倒序含频道/内容时间线；新增 `insights/brief.py`（0 LLM 骨架保底 + AI 综合 + `BRIEF_MAX_TOKENS=16000` + `[ID]` 强校验且不误判 `[12-15]` 日期 + 四点闭环接入 Web/ZIP/CLI）与 `insights/ask.py`（零向量库两阶段检索 + `max_tokens=12000` + `[ID]` 校验 + 降级证据清单）。
+  ③ **v6 词表 SSOT 同步 + 失败批补跑（`09@3dd34c3`、`861dbe4`、`4b35af3`）**：全库 52 场 56,964 句零误伤核验后，`09` 主表新增 24 条校名同音错形、7 处单校区合法简称、7 项 `_待确认`（Gate3 拦下误改 `花广金狮` 的 `金狮→京师`）；修复 `refix_failed_job` 四处隐患（`raw_text=None` 留底、累计 `changed_count`、漏跑 `lexicon.correct_text`、重写 `.md` 逐字节保留旧摘要防震碎 insights 块缓存）。全库 5 场 6 批失败纠错恢复 **5/6（4/5 场转 `ok`）**，仅剩 12-01 batch 28。
+  ④ **三层真库验收**：本地全量 **1003 passed** + 加固回归 `224 passed` / `66 passed`；精准补抽 12-01/12-04 7 块后全库 **52/52 场完整、229/229 块、204 校 / 7 专题 / 3954 断言 / 687 节点 / 93 待复核（吸收 6 个高频简称）、`verify-all` 0 问题**；AI 简报与 Ask 真机跑通且引用校验通过。复盘：`docs/daily__pipeline_reviews/2026-12-15-retro.md`。
+
 - **[S-20261212] 审查 12-11 Alma 会话成果并加固 7 处边界防线（`00a807c` + `080aa18`，已推 `main` 并上线 NAS 镜像 `d6cd10e51830`）**：
   独立审计 `mxiabl43x9skgyxs4tj` 14 个提交后，修复 3 处 P1 数据污染防线、3 处 P2/P3 工程缺口及 1 处三层实测抓出的顺序漂移：
   ① `verify.relocate_quote`：单候选补齐最低语义重叠门槛（有数字 ≥0.15、无数字 ≥0.35）与数字/小数点边界匹配（拦截 `"3"` 误命中 `"2023"` / `"3.5万"`），堵住无数字幻觉断言“伪造合法引用”的漏洞；
@@ -710,6 +716,18 @@
   - ❌ Alternatives: ①强制 `WXLIVE_READ_AUTH=true`（新浏览器/清缓存打开即弹窗阻断，用户否决）；②不设 `WXLIVE_TOKEN`（公网可任意删除任务与启动录制，风险过高）
   - 📌 Status: `Active`
 
+- **[DEC-022] 单场要点与跨场复盘严格单向分层，不做历史回注与 `superseded_by` 自动覆盖** | Session: S-20261215 | 2026-12-15
+  - 🔍 Context: 讨论“如何让单场整理更有深度并衔接跨场复盘”时，初版方案提议把 `insights` 历史档案注入 `build_digest` 并给断言加 `superseded_by` 自动废止旧口径
+  - ✅ Decision: L1 `build_digest` 100% 忠于本场录音（只深化 `[MM:SS]` 时间戳溯源与结论-条件-依据）；历史对比与综合放到 L2 之后的 L3 `insights/brief.py`（确定性骨架保底 + AI 综合 + `[ID]` 强校验 + 四点闭环）与 L4 `insights/ask.py`（零向量库两阶段检索）；档案页用 0 LLM「近期动态」+ 倒序含频道/内容时间线并列呈现不同主播口径
+  - ❌ Alternatives: ①历史回注 `build_digest`（会炸 `digestcheck` 数字回验并导致 insights 重复抽取旧说法形成回环污染）；②自动 `superseded_by`（同周不同主播口径冲突是常态，新日期不等于旧说法失效）
+  - 📌 Status: `Active`
+
+- **[DEC-023] 词表死守 09 主表 Gate1–4 单向同步，局部修补 `.md` 必须逐字节保全非目标区** | Session: S-20261215 | 2026-12-15
+  - 🔍 Context: 补齐新错形时 Gate3 拦下会破坏真校名 `花广金狮` 的 `金狮→京师`；补跑历史失败批时 `refix_failed_job` 借 `compose_md/normalize_digest` 重写 `.md` 震碎了 12-01/12-04 共 7 个 insights 块级缓存
+  - ✅ Decision: 词表改动必须经 `09-WeChat_analysis/scripts/sync_lexicon.py` 四项门禁校验后单向同步至 `14`；`refix_failed_job` 改按标题边界替换逐字稿正文、逐字节原样保留旧摘要，并显式判 `not seg.get("raw_text")` 与重算全量 `total_changed`
+  - ❌ Alternatives: ①直接改 `14` 副本或肉眼放行子串替换（会造成真校名误伤与双仓漂移）；②继续调用 `compose_md`（任何规范化微调都会破坏历史缓存哈希）
+  - 📌 Status: `Active`
+
 ### B2. 🎨 Style DNA（用户偏好档案）
 
 - `[S-20261116-2345]` **用户先提出自己的因果假设，但允许被推翻。** 本轮他说"是不是 GOI 调用了什么工具"，实际是工具在轮询自己的状态条。他接受纠正，关注点在"能不能优化"。→ 不要因为用户给了假设就顺着编解释，要独立验证。
@@ -1015,6 +1033,18 @@
     `3970f3 → exit 0`、`244f0f / 6460dc → exit 1`；
     `tests/test_audit_nas_job.py` 新增 4 条（41 passed）
 
+- **[FAIL-040] `refix_failed_job` 复用 `compose_md` 重写 `.md`，顺手规范化老摘要震碎 7 个 insights 块缓存** | Session: S-20261215 | 2026-12-15
+  - 🔧 Approach: 补跑完失败纠错批后，调用 `mdview.compose_md(body, digest, header=header)` 重新拼装 `.md`。
+  - 💥 Failure Reason: `compose_md` 内部会调用 `normalize_digest()` 剥离老产物二级标题括号说明，导致 12-01 和 12-04 两场在摘要语义零变动的情况下，7 个 `insights` 块级缓存 `chunk_sha` 全部失配，`build-all --no-fetch` 报错且总断言由 `3893` 跌至 `3777`。
+  - 💡 Lesson: 局部修补接口严禁对未修改区域跑规范化函数，必须按标题边界切片**逐字节保留原摘要**，并配脏标题回归用例。
+  - 📌 Evidence: 提交 `4b35af3`；`tests/test_postprocess.py::test_refix_failed_job_preserves_raw_text_and_total_changed`；精准 `--session` 补抽 2 场后恢复 52/52 完整、3954 断言、0 问题。
+
+- **[FAIL-041] `setdefault` 防不住显式 `None`、局部补跑覆写累计值、且全局子串替换易撞真校名** | Session: S-20261215 | 2026-12-15
+  - 🔧 Approach: 初版 `refix_failed_job` 用 `seg.setdefault("raw_text", ...)` 留底、直接 `changed_count=changed` 更新任务；词表扩充初稿将 `金狮 -> 京师` 加入 `corrections_common`。
+  - 💥 Failure Reason: ①真实产物未改句存 `"raw_text": null`，`setdefault` 不覆写导致丢原文；②单批变化 20 处覆盖了原本累计 500+ 处；③`sync_lexicon.py` Gate3 实测 `金狮 -> 京师` 会把花都真校名 `花广金狮` 改成 `花广京师`。
+  - 💡 Lesson: 可为空的 JSON 字段判真值不靠 `setdefault`；局部补跑必须按全量重算累计指标；全局子串替换词表必须过自动化门禁，绝不靠肉眼放行。
+  - 📌 Evidence: 提交 `09@3dd34c3`、`14@861dbe4`；Gate3 实时拦截日志与 66 passed 回归用例。
+
 ### B4. 🏗️ Technical Debt Register
 
 见 Zone A3 的台账（DEBT-001 ~ DEBT-012）。此处不重复，保持单一事实来源。
@@ -1022,6 +1052,18 @@
 ---
 
 ## Zone C — Session Archive（冻结区，新快照在最上方）
+
+---
+
+### 📸 Session Snapshot: S-20261215 | v0.6.1 | 2026-12-15 22:30
+
+**Session Summary**: 从「对 NAS 近 7 天日志与文稿整理质量复盘」出发，全天完成三波闭环上线并经 NAS 真库三层验收（镜像 `c74e09550116`）：
+
+1. **文稿整理与流式加固（`2936089`）**：实体清单确定性清洗（别名归一/合并重复/拆 `vs`/词表外标 `转写待核`/存疑点 ≤10 条）；`digestcheck` 支持中文数字与列式推导降噪（12-07/10/11 假阳性 `5/1/3 → 0`，12-02 `700.12` 硬失败仍在）；`fix_errors` / `suggest_title_parts` 切 SSE 流式 + 失败写 job log（顺手补齐 12-15 老胡场缺日期标题）；新增 `refix_failed_batches` 与 `/api/jobs/{id}/refix`。
+2. **红队纠偏 + 复盘简报与 Ask 问答闭环（`c5e3564`、`0980315`）**：审查 DeepSeek 方案，否决「历史档案回注 `build_digest`（回环污染）」与「`superseded_by` 自动覆盖」；落地 `[MM:SS]` 溯源 + 时间戳防误报、`profile.py` 顶部「近期动态」+ 倒序含频道/内容时间线、`insights/brief.py`（0 LLM 骨架保底 + AI 综合 + `16000` 预算 + `[ID]` 强校验且不误判日期 + Web/ZIP/CLI 四点闭环）与 `insights/ask.py`（零向量库两阶段检索 + `12000` 预算）。全量 `1003 passed`。
+3. **v6 词表 SSOT 同步 + 历史失败批补跑（`09@3dd34c3`、`861dbe4`、`4b35af3`）**：全库 52 场 56,964 句零误伤核验，`09` 主表新增 24 条校名错形、7 处单校区简称、7 项 `_待确认`（Gate3 拦下 `金狮→京师` 误改 `花广金狮`）；修掉 `refix_failed_job` 四处实测隐患（`raw_text=None`、累计 `changed_count`、词表纠错、逐字节保留旧摘要防震碎 insights 缓存）。全库 5 场 6 批失败纠错恢复 5/6（4/5 场转 `ok`，仅剩 12-01 batch 28）。
+
+**终态验收**：精准 `--session` 补抽 12-01/12-04 7 块后，全库 **52/52 场完整、229/229 块、204 校 / 7 专题 / 3954 断言 / 687 招生节点 / 93 待复核（吸收 6 个高频简称）、`verify-all` 0 问题**；AI 简报（`group/deepseek`、引用校验通过）与 Ask 问答真机全通。复盘：`docs/daily__pipeline_reviews/2026-12-15-retro.md`。
 
 ---
 
