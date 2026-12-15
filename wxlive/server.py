@@ -136,6 +136,16 @@ class InsightsOverrideReq(BaseModel):
     note: str = ""
 
 
+class InsightsBriefReq(BaseModel):
+    use_llm: bool = True
+
+
+class InsightsAskReq(BaseModel):
+    question: str
+    limit: int = 30
+    use_llm: bool = True
+
+
 _DASHBOARD_HTML = r"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -844,6 +854,7 @@ _DASHBOARD_HTML = r"""<!DOCTYPE html>
         <div id="ins-actions-idle" class="row" style="margin-top:4px;gap:6px;">
           <button class="primary sm" onclick="startInsightsBuild('incremental')">增量分析新场次</button>
           <button class="sm" onclick="startInsightsBuild('no_fetch')">秒级重算档案</button>
+          <button id="ins-brief-btn" class="sm" onclick="generateInsightsBrief()">生成/刷新复盘简报</button>
           <button class="sm" onclick="verifyInsights()">核验断言</button>
           <a id="ins-export-link" href="/api/insights/export" class="btn sm">导出 ZIP</a>
         </div>
@@ -872,6 +883,20 @@ _DASHBOARD_HTML = r"""<!DOCTYPE html>
       <div id="ins-run-switched" style="margin-bottom:8px;"></div>
       <div id="ins-run-error" style="margin-bottom:8px;"></div>
       <pre id="ins-run-logs" class="raw-viewer" style="max-height:140px;overflow-y:auto;background:var(--surface-1);padding:10px 12px;border-radius:8px;border:1px solid var(--border);"></pre>
+    </div>
+
+    <div class="card" id="ins-ask-card" style="padding:14px;">
+      <div class="card-header" style="margin-bottom:8px;">
+        <div>
+          <div class="card-title" style="font-size:14px;">向知识库提问</div>
+          <div class="card-sub">跨场检索已验证断言，结论附 [ID] 与原文引用证据</div>
+        </div>
+      </div>
+      <div class="row" style="gap:8px;">
+        <input id="ins-ask-input" type="text" placeholder="例如：华附学费和住宿条件怎么样？有哪些变化？" style="flex:1;" onkeydown="if(event.key==='Enter'){askInsights();}">
+        <button id="ins-ask-btn" class="primary sm" onclick="askInsights()">提问</button>
+      </div>
+      <div id="ins-ask-answer" style="margin-top:10px;"></div>
     </div>
 
     <div class="lib-split">
@@ -2207,7 +2232,7 @@ function handleInsightsMdLink(rawHref) {
   let target = clean;
   if (clean.startsWith('schools/')) { cat = 'schools'; target = clean.slice('schools/'.length); }
   else if (clean.startsWith('topics/')) { cat = 'topics'; target = clean.slice('topics/'.length); }
-  else if (['calendar.md', 'weekly_diff.md', 'INDEX.md', 'calendar', 'weekly_diff', 'INDEX'].includes(clean)) {
+  else if (['calendar.md', 'weekly_diff.md', 'INDEX.md', 'latest_brief.md', 'entity_review.md', 'calendar', 'weekly_diff', 'INDEX', 'latest_brief', 'entity_review'].includes(clean)) {
     cat = 'quick';
     target = clean;
   }
@@ -2248,6 +2273,67 @@ async function stopInsightsBuild() {
     toast('已发送停止信号');
     await refreshInsights();
   } catch (e) { toast(e.message, 'err'); }
+}
+
+async function generateInsightsBrief() {
+  const btn = document.getElementById('ins-brief-btn');
+  if (btn) { btn.disabled = true; btn.textContent = '生成中…'; }
+  try {
+    const r = await api('/api/insights/brief', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({use_llm: true}),
+    });
+    const modeTxt = r.mode === 'ai'
+      ? `AI 复盘简报已生成（${r.model || '模型'}）`
+      : `已生成确定性复盘简报（${r.reason || r.mode || '保底'}）`;
+    const invTxt = (r.invalid_ids || []).length ? `，含 ${r.invalid_ids.length} 个非法引用` : '';
+    toast(modeTxt + invTxt);
+    await refreshInsights();
+    await openInsightsDoc('quick', 'latest_brief');
+  } catch (e) { toast(e.message, 'err'); }
+  finally { if (btn) { btn.disabled = false; btn.textContent = '生成/刷新复盘简报'; } }
+}
+
+async function askInsights() {
+  const input = document.getElementById('ins-ask-input');
+  const box = document.getElementById('ins-ask-answer');
+  const btn = document.getElementById('ins-ask-btn');
+  const q = (input.value || '').trim();
+  if (!q) return toast('请输入问题', 'err');
+  if (btn) { btn.disabled = true; btn.textContent = '思考中…'; }
+  box.innerHTML = '<div style="color:var(--muted);font-size:12.5px;">正在检索知识库并综合回答…</div>';
+  try {
+    const r = await api('/api/insights/ask', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({question: q, limit: 30, use_llm: true}),
+    });
+    const cites = r.citations || [];
+    const head = [];
+    if (r.fallback) head.push('<span class="badge badge-switched">降级证据模式</span>');
+    if (r.matched_count) head.push(`<span class="chip">命中 ${r.matched_count} 条</span>`);
+    if (r.model) head.push(`<span class="chip mono">${esc(r.model)}</span>`);
+    if ((r.invalid_ids || []).length) head.push(`<span class="badge badge-conflict">非法引用 ${r.invalid_ids.length}</span>`);
+    const answerHtml = renderMarkdownSafe(r.answer || '（无回答）');
+    const citeHtml = cites.length ? `<details style="margin-top:8px;">
+      <summary style="cursor:pointer;font-size:12.5px;color:var(--text-2);">引用证据（${cites.length} 条）</summary>
+      <div style="margin-top:6px;display:flex;flex-direction:column;gap:6px;">
+        ${cites.map(c => `<div class="job-card" style="cursor:default;">
+          <div class="job-top"><span class="job-title" style="font-size:12.5px;">[${esc(c.id || '')}] ${esc(c.entity || '')}（${esc(c.attr || '')}）</span></div>
+          <div class="job-meta"><span>${esc(c.date || '')}</span><span>${esc(c.channel || '')}</span></div>
+          <div style="font-size:12.5px;margin-top:4px;">${esc(c.claim || '')}</div>
+          ${c.quote ? `<div style="font-size:12px;color:var(--muted);margin-top:4px;">原文：${esc(c.quote)}</div>` : ''}
+        </div>`).join('')}
+      </div>
+    </details>` : '';
+    box.innerHTML = `<div class="chips" style="margin-bottom:6px;">${head.join('')}</div>
+      <div class="reader-box" style="padding:10px 12px;">${answerHtml}</div>${citeHtml}`;
+  } catch (e) {
+    box.innerHTML = `<div class="notice err">${esc(e.message)}</div>`;
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = '提问'; }
+  }
 }
 
 async function verifyInsights() {
@@ -3075,6 +3161,23 @@ def create_app(
     @app.post("/api/insights/verify")
     def api_insights_verify():
         return insights_svc.verify_all()
+
+    @app.post("/api/insights/brief")
+    def api_insights_brief(req: InsightsBriefReq | None = None):
+        r = req or InsightsBriefReq()
+        try:
+            return insights_svc.generate_brief(use_llm=r.use_llm)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post("/api/insights/ask")
+    def api_insights_ask(req: InsightsAskReq):
+        try:
+            return insights_svc.ask(
+                req.question, limit=req.limit, use_llm=req.use_llm
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
 
     @app.get("/api/insights/overrides")
     def api_insights_list_overrides():

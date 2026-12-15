@@ -356,6 +356,76 @@ def _session_date(session: str) -> str:
     return f"{m.group(1)}-{m.group(2)}-{m.group(3)}" if m else session
 
 
+def _row_date(row: dict) -> str:
+    anchor = row.get("anchor") or {}
+    date = str(anchor.get("date") or "").strip()
+    if date:
+        return date
+    session = str(anchor.get("session") or "").strip()
+    return _session_date(session) if session else ""
+
+
+def _row_channel(row: dict) -> str:
+    anchor = row.get("anchor") or {}
+    channel = str(anchor.get("channel") or "").strip()
+    if channel:
+        return channel
+    session = str(anchor.get("session") or "").strip()
+    if session:
+        return str(schema.parse_session_meta(session).get("channel") or "")
+    return ""
+
+
+def _parse_date(value: str):
+    from datetime import date as _date
+
+    try:
+        return _date.fromisoformat(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _recent_rows(rows: list[dict], *, max_sessions: int = 3,
+                 window_days: int = 14, max_rows: int = 8) -> list[dict]:
+    """近期动态：最近 3 场或距最新场次 ≤14 天内的断言，按时间倒序取最多 8 条。"""
+    if not rows:
+        return []
+    sessions = sorted(
+        {str((r.get("anchor") or {}).get("session") or "") for r in rows} - {""},
+        reverse=True,
+    )
+    dates_by_session: dict[str, str] = {}
+    for r in rows:
+        sess = str((r.get("anchor") or {}).get("session") or "")
+        if not sess:
+            continue
+        d = _row_date(r)
+        if d and d > dates_by_session.get(sess, ""):
+            dates_by_session[sess] = d
+    parsed_dates = [p for p in (_parse_date(d) for d in dates_by_session.values()) if p]
+    latest = max(parsed_dates) if parsed_dates else None
+    eligible: set[str] = set()
+    for idx, sess in enumerate(sessions):
+        d = _parse_date(dates_by_session.get(sess, ""))
+        within = bool(latest and d and (latest - d).days <= window_days)
+        if idx < max_sessions or within:
+            eligible.add(sess)
+    picked = [
+        r for r in rows
+        if str((r.get("anchor") or {}).get("session") or "") in eligible
+    ]
+    picked.sort(
+        key=lambda r: (
+            _row_date(r),
+            str((r.get("anchor") or {}).get("session") or ""),
+            str(r.get("claim") or ""),
+            str(r.get("id") or ""),
+        ),
+        reverse=True,
+    )
+    return picked[:max_rows]
+
+
 def _match_override(row: dict, overrides: dict[str, dict] | None) -> dict | None:
     if not overrides:
         return None
@@ -471,6 +541,23 @@ def render(entity: Entity, rows: list[dict], stats: ProfileStats,
     extra_attrs = [a for a in schema.ALL_ATTRS if a in by_attr and a not in primary_attrs]
     unknown_attrs = sorted(a for a in by_attr if a not in primary_attrs and a not in schema.ALL_ATTRS)
 
+    # 近期动态：打开档案第一屏就能看到最新说法，不用翻上百条历史断言。
+    # 只有 1 场且断言很少时省略，避免与下面分类区完全重复。
+    if not (len(sessions) <= 1 and len(rows) <= 5):
+        recent = _recent_rows(rows)
+        if recent:
+            out.append("## 近期动态")
+            out.append("")
+            for r in recent:
+                date = _row_date(r) or "未知日期"
+                channel = _row_channel(r) or "未知频道"
+                attr = str(r.get("attr") or "未分类")
+                out.append(
+                    f"- {date}（{channel} · {attr}）：{r.get('claim', '').strip()} "
+                    f"[{r.get('id')}]"
+                )
+            out.append("")
+
     for attr in (*primary_attrs, *extra_attrs, *unknown_attrs):
         group = by_attr.get(attr)
         if not group:
@@ -484,11 +571,24 @@ def render(entity: Entity, rows: list[dict], stats: ProfileStats,
 
     out.append("## 说法变化时间线")
     out.append("")
-    for sess in sessions:
+    for sess in sorted(sessions, reverse=True):
         group = [r for r in rows if r.get("anchor", {}).get("session") == sess]
-        ids = "".join(f"[{r.get('id')}]" for r in group)
-        attrs = "、".join(sorted({r.get("attr", "") for r in group}))
-        out.append(f"- {_session_date(sess)}（{sess}）：{attrs} {ids}")
+        channel = next((_row_channel(r) for r in group if _row_channel(r)), "")
+        date = next((_row_date(r) for r in group if _row_date(r)), _session_date(sess))
+        out.append(f"- {date}（{channel or '未知频道'}｜{sess}）")
+        reps = sorted(
+            group,
+            key=lambda r: (
+                {"high": 0, "mid": 1, "low": 2}.get(r.get("confidence"), 3),
+                str(r.get("attr") or ""),
+                str(r.get("claim") or ""),
+                str(r.get("id") or ""),
+            ),
+        )[:3]
+        for r in reps:
+            out.append(f"  - {r.get('claim', '').strip()} [{r.get('id')}]")
+        if len(group) > len(reps):
+            out.append(f"  - ……等共 {len(group)} 条")
     out.append("")
 
     conflicts = find_conflicts(rows)

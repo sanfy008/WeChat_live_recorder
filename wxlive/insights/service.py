@@ -18,12 +18,15 @@ from pathlib import Path
 from typing import Any
 
 from . import blocks as blocks_mod
+from . import ask as ask_mod
+from . import brief as brief_mod
 from . import extract, profile, registry, schema, store, verify, views
 
 _VALID_MODES = ("incremental", "full", "no_fetch")
 _VALID_CATEGORIES = ("quick", "topics", "schools")
 _QUICK_DOCS: tuple[tuple[str, str], ...] = (
     ("INDEX", "总览导航"),
+    ("latest_brief", "最新复盘简报"),
     ("calendar", "招生动作与时间节点日历"),
     ("weekly_diff", "增量情报速览"),
     ("entity_review", "实体复核清单"),
@@ -151,6 +154,8 @@ def aggregate_and_render(
     *,
     extra_problems: dict[str, list[str]] | None = None,
     write_snapshot: bool = True,
+    brief_use_llm: bool = False,
+    brief_cfg: extract.LlmConfig | None = None,
 ) -> dict[str, Any]:
     """跨磁盘全量场次汇总渲染（服务与 CLI 共用）。
 
@@ -331,6 +336,19 @@ def aggregate_and_render(
             },
         )
 
+    brief_ctx = brief_mod.build_brief_context(diff, all_assigned_rows, prev_rows)
+    if brief_use_llm and brief_cfg is not None:
+        brief_result = brief_mod.generate_ai_brief(
+            brief_ctx, brief_cfg, prev_label=prev_label, cur_label=cur_label
+        )
+    else:
+        brief_result = brief_mod.deterministic_brief_result(
+            brief_ctx, prev_label=prev_label, cur_label=cur_label
+        )
+    brief_meta = brief_mod.write_brief(
+        data_dir, brief_result, prev_label=prev_label, cur_label=cur_label
+    )
+
     problems = sorted(p for plist in problems_by_session.values() for p in plist)
     recompute_incomplete = sorted(
         sess for sess, plist in problems_by_session.items()
@@ -402,6 +420,7 @@ def aggregate_and_render(
         "diff": diff,
         "report": report_payload,
         "index_path": index_path,
+        "brief": brief_meta,
     }
 
 
@@ -940,12 +959,24 @@ class InsightsService:
                     plist.append(marker)
 
             # 无论是否提前取消或部分失败，均跨磁盘全量场次汇总渲染，确保增量构建不会抹掉历史场次
-            self._aggregate_and_render(resolver, problems_by_session)
+            agg_result = self._aggregate_and_render(
+                resolver,
+                problems_by_session,
+                brief_use_llm=(mode in ("incremental", "full")),
+                brief_cfg=(llm_cfg if (llm_cfg.endpoint and llm_cfg.model) else None),
+            )
 
             cancelled = self._cancel_event.is_set()
+            brief_meta = (agg_result or {}).get("brief") or {}
             with self._lock:
                 self._state["current_session"] = ""
                 self._state["finished_at"] = _now_iso()
+                if brief_meta:
+                    self._append_log_locked(
+                        f"复盘简报已生成（mode={brief_meta.get('mode', '')}，"
+                        f"引用校验={'通过' if brief_meta.get('citation_ok') else '含非法引用'}，"
+                        f"新增 {brief_meta.get('added_rows', 0)} 条）"
+                    )
                 if cancelled:
                     self._state["status"] = "cancelled"
                     self._append_log_locked("任务已安全停止，已完成部分已汇总落盘")
@@ -973,13 +1004,53 @@ class InsightsService:
         self,
         resolver: registry.EntityResolver,
         extra_problems: dict[str, list[str]] | None = None,
-    ) -> None:
-        aggregate_and_render(
+        *,
+        brief_use_llm: bool = False,
+        brief_cfg: extract.LlmConfig | None = None,
+    ) -> dict[str, Any]:
+        return aggregate_and_render(
             self.data_dir,
             self.transcripts_dir,
             resolver,
             extra_problems=extra_problems,
+            brief_use_llm=brief_use_llm,
+            brief_cfg=brief_cfg,
         )
+
+    def _configured_llm_cfg(self) -> extract.LlmConfig | None:
+        raw_cfg = self._get_llm_raw_config()
+        endpoint = str(raw_cfg.get("endpoint") or "").strip()
+        model = str(raw_cfg.get("model") or "").strip()
+        if not endpoint or not model:
+            return None
+        fallbacks = [
+            str(m).strip()
+            for m in (raw_cfg.get("fallback_models") or [])
+            if str(m).strip()
+        ]
+        return extract.LlmConfig(
+            endpoint=endpoint,
+            api_key=str(raw_cfg.get("api_key") or "").strip(),
+            model=model,
+            effort=str(raw_cfg.get("effort") or "low").strip() or "low",
+            fallback_models=fallbacks,
+            auto_switch=bool(raw_cfg.get("auto_switch", True)),
+        )
+
+    def generate_brief(self, use_llm: bool = True) -> dict[str, Any]:
+        """按需生成/刷新复盘简报；LLM 失败自动降级确定性骨架，不抛异常。"""
+        cfg = self._configured_llm_cfg() if use_llm else None
+        meta = brief_mod.generate_and_save_brief(self.data_dir, cfg, use_llm=bool(use_llm))
+        return {"ok": True, **meta}
+
+    def ask(self, question: str, *, limit: int = 30, use_llm: bool = True) -> dict[str, Any]:
+        """跨场知识库问答。"""
+        q = str(question or "").strip()
+        if not q:
+            raise ValueError("问题不能为空")
+        cfg = self._configured_llm_cfg() if use_llm else None
+        res = ask_mod.ask_knowledge_base(q, self.data_dir, cfg, limit=limit)
+        return res.to_dict()
 
     def stop_build(self) -> dict[str, Any]:
         self._cancel_event.set()
@@ -1153,7 +1224,16 @@ class InsightsService:
         if not has_core:
             raise FileNotFoundError("知识库是空的，没有可导出的内容")
 
-        candidates = [*core_candidates, root_dir / "entity_review.md", root_dir / "overrides.json"]
+        candidates = [
+            *core_candidates,
+            root_dir / "entity_review.md",
+            root_dir / "overrides.json",
+            root_dir / "latest_brief.md",
+            root_dir / "brief_meta.json",
+        ]
+        briefs_dir = root_dir / "briefs"
+        if briefs_dir.is_dir() and not briefs_dir.is_symlink():
+            candidates.extend(sorted(briefs_dir.glob("*.md")))
 
         files: list[tuple[Path, str]] = []
         total_bytes = 0

@@ -71,6 +71,13 @@ MIN_BODY_CHARS = 5000
 
 _NUM_RE = re.compile(r"\d+(?:\.\d+)?")
 
+# 溯源时间戳字面量（2026-12-15）：摘要条目末尾保留原文起点时间戳，
+# 如 `[05:12]`、`[1:23:45]`、`[05:12-06:00]`、`⏱05:12-06:00`。
+# 它们不是「互相验证的数字」，提取摘要数字前必须先剥离，否则每分钟都被
+# 当成 unverified_numbers 误报。
+_TS_CORE = r"(?:\d{1,2}:)?\d{2}:\d{2}(?:\s*[-–—~]\s*(?:\d{1,2}:)?\d{2}:\d{2})?"
+_TIMESTAMP_LITERAL_RE = re.compile(rf"\[{_TS_CORE}\]|⏱\s*{_TS_CORE}")
+
 # ---- 中文数字换算（2026-12-15）----
 #
 # 复盘里 3 场 `unverified_numbers` 逐条核对全是假阳性：摘要 `2.5小时`
@@ -176,9 +183,13 @@ def _number_in_text(form: str, text: str) -> bool:
 
 
 def _digest_numbers(digest: str) -> dict[str, bool]:
-    """摘要里的数字 → 是否处于年份上下文（紧跟 年/届/级）。"""
+    """摘要里的数字 → 是否处于年份上下文（紧跟 年/届/级）。
+
+    提取前先剥离溯源时间戳字面量（`[05:12]` / `[H:MM:SS]` / `⏱05:12-06:00` 等），
+    避免合法时间锚点被当成 unverified_numbers 误报。
+    """
     out: dict[str, bool] = {}
-    text = digest or ""
+    text = _TIMESTAMP_LITERAL_RE.sub(" ", digest or "")
     for m in _NUM_RE.finditer(text):
         n = m.group(0)
         if len(n) < 2:

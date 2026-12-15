@@ -354,6 +354,7 @@ def render_index(
         "",
         "## 快捷视图",
         "",
+        "- [最新复盘简报](latest_brief.md)",
         f"- [招生动作与时间节点日历](calendar.md)（{calendar_count} 条）",
     ]
 

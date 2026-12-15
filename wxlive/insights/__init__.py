@@ -25,5 +25,7 @@ __all__ = [
     "extract",
     "profile",
     "views",
+    "brief",
+    "ask",
     "store",
 ]

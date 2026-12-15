@@ -92,6 +92,13 @@ def test_auto_model_switching_end_to_end(tmp_path: Path, monkeypatch: pytest.Mon
     called_models: list[str] = []
 
     def fake_complete(messages, **kw):
+        # 聚合后自动生成的复盘简报走独立调用（已有专门用例覆盖），不算进抽取切换序列
+        if "复盘简报" in str(messages[0].get("content") or ""):
+            return (
+                "# AI 复盘简报\n\n## 一句话总览\n测试简报 [HS-001]",
+                {"truncated": False, "usage": {}},
+                0,
+            )
         model = kw["model"]
         called_models.append(model)
         if model == "primary-model":

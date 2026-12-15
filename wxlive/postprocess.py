@@ -1024,7 +1024,9 @@ def build_digest(segments: list[dict], model: str = DEFAULT_MODEL,
         chunk_retries = 0
         for i, c in enumerate(chunks):
             p = (f"下面是直播的部分记录（第{i+1}/{len(chunks)}部分），请提炼要点，"
-                 f"保留具体学校名、分数、建议，不要泛泛而谈：\n\n{c}")
+                 f"保留具体学校名、分数、建议，不要泛泛而谈；"
+                 f"每条关键要点末尾保留对应原文起点时间戳（[MM:SS] 或 [H:MM:SS]），"
+                 f"时间戳必须来自输入段落，不要自己编：\n\n{c}")
             try:
                 part, pmeta, r_cnt = _complete_multi_with_retry(
                     [{"role": "user", "content": p}],
@@ -1066,6 +1068,9 @@ def build_digest(segments: list[dict], model: str = DEFAULT_MODEL,
         "## 可执行建议（家长该怎么做）\n"
         "## 需要存疑的点（说错或没讲清的地方）\n\n"
         "必须遵守：\n"
+        "- 「主要话题」每条尽量写清：核心判断 + 适用前提/条件（年级/学籍/成绩档）+ 依据或数字，不写空泛废话。\n"
+        "- 「主要话题」与「提到的学校与评价」的关键条目末尾必须保留对应原文起点时间戳，"
+        "格式统一为 [MM:SS]（超过 1 小时用 [H:MM:SS]）；时间戳必须取自输入段落，不要自己编。\n"
         "- 「提到的学校与评价」只列能确认的学校/机构，同一学校只列一条，尽量用规范校名。\n"
         "- 不要把「A vs B」对比句、顿号并列清单（A、B、C）、"
         "「仅在……提及，无明确评价」的琐碎项写成实体。\n"

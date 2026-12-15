@@ -32,7 +32,9 @@ from datetime import datetime
 from pathlib import Path
 
 from ..config import OUTPUT_DIR
+from . import ask as ask_mod
 from . import blocks as blocks_mod
+from . import brief as brief_mod
 from . import extract, profile, registry, schema, service as service_mod, store, verify
 
 
@@ -808,6 +810,66 @@ def cmd_override(args) -> int:
     return 0
 
 
+def cmd_brief(args) -> int:
+    """生成/刷新自动复盘简报（默认 AI 综合，失败自动降级确定性骨架）。"""
+    data_dir = _data_dir(args.data_dir)
+    use_llm = not bool(getattr(args, "no_llm", False))
+    cfg = None
+    if use_llm:
+        cfg = _load_llm(
+            data_dir,
+            endpoint=getattr(args, "endpoint", "") or "",
+            api_key=getattr(args, "api_key", "") or "",
+            model=getattr(args, "model", "") or "",
+            effort=getattr(args, "effort", "") or "",
+        )
+    meta = brief_mod.generate_and_save_brief(data_dir, cfg, use_llm=use_llm)
+    print(
+        f"[brief] 完成 | mode={meta.get('mode')} | model={meta.get('model') or '-'} | "
+        f"新增断言 {meta.get('added_rows', 0)} 条 | "
+        f"引用校验={'通过' if meta.get('citation_ok') else '含非法引用'}"
+    )
+    if meta.get("invalid_ids"):
+        print(f"          非法引用 ID：{meta['invalid_ids']}")
+    if meta.get("reason"):
+        print(f"          说明：{meta['reason']}")
+    print(f"          输出 -> {store.root(data_dir) / 'latest_brief.md'}")
+    return 0
+
+
+def cmd_ask(args) -> int:
+    """跨场知识库问答。"""
+    data_dir = _data_dir(args.data_dir)
+    question = str(getattr(args, "question", "") or "").strip()
+    if not question:
+        raise SystemExit("问题不能为空")
+    use_llm = not bool(getattr(args, "no_llm", False))
+    cfg = None
+    if use_llm:
+        cfg = _load_llm(
+            data_dir,
+            endpoint=getattr(args, "endpoint", "") or "",
+            api_key=getattr(args, "api_key", "") or "",
+            model=getattr(args, "model", "") or "",
+            effort=getattr(args, "effort", "") or "",
+        )
+    res = ask_mod.ask_knowledge_base(
+        question, data_dir, cfg, limit=int(getattr(args, "limit", 30) or 30)
+    )
+    print(res.answer)
+    if res.invalid_ids:
+        print(f"\n⚠ 引用校验警示：以下 [ID] 不存在于检索证据中：{res.invalid_ids}")
+    if res.citations:
+        print("\n引用证据：")
+        for c in res.citations:
+            quote = f" ｜原文：{c['quote']}" if c.get("quote") else ""
+            print(
+                f"- [{c['id']}] {c['date']} {c['channel']} {c['entity']}"
+                f"（{c['attr']}）：{c['claim']}{quote}"
+            )
+    return 0
+
+
 def cmd_status(args) -> int:
     data_dir = _data_dir(args.data_dir)
     base = store.root(data_dir)
@@ -911,6 +973,20 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("status", help="看各实体与全量双轴构建状态")
     s.add_argument("--data-dir", default=None)
     s.set_defaults(func=cmd_status)
+
+    br = sub.add_parser("brief", help="生成/刷新自动复盘简报（latest_brief.md）")
+    common(br)
+    _add_llm_args(br)
+    br.add_argument("--no-llm", action="store_true", help="只生成确定性骨架，不调用 LLM")
+    br.set_defaults(func=cmd_brief)
+
+    aq = sub.add_parser("ask", help="向跨场知识库提问（带 [ID] 引用作答）")
+    common(aq)
+    _add_llm_args(aq)
+    aq.add_argument("question", help="要提问的问题")
+    aq.add_argument("--limit", type=int, default=30, help="最多召回断言数（默认 30）")
+    aq.add_argument("--no-llm", action="store_true", help="不调用 LLM，直接返回检索证据清单")
+    aq.set_defaults(func=cmd_ask)
     return ap
 
 
