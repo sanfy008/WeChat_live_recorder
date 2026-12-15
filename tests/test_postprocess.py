@@ -386,3 +386,83 @@ def test_refix_failed_batches_noop_when_none_failed():
     lines = ["一", "二", "三"]
     assert postprocess.refix_failed_batches(lines, []) == lines
 
+
+def test_refix_failed_job_preserves_raw_text_and_total_changed(tmp_path, monkeypatch):
+    """调用点回归：raw_text=None 时必须留底原文，changed_count 必须保持累计值。"""
+    import json
+    from wxlive import lexicon, nas_runner, postprocess
+
+    # 保护全局词表，避免按不同测试顺序执行时污染 test_lexicon.py 的内置表断言
+    monkeypatch.setattr(lexicon, "SCHOOLS", list(lexicon.SCHOOLS))
+    monkeypatch.setattr(lexicon, "TERMS", list(lexicon.TERMS))
+    monkeypatch.setattr(lexicon, "CODES", dict(lexicon.CODES))
+    monkeypatch.setattr(lexicon, "CORRECTIONS", dict(lexicon.CORRECTIONS))
+
+    runner = nas_runner.NasJobRunner(data_dir=tmp_path)
+    runner._settings.enable_llm = True
+    runner._settings.llm_endpoint = "http://fake/v1/chat/completions"
+    runner._settings.llm_model = "fake-model"
+    runner._settings.use_lexicon = True
+
+    tdir = tmp_path / "transcripts" / "20261215_test"
+    tdir.mkdir(parents=True)
+    jp = tdir / "test.json"
+    mp = tdir / "test.md"
+    # 批 1（0..39）已有 1 处旧纠错；批 2（40..41）是失败批且 raw_text 显式为 None
+    segments = [
+        {"start": 0.0, "end": 1.0, "text": "旧改后", "raw_text": "旧原文", "ts_source": "exact"}
+    ] + [
+        {"start": float(i), "end": float(i + 1), "text": f"正常{i}", "raw_text": None, "ts_source": "exact"}
+        for i in range(1, 40)
+    ] + [
+        {"start": 40.0, "end": 41.0, "text": "百审很好", "raw_text": None, "ts_source": "exact"},
+        {"start": 41.0, "end": 42.0, "text": "保持不变", "raw_text": None, "ts_source": "exact"},
+    ]
+    doc = {
+        "session_id": "20261215_test",
+        "duration_seconds": 42.0,
+        "audio_file": "a.wav",
+        "segments": segments,
+        "full_text": "".join(s["text"] for s in segments),
+        "meta": {
+            "text": {"fix": {"batches": 2, "failed_batches": [2], "changed": 1}},
+            "quality": {"ok": False, "fix_failed_batches": 1},
+        },
+    }
+    jp.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+    mp.write_text("# AI 整理要点\n\n## 一句话概括\n保留摘要。\n\n---\n\n# 微信直播逐字稿\n\n旧正文", encoding="utf-8")
+
+    job_id = "20261215_test_job"
+    runner._jobs[job_id] = {
+        "id": job_id,
+        "title": "测试场",
+        "status": "completed",
+        "json_path": str(jp),
+        "md_path": str(mp),
+        "changed_count": 1,
+        "llm_status": "partial: 纠错 1/2 批失败",
+        "logs": [],
+    }
+
+    def fake_refix(lines, failed, **kw):
+        out = list(lines)
+        out[40] = "百审很好"  # 模拟 LLM 未改但 lexicon.correct_text 应把百审->白省
+        kw["out_stats"].update({"refixed_batches": [2], "failed_batches": []})
+        return out
+
+    monkeypatch.setattr(postprocess, "refix_failed_batches", fake_refix)
+    res = runner.refix_failed_job(job_id)
+
+    saved = json.loads(jp.read_text(encoding="utf-8"))
+    assert saved["segments"][40]["text"] == "白省很好"
+    assert saved["segments"][40]["raw_text"] == "百审很好", "raw_text=None 必须被原文覆盖留底"
+    assert saved["meta"]["text"]["fix"]["failed_batches"] == []
+    assert saved["meta"]["text"]["fix"]["changed"] == 2
+    assert saved["meta"]["text"]["fix"]["refix"]["changed"] == 1
+    assert saved["meta"]["quality"]["ok"] is True
+    assert res["changed_count"] == 2, "应保持累计纠错数，而非被单批变化覆盖为 1"
+    assert res["llm_status"] == "ok"
+    assert "保留摘要。" in mp.read_text(encoding="utf-8")
+    assert "白省很好" in mp.read_text(encoding="utf-8")
+
+

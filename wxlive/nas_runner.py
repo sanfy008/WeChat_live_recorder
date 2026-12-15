@@ -2302,16 +2302,31 @@ class NasJobRunner:
         fixed = postprocess.refix_failed_batches(
             lines, failed, model=model, endpoint=endpoint, api_key=api_key,
             vocabulary=vocab, reasoning_effort=effort, out_stats=stats)
+        if use_lexicon:
+            batch_size = 40
+            selected_indices: set[int] = set()
+            for b in stats.get("refixed_batches") or []:
+                s_idx = (int(b) - 1) * batch_size
+                selected_indices.update(range(s_idx, min(s_idx + batch_size, len(fixed))))
+            for idx in selected_indices:
+                fixed[idx] = lexicon.correct_text(fixed[idx])
         changed = sum(1 for a, b in zip(lines, fixed) if a and b and a != b)
         for seg, new in zip(segments, fixed):
             if new and new != seg.get("text"):
-                seg.setdefault("raw_text", seg.get("text"))
+                # 真实产物未改句常显式存 raw_text=None，setdefault 不会覆写 None。
+                if not seg.get("raw_text"):
+                    seg["raw_text"] = seg.get("text")
                 seg["text"] = new
 
+        total_changed = sum(
+            1 for s in segments
+            if s.get("raw_text") and s.get("raw_text") != s.get("text")
+        )
         doc["segments"] = segments
         doc["full_text"] = "".join(str(s.get("text") or "") for s in segments)
         new_fix = dict(fix_meta)
         new_fix["failed_batches"] = stats.get("failed_batches", [])
+        new_fix["changed"] = total_changed
         new_fix["refix"] = {
             "refixed_batches": stats.get("refixed_batches", []),
             "failed_batches": stats.get("failed_batches", []),
@@ -2352,7 +2367,7 @@ class NasJobRunner:
             + (f"，仍有 {len(remaining)} 批失败" if remaining else "，失败批已全部恢复"))
         return self._update_job(
             job_id, status="completed", progress_pct=100.0,
-            changed_count=changed,
+            changed_count=total_changed,
             llm_status=("partial: 仍有纠错批失败" if remaining else "ok"),
         ) or job
 
