@@ -2255,6 +2255,107 @@ class NasJobRunner:
             llm_status=llm_status,
         ) or job
 
+    def refix_failed_job(self, job_id: str) -> dict[str, Any]:
+        """只补跑失败纠错批（2026-12-15）。
+
+        「重跑 AI 整理」会重算纠错 + 摘要（13–24 分钟）；但 12-09 晚等场次
+        只是 1 批纠错失败、摘要本身没问题。这里只读 `meta.text.fix.failed_batches`，
+        重跑对应批次的句子，摘要与其余正文原样保留。
+        """
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if not job:
+                raise KeyError(f"任务不存在: {job_id}")
+            json_p = Path(job.get("json_path") or "")
+            if not json_p.exists():
+                raise FileNotFoundError("找不到逐字稿 JSON，无法补跑纠错")
+            if not self._settings.enable_llm or not self._settings.llm_endpoint.strip():
+                raise ValueError("请先在设置中启用 LLM 并填写 Endpoint")
+            endpoint = self._settings.llm_endpoint.strip()
+            api_key = self._settings.llm_api_key.strip()
+            model = self._settings.llm_model.strip() or DEFAULT_TEXT_MODEL
+            effort = self._settings.llm_reasoning_effort
+            use_lexicon = self._settings.use_lexicon
+
+        doc = json.loads(json_p.read_text(encoding="utf-8"))
+        segments = doc.get("segments") or []
+        if not segments:
+            raise ValueError("逐字稿为空，无法补跑纠错")
+        text_meta = ((doc.get("meta") or {}).get("text") or {})
+        fix_meta = text_meta.get("fix") or {}
+        failed = fix_meta.get("failed_batches") or []
+        if not failed:
+            raise ValueError("没有失败的纠错批次")
+
+        vocab = ""
+        if use_lexicon:
+            try:
+                lexicon.apply_loaded(lexicon.load(None))
+                vocab = lexicon.build_vocabulary(60, 40)
+            except Exception:
+                vocab = ""
+
+        lines = [str(s.get("text") or "") for s in segments]
+        self._append_log(job_id, f"补跑失败纠错批：{failed}")
+        stats: dict[str, Any] = {}
+        started = time.time()
+        fixed = postprocess.refix_failed_batches(
+            lines, failed, model=model, endpoint=endpoint, api_key=api_key,
+            vocabulary=vocab, reasoning_effort=effort, out_stats=stats)
+        changed = sum(1 for a, b in zip(lines, fixed) if a and b and a != b)
+        for seg, new in zip(segments, fixed):
+            if new and new != seg.get("text"):
+                seg.setdefault("raw_text", seg.get("text"))
+                seg["text"] = new
+
+        doc["segments"] = segments
+        doc["full_text"] = "".join(str(s.get("text") or "") for s in segments)
+        new_fix = dict(fix_meta)
+        new_fix["failed_batches"] = stats.get("failed_batches", [])
+        new_fix["refix"] = {
+            "refixed_batches": stats.get("refixed_batches", []),
+            "failed_batches": stats.get("failed_batches", []),
+            "changed": changed,
+            "elapsed_seconds": round(time.time() - started, 1),
+        }
+        text_meta["fix"] = new_fix
+        doc.setdefault("meta", {})["text"] = text_meta
+        q = artifacts.check_segments(segments, fix_stats=new_fix)
+        doc["meta"]["quality"] = q.to_meta()
+        _atomic_write_json(json_p, doc)
+
+        md_p = Path(job.get("md_path") or "")
+        if md_p.exists():
+            from . import mdview as _mdview
+            from . import render
+            from .session import _ts
+
+            old_md = md_p.read_text(encoding="utf-8")
+            _, digest = _mdview.split_md(old_md)
+            body = render.render_paragraphs(segments)
+            dur_s = _ts(float(doc.get("duration_seconds") or 0))
+            header = (
+                f"# 微信直播逐字稿（{job.get('title') or json_p.stem}）\n\n"
+                f"- 会话 ID：`{doc.get('session_id', json_p.stem)}`\n"
+                f"- 时长：{dur_s}\n"
+                f"- 句数：{len(segments)}\n"
+                f"- 段落：{len(render.group_segments(segments))}\n"
+                f"- 音频文件：`{doc.get('audio_file', '')}`\n"
+            )
+            md_p.write_text(
+                _mdview.compose_md(body, digest, header=header), encoding="utf-8")
+
+        remaining = stats.get("failed_batches") or []
+        self._append_log(
+            job_id,
+            f"补跑完成：变化 {changed} 处"
+            + (f"，仍有 {len(remaining)} 批失败" if remaining else "，失败批已全部恢复"))
+        return self._update_job(
+            job_id, status="completed", progress_pct=100.0,
+            changed_count=changed,
+            llm_status=("partial: 仍有纠错批失败" if remaining else "ok"),
+        ) or job
+
     # ---------------- 任务重命名与 AI 自动识别标题 ----------------
 
     def rename_job(
@@ -2373,14 +2474,27 @@ class NasJobRunner:
         if not titling.needs_retitle(cur_title, locked=locked):
             return ""
 
+        title_stats: dict = {}
         parts = postprocess.suggest_title_parts(
             source,
             model=model,
             endpoint=endpoint,
             api_key=api_key,
             reasoning_effort=effort,
+            out_stats=title_stats,
         )
         if not parts:
+            # 12-15 老胡场标题缺日期、日志里却没有任何 AI 命名记录：
+            # `except: return {}` 把失败吞成了「不需要命名」。现在至少留一条
+            # 带异常类型与耗时的日志。
+            reason = title_stats.get("error") or "未返回有效结果"
+            message = title_stats.get("message") or ""
+            elapsed = title_stats.get("elapsed_seconds")
+            elapsed_txt = f"{elapsed}s" if elapsed is not None else "未知"
+            self._append_log(
+                job_id,
+                f"AI 自动命名未生效：{reason}"
+                f"{f'（{message}）' if message else ''}，耗时 {elapsed_txt}")
             return ""
 
         # 频道：优先用模型识别出的；识别不出时，若原标题是人工起的名字，
@@ -2552,14 +2666,24 @@ class NasJobRunner:
         if not source:
             raise ValueError("任务暂无可用的逐字稿或 AI 要点，无法自动识别名称")
 
+        title_stats: dict = {}
         parts = postprocess.suggest_title_parts(
             source,
             model=model,
             endpoint=endpoint,
             api_key=api_key,
             reasoning_effort=effort,
+            out_stats=title_stats,
         )
         if not parts:
+            reason = title_stats.get("error") or "未返回有效结果"
+            message = title_stats.get("message") or ""
+            elapsed = title_stats.get("elapsed_seconds")
+            elapsed_txt = f"{elapsed}s" if elapsed is not None else "未知"
+            self._append_log(
+                job_id,
+                f"AI 识别命名失败：{reason}"
+                f"{f'（{message}）' if message else ''}，耗时 {elapsed_txt}")
             raise RuntimeError("AI 未能提炼出有效标题，请检查 LLM 接口连通性或手动重命名")
 
         # 手动触发也走同一套格式：日期 + 频道 + 主题。

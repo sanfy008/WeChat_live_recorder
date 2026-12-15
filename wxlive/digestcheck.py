@@ -71,6 +71,30 @@ MIN_BODY_CHARS = 5000
 
 _NUM_RE = re.compile(r"\d+(?:\.\d+)?")
 
+# ---- 中文数字换算（2026-12-15）----
+#
+# 复盘里 3 场 `unverified_numbers` 逐条核对全是假阳性：摘要 `2.5小时`
+# 原文是「两个半」、`200` 原文是「两百」、`1.5万` 原文是「一万五」。
+# 只做字面子串比较永远对不上。这里把中文数字也折算成数值，和摘要里的
+# 阿拉伯数字按**数值**比对；年份的双向映射仍由 `_number_candidates` 负责。
+_CN_DIGITS = {
+    "零": 0, "〇": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4,
+    "五": 5, "六": 6, "七": 7, "八": 8, "九": 9,
+}
+_CN_UNITS = {"十": 10, "百": 100, "千": 1000, "万": 10000, "亿": 100000000}
+_CN_RUN_RE = re.compile(r"[零〇一二三四五六七八九十百千万亿两]+(?:点[零〇一二三四五六七八九]+)?")
+# 「两个半」「三点半」→ +0.5；先于整数解析，避免只读到「两」。
+_CN_HALF_RE = re.compile(
+    r"([零〇一二三四五六七八九十百千万亿两]+|\d+(?:\.\d+)?)\s*"
+    r"(?:个|岁|年|小时|钟头|点)?\s*半")
+_UNIT_MULT = {"千": 1000, "万": 10000, "亿": 100000000}
+
+# 模型自己列式推导的数字（`280元乘50节为14000元`、`7折约9800元`）。
+# 这类数字本来就不在原文里，不该淹没真正的「凭空造数」。
+_FORMULA_MUL_RE = re.compile(r"\d[^\n]{0,12}?(?:乘|乘以|×|\*|x|X)[^\n]{0,12}?\d")
+_FORMULA_DISCOUNT_RE = re.compile(r"\d+(?:\.\d+)?\s*折")
+_FORMULA_EQ_RE = re.compile(r"\d[^\n]{0,40}?(?:=|＝|等于|相当于)[^\n]{0,40}?\d")
+
 # 年份后缀：逐字稿里的 `27年` / `27届` / `27级` 都指 2027。
 _YEAR_SUFFIXES = ("年", "届", "级")
 _YEAR4_RE = re.compile(r"^20\d{2}$")
@@ -164,6 +188,118 @@ def _digest_numbers(digest: str) -> dict[str, bool]:
     return out
 
 
+def _cn_number_value(text: str) -> float | None:
+    """把一段中文数字折算成数值（纯函数，便于单测）。
+
+    支持常见口语写法：
+      两百 -> 200，十二 -> 12，一万五 -> 15000（口语里的一万五千），
+      两千零五 -> 2005，一点五 -> 1.5，两个半 -> 2.5（半由调用方处理）。
+    无法解析返回 None，调用方按「不参与比对」处理。
+    """
+    s = (text or "").strip()
+    if not s:
+        return None
+    if "点" in s:
+        whole, frac = s.split("点", 1)
+        base = _cn_number_value(whole) if whole else 0
+        if base is None:
+            return None
+        digits = "".join(str(_CN_DIGITS[ch]) for ch in frac if ch in _CN_DIGITS)
+        if not digits:
+            return float(base)
+        return float(f"{int(base)}.{digits}")
+    total = 0
+    section = 0
+    number = 0
+    last_unit = 0
+    zero_seen = False
+    for ch in s:
+        if ch in _CN_DIGITS:
+            number = _CN_DIGITS[ch]
+            zero_seen = zero_seen or number == 0
+        elif ch in _CN_UNITS:
+            unit = _CN_UNITS[ch]
+            if unit >= 10000:
+                section += number
+                total += section * unit
+                section = 0
+            else:
+                if number == 0:
+                    number = 1       # 「十二」开头的十 = 10
+                section += number * unit
+            number = 0
+            last_unit = unit
+        else:
+            return None
+    if not zero_seen and number and last_unit >= 10:
+        # 「一万五」「两百五」：尾数按上一单位的 1/10 计。
+        total += section + number * (last_unit // 10)
+    else:
+        total += section + number
+    return float(total)
+
+
+def _value_with_unit(num_text: str, tail: str) -> float | None:
+    """阿拉伯数字 + 紧跟的「万/千/亿」→ 数值。"""
+    try:
+        value = float(num_text)
+    except (TypeError, ValueError):
+        return None
+    return value * _UNIT_MULT.get(tail, 1)
+
+
+def _body_number_values(body: str) -> set[float]:
+    """逐字稿里所有可参与比对的数值（阿拉伯 + 中文，含万/千/亿与「半」）。"""
+    text = body or ""
+    values: set[float] = set()
+    for m in _NUM_RE.finditer(text):
+        value = _value_with_unit(m.group(0), text[m.end():m.end() + 1])
+        if value is not None:
+            values.add(round(value, 6))
+    for m in _CN_HALF_RE.finditer(text):
+        if m.group(0).startswith("一半"):
+            values.add(0.5)          # 「一半」是 0.5，不是 1.5
+            continue
+        base = _cn_number_value(m.group(1))
+        if base is not None:
+            values.add(round(base + 0.5, 6))
+    for m in _CN_RUN_RE.finditer(text):
+        value = _cn_number_value(m.group(0))
+        if value is not None:
+            values.add(round(value, 6))
+    return values
+
+
+def _digest_number_values(n: str, digest: str) -> set[float]:
+    """摘要里同一个数字字面量的所有换算值（`1.5万` 同时给 1.5 与 15000）。"""
+    values: set[float] = set()
+    try:
+        values.add(round(float(n), 6))
+    except (TypeError, ValueError):
+        pass
+    text = digest or ""
+    for m in re.finditer(re.escape(n), text):
+        value = _value_with_unit(n, text[m.end():m.end() + 1])
+        if value is not None:
+            values.add(round(value, 6))
+    return values
+
+
+def _formula_literals(digest: str) -> set[str]:
+    """找出写在「列式推导」行里的数字字面量。
+
+    判据要求出现明确的算式结构（乘号/折/等号），不把普通叙述里的
+    「约 712 分」误当成模型推算 —— 那样只会制造新的假阴性。
+    """
+    out: set[str] = set()
+    for line in (digest or "").splitlines():
+        if (_FORMULA_MUL_RE.search(line)
+                or _FORMULA_DISCOUNT_RE.search(line)
+                or _FORMULA_EQ_RE.search(line)):
+            out.update(_NUM_RE.findall(line))
+    return out
+
+
 def _body_paragraphs(body: str) -> list[str]:
     """切出逐字稿正文段落，剥掉标题、元信息与段首时间戳。"""
     out: list[str] = []
@@ -225,6 +361,9 @@ class DigestReport:
     ratio: float = 0.0
     ratio_suspicious: str = ""          # "high" / "low" / ""
     unverified_numbers: list[str] = field(default_factory=list)
+    # 模型自己列式推导出来的数字（`280×50=14000`、`7折约9800`）。
+    # 它们本来就不在逐字稿里，单列以免淹没「凭空造数」这类真问题。
+    derived_numbers: list[str] = field(default_factory=list)
     # 跨段拼接数字：逐字稿里不存在，只有把相邻两段的首尾数字粘起来才
     # 能得到（真实案例 `700。` + `12分` → `700.12`）。这比普通
     # unverified 更硬：普通未验证数字可能是模型算出来的派生值，而拼接
@@ -252,8 +391,10 @@ class DigestReport:
             return "AI 要点：未生成"
         if (self.ok and not self.thin_sections and not self.unverified_numbers
                 and not self.stitched_numbers):
+            extra = (f"，另有 {len(self.derived_numbers)} 个模型推算数字已单列"
+                     if self.derived_numbers else "")
             return (f"AI 要点自检通过（{self.digest_chars} 字，"
-                    f"占逐字稿 {self.ratio:.0%}）")
+                    f"占逐字稿 {self.ratio:.0%}）{extra}")
         parts = []
         if self.placeholder_digest:
             parts.append("要点是失败占位符")
@@ -281,6 +422,7 @@ class DigestReport:
             "missing_sections": len(self.missing_sections),
             "thin_sections": len(self.thin_sections),
             "unverified_numbers": len(self.unverified_numbers),
+            "derived_numbers": len(self.derived_numbers),
             "stitched_numbers": len(self.stitched_numbers),
             **({"ratio_suspicious": self.ratio_suspicious} if self.ratio_suspicious else {}),
             **({"placeholder_digest": True} if self.placeholder_digest else {}),
@@ -371,13 +513,28 @@ def check_digest(md_text: str, *, max_numbers: int = 8,
     # 上一段结尾和下一段开头的数字粘起来造的（真实案例 700。+12分 →
     # 700.12）。这类进 ok 汇总，不能只当提示。
     numbers = _digest_numbers(digest)
+    body_values = _body_number_values(body)
     missing: list[str] = []
     for n, year_context in sorted(numbers.items()):
         forms = _number_candidates(n, year_context=year_context)
-        if not any(_number_in_text(form, body) for form in forms):
-            missing.append(n)
-    rep.unverified_numbers = missing[:max_numbers]
+        if any(_number_in_text(form, body) for form in forms):
+            continue
+        # 中文数字 / 万单位按「数值」再比一次：`2.5` vs 两个半、
+        # `200` vs 两百、`1.5万` vs 一万五。
+        if body_values & _digest_number_values(n, digest):
+            continue
+        missing.append(n)
+
+    # 先判跨段拼接（物理上不存在于原文的数字），然后再把「列式推导」
+    # 从普通未验证数字里分出去。顺序不能反：拼接数字即使出现在算式行，
+    # 也必须保留其硬失败属性。
     rep.stitched_numbers = _stitched_numbers(body, missing)[:max_numbers]
+    stitched = set(rep.stitched_numbers)
+    formula_numbers = _formula_literals(digest)
+    derived = [n for n in missing if n in formula_numbers and n not in stitched]
+    derived_set = set(derived)
+    rep.derived_numbers = derived[:max_numbers]
+    rep.unverified_numbers = [n for n in missing if n not in derived_set][:max_numbers]
 
     # ---- LLM 侧截断信号（见函数注释的三态说明）----
     if digest_stats:

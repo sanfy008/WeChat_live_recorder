@@ -390,7 +390,85 @@ def test_stitched_meta_is_flat_and_counted():
     assert all(isinstance(v, (bool, int, float)) for v in meta.values())
 
 
-# ---------------- 真实调用路径（MEMORY §1.20）----------------
+# ---------------- 中文数字与列式推导（2026-12-15 复盘）----------------
+#
+# 近 7 天 unverified_numbers 命中 3 场，逐条核对全是假阳性：
+#   `两个半` → 摘要 `2.5小时`；`两百` → `200`；`一万五` → `1.5万`；
+#   模型自己列式 `280元×50节=14000`、`7折约9800` 也被当成未验证数字。
+
+
+def test_cn_number_value_core_cases():
+    assert digestcheck._cn_number_value("两百") == 200
+    assert digestcheck._cn_number_value("十二") == 12
+    assert digestcheck._cn_number_value("一万五") == 15000
+    assert digestcheck._cn_number_value("两千零五") == 2005
+    assert digestcheck._cn_number_value("一点五") == 1.5
+    assert digestcheck._cn_number_value("一百二十三") == 123
+    assert digestcheck._cn_number_value("abc") is None
+
+
+def test_two_and_half_matches_chinese_transcript():
+    body = "# 微信直播逐字稿\n\n**[00:00-00:30]** 这场直播讲了两个半小时。\n"
+    digest = _complete_digest("- **时长**：本场约 2.5 小时。")
+    rep = digestcheck.check_digest(_md_with_body(digest, body))
+    assert "2.5" not in rep.unverified_numbers
+
+
+def test_arabic_matches_chinese_hundred_and_wan():
+    body = ("# 微信直播逐字稿\n\n"
+            "**[00:00-00:30]** 今年报名两百人，学费一万五。\n")
+    digest = _complete_digest(
+        "- **规模**：报名 200 人，学费 1.5万。\n")
+    rep = digestcheck.check_digest(_md_with_body(digest, body))
+    assert "200" not in rep.unverified_numbers
+    assert "1.5" not in rep.unverified_numbers
+
+
+def test_chinese_normalization_still_reports_wrong_number():
+    """判别力：换算是为了消噪，不是什么都放过。"""
+    body = "# 微信直播逐字稿\n\n**[00:00-00:30]** 今年报名两百人。\n"
+    digest = _complete_digest("- **规模**：报名 300 人。\n")
+    rep = digestcheck.check_digest(_md_with_body(digest, body))
+    assert "300" in rep.unverified_numbers
+
+
+def test_formula_derived_numbers_are_classified_separately():
+    body = "# 微信直播逐字稿\n\n**[00:00-00:30]** 一节课 280 元，共 50 节。\n"
+    digest = _complete_digest(
+        "- **费用**：一节课 280 元，共 50 节，280元乘50节为14000元。\n"
+        "- **折扣**：按 7折约9800元 计算。\n")
+    rep = digestcheck.check_digest(_md_with_body(digest, body))
+    assert "14000" not in rep.unverified_numbers
+    assert "9800" not in rep.unverified_numbers
+    assert "14000" in rep.derived_numbers
+    assert "9800" in rep.derived_numbers
+    assert rep.ok is True
+
+
+def test_formula_detection_does_not_hide_prose_number():
+    """普通叙述里的「约 712 分」不是列式，仍必须报未验证。"""
+    body = "# 微信直播逐字稿\n\n**[00:00-00:30]** 录取线 600 分。\n"
+    digest = _complete_digest("- **分数**：录取线约 712 分。\n")
+    rep = digestcheck.check_digest(_md_with_body(digest, body))
+    assert "712" in rep.unverified_numbers
+    assert rep.derived_numbers == []
+
+
+def test_formula_does_not_weaken_stitched_detection():
+    """列式过滤不能吞掉 700.12 跨段拼接（既有硬失败语义）。"""
+    digest = _complete_digest(
+        "- **报考**：700.12乘2约1400，一梯度上700.12分以上。")
+    rep = digestcheck.check_digest(_md_with_body(digest, _stitch_body()))
+    assert "700.12" in rep.stitched_numbers
+    assert rep.ok is False
+
+
+def test_derived_numbers_in_meta():
+    body = "# 微信直播逐字稿\n\n**[00:00-00:30]** 一节课 280 元，共 50 节。\n"
+    digest = _complete_digest("- **费用**：280元乘50节=14000元。\n")
+    rep = digestcheck.check_digest(_md_with_body(digest, body))
+    assert rep.to_meta()["derived_numbers"] == len(rep.derived_numbers)
+
 #
 # 纯函数全绿不代表调用点正确：`to_meta()` 漏字段、`_attach_digest_quality`
 # 写错属性，pytest 都只会吐一条 warning。这里必须走一遍 NAS 真实调用点。

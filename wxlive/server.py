@@ -2904,6 +2904,18 @@ def create_app(
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))
 
+    @app.post("/api/jobs/{job_id}/refix")
+    def api_refix_failed(job_id: str):
+        """只补跑失败的纠错批，不重算摘要（2026-12-15）。"""
+        try:
+            return job_runner.refix_failed_job(job_id)
+        except KeyError as e:
+            raise HTTPException(status_code=404, detail=str(e))
+        except FileNotFoundError as e:
+            raise HTTPException(status_code=404, detail=str(e))
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+
     @app.patch("/api/jobs/{job_id}")
     def api_rename_job(job_id: str, req: RenameJobReq):
         try:
