@@ -263,6 +263,7 @@ def aggregate_and_render(
         all_assigned_rows.extend(assigned)
 
     render_overrides = _load_render_overrides(data_dir, all_assigned_rows)
+    profile.normalize_evidence_levels(all_assigned_rows, overrides=render_overrides or None)
     school_summaries: list[dict] = []
     topic_summaries: list[dict] = []
     rendered_files: dict[str, set[str]] = {"schools": set(), "topics": set()}

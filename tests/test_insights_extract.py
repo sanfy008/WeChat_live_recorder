@@ -43,6 +43,8 @@ def test_prompt_states_exclusions_and_verbatim_rules():
     assert "逐字复制" in p
     assert "不许换算" in p
     assert "分别成条" in p
+    assert "校方宣讲口播" in p
+    assert "官方口径" in p
 
 
 def test_extract_session_propagates_truncation(monkeypatch):
@@ -124,6 +126,8 @@ def test_build_full_prompt_covers_dual_axis_and_rules():
     assert "密考与点招、摇号与对口政策" in p
     assert "sub_topic" in p and "section" in p
     assert "443000" in p and "逐字复制" in p
+    assert "校方宣讲口播" in p
+    assert "官方口径" in p
     for attr in schema.SCHOOL_ATTRS:
         assert attr in p
     for attr in schema.TOPIC_ATTRS:

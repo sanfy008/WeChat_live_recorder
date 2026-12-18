@@ -656,3 +656,98 @@ def test_curated_schools_cross_campus_excludes_block_contamination():
             r,
         )
         assert res.ok and res.entity_key == parent_key, f"{parent_key} 本部被误杀: {res.reason}"
+
+
+def test_check_full_row_claim_level_exclude_guard():
+    """多校同句时，quote 含本部名称但 claim 讲的是排除分校，仍必须拒收；真正对比则保留。"""
+    r = _resolver()
+    src = (
+        "- 天河华附今年摇号很热门，教学资源部分参考华附本部。\n"
+        "- 华附博学班型设置与华附本部略有差异。\n"
+        "- 华附本部与华附知识城师资打通，共享教研。\n"
+    )
+    res_th = verify.check_full_row(
+        _full_row(
+            "华附",
+            "天河华附今年摇号很热门，教学资源部分参考华附本部。",
+            claim="天河华附今年摇号很热门",
+            attr="定位",
+        ),
+        src,
+        r,
+    )
+    assert not res_th.ok and res_th.reason == "excluded_alias"
+
+    res_bx = verify.check_full_row(
+        _full_row(
+            "华附",
+            "华附博学班型设置与华附本部略有差异。",
+            claim="华附博学班型设置较灵活",
+            attr="班型",
+        ),
+        src,
+        r,
+    )
+    assert not res_bx.ok and res_bx.reason == "excluded_alias"
+
+    res_cmp = verify.check_full_row(
+        _full_row(
+            "华附",
+            "华附本部与华附知识城师资打通，共享教研。",
+            claim="华附本部与华附知识城师资打通",
+            attr="定位",
+        ),
+        src,
+        r,
+    )
+    assert res_cmp.ok and res_cmp.entity_key == "华附"
+
+
+def test_registry_disambiguation_baisheng_guangwai_baiya_zhixin():
+    """白省/省实永平、广外/广外外校、白雅/云雅、执信/执信智慧城消歧规则。"""
+    r = registry.build_resolver(include_lexicon_tail=True)
+
+    # 1. 白省（民办）与公办省实永平隔离
+    src_bs = "- 省实永平今年是公办摇号，白云省实为民办收费。\n"
+    res_bs_excl = verify.check_full_row(
+        _full_row("白省", "省实永平今年是公办摇号", claim="省实永平今年是公办摇号", attr="定位"),
+        src_bs,
+        r,
+    )
+    assert not res_bs_excl.ok and res_bs_excl.reason == "excluded_alias"
+    ent_ssyp, st_ssyp = r.resolve("省实永平", kind="school", quote="省实永平今年是公办摇号")
+    assert ent_ssyp is not None and ent_ssyp.key == "省实永平" and st_ssyp in ("matched", "dynamic")
+    ent_bs, st_bs = r.resolve("白云省实", kind="school", quote="白云省实为民办收费")
+    assert ent_bs is not None and ent_bs.key == "白省" and st_bs == "matched"
+
+    # 2. 广外（南沙公办）与民办广外外校/广实外校/广州市实验外语学校隔离
+    for wx_name in ("广外外校", "广实外校", "广州市实验外语学校"):
+        q = f"{wx_name}今年民办学费有所调整。"
+        res_gw_excl = verify.check_full_row(
+            _full_row("广外", q, claim=f"{wx_name}学费有所调整", attr="费用"),
+            f"- {q}\n",
+            r,
+        )
+        assert not res_gw_excl.ok and res_gw_excl.reason == "excluded_alias"
+    ent_gwwx, _ = r.resolve("广外外校", kind="school", quote="广外外校今年民办学费有所调整。")
+    assert ent_gwwx is not None and ent_gwwx.key == "广外外校"
+
+    # 3. 白雅更名云雅实验学校 -> 仍归一到白雅，且与广雅隔离
+    for ya_name in ("云雅", "云雅实验", "云雅实验学校"):
+        q = f"{ya_name}今年招生规模保持稳定。"
+        res_by = verify.check_full_row(
+            _full_row(ya_name, q, claim=f"{ya_name}招生规模稳定", attr="定位"),
+            f"- {q}\n",
+            r,
+        )
+        assert res_by.ok and res_by.entity_key == "白雅"
+
+    # 4. 执信本部排除执信智慧城/智慧城执信/执信中学智慧城/执信番禺校区
+    for zx_branch in ("执信智慧城", "智慧城执信", "执信中学智慧城", "执信番禺校区"):
+        q = f"{zx_branch}今年新开初一班级。"
+        res_zx_excl = verify.check_full_row(
+            _full_row("执信", q, claim=f"{zx_branch}新开初一班级", attr="班型"),
+            f"- {q}\n",
+            r,
+        )
+        assert not res_zx_excl.ok and res_zx_excl.reason == "excluded_alias"

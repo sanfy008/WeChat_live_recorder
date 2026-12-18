@@ -436,6 +436,10 @@ def check_full_row(
             return CheckResult(
                 False, "excluded_alias", fixed, entity_key=ent.key, kind=kind
             )
+        if ent.excluded_hit(claim) and ent.mention_hit(claim) is None:
+            return CheckResult(
+                False, "excluded_alias", fixed, entity_key=ent.key, kind=kind
+            )
         if mention is None:
             # 别名兜底：模型给的 entity_raw 常是直播里的叫法（「十六妹」），
             # 归一后的标准名（「十六中」）当然不在 quote 里。

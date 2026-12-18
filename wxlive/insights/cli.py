@@ -377,6 +377,7 @@ def cmd_build(args) -> int:
                 store.save_overrides(data_dir, storage_overrides)
             except OSError:
                 pass
+        profile.normalize_evidence_levels(rows_all, overrides=render_overrides or None)
         text = profile.render(
             entity,
             rows_all,

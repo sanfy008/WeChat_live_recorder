@@ -445,3 +445,101 @@ def test_render_location_summary_skips_meta_chatter_and_low_conf():
     text_fb = profile.render(ENT, fallback_rows, profile.ProfileStats(1, 1, 0, {}))
     assert "## 定位速览" in text_fb
     assert "本场涉及华实2026招生" in text_fb.split("## 定位速览", 1)[1].split("## ", 1)[0]
+
+
+def test_full_catalog_prefixes_unique_and_letter_led():
+    import re
+    from wxlive.insights import schema
+
+    ents = registry.load_full_catalog()
+    prefixes = [e.id_prefix() for e in ents]
+    assert len(prefixes) == len(set(prefixes)), "目录中存在重复的断言 ID 前缀"
+    assert all(re.match(r"^[A-Za-z][A-Za-z0-9]*$", p) for p in prefixes)
+
+    by_key = {e.key: e for e in ents}
+    assert by_key["天执"].id_prefix() == "TZ"
+    assert by_key["择校策略与家庭决策"].id_prefix() == "TZX"
+    assert "校方宣讲口播" in schema.EVIDENCE_LEVELS
+
+
+def test_stable_prefix_digit_names_and_6hex_collision_free():
+    import re
+    from wxlive.insights import schema
+
+    for name in ("41中", "113中", "65中"):
+        p = schema.stable_prefix(name)
+        assert re.match(r"^E[0-9A-F]{6}$", p), f"{name} -> {p}"
+    p_gz = schema.stable_prefix("广州实验中学")
+    p_nw = schema.stable_prefix("南外实验")
+    assert re.match(r"^E[0-9A-F]{6}$", p_gz)
+    assert re.match(r"^E[0-9A-F]{6}$", p_nw)
+    assert p_gz != p_nw
+    assert schema.stable_prefix("JGF") == "JGF"
+
+
+def test_normalize_evidence_levels_downgrades_promo_and_preserves_official():
+    sess_interview = "20261217_080230_小林升学_stream"
+    interview_rows = [
+        {
+            "id": f"PW-{i:03d}",
+            "kind": "school",
+            "entity": "培文外国语",
+            "claim": f"培文外国语第{i}条办学特色介绍",
+            "attr": "定位",
+            "evidence_level": "官方口径",
+            "anchor": {"session": sess_interview, "quote": f"培文外国语第{i}条办学特色介绍"},
+        }
+        for i in range(1, 20)
+    ]
+    official_row = {
+        "id": "THZX-001",
+        "kind": "school",
+        "entity": "天河中学",
+        "claim": "天河中学第三批2026年录取分数为676分，高于第二梯度线4分",
+        "attr": "成绩",
+        "evidence_level": "官方口径",
+        "anchor": {
+            "session": "20261216_200000_粤知升初_探校_stream",
+            "quote": "天河中学第三批2026年录取分数为676分，高于第二梯度线4分",
+        },
+    }
+    promo_single = {
+        "id": "HS-001",
+        "kind": "school",
+        "entity": "华实",
+        "claim": "华实总校长在专访中称今年重点班稳定扩招",
+        "attr": "班型",
+        "evidence_level": "官方口径",
+        "anchor": {"session": "20261210_200000_s1_stream", "quote": "华实总校长介绍重点班情况"},
+    }
+    topic_row = {
+        "id": "TYH-001",
+        "kind": "topic",
+        "entity": "摇号与对口政策",
+        "claim": "广州教育局发布今年公办摇号细则",
+        "attr": "政策规则",
+        "evidence_level": "官方口径",
+        "anchor": {"session": sess_interview, "quote": "广州教育局发布今年公办摇号细则"},
+    }
+    overridden_row = {
+        "id": "PW-099",
+        "kind": "school",
+        "entity": "培文外国语",
+        "claim": "培文外国语经人核实按官方口径保留",
+        "attr": "定位",
+        "evidence_level": "官方口径",
+        "anchor": {"session": sess_interview, "quote": "培文外国语经人核实"},
+    }
+    overrides = {
+        profile.row_identity(overridden_row): {"status": "confirmed", "note": "人工确认"},
+    }
+
+    all_rows = [*interview_rows, official_row, promo_single, topic_row, overridden_row]
+    changed = profile.normalize_evidence_levels(all_rows, overrides=overrides)
+
+    assert changed == 20  # 19 interview rows + 1 promo_single
+    assert all(r["evidence_level"] == "校方宣讲口播" for r in interview_rows)
+    assert promo_single["evidence_level"] == "校方宣讲口播"
+    assert official_row["evidence_level"] == "官方口径"
+    assert topic_row["evidence_level"] == "官方口径"
+    assert overridden_row["evidence_level"] == "官方口径"

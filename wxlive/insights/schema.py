@@ -35,7 +35,7 @@ TOPIC_ATTRS: tuple[str, ...] = (
 
 ALL_ATTRS: tuple[str, ...] = tuple(dict.fromkeys((*SCHOOL_ATTRS, *TOPIC_ATTRS)))
 
-EVIDENCE_LEVELS: tuple[str, ...] = ("主播自述", "家长转述", "官方口径", "未标注")
+EVIDENCE_LEVELS: tuple[str, ...] = ("主播自述", "家长转述", "校方宣讲口播", "官方口径", "未标注")
 CONFIDENCES: tuple[str, ...] = ("high", "mid", "low")
 
 _SESSION_RE = re.compile(r"^(\d{4})(\d{2})(\d{2})_(\d{6})_(.+?)(?:_stream|_rec)?$")
@@ -92,9 +92,9 @@ def stable_prefix(key: str, prefix: str = "") -> str:
     if prefix:
         return prefix
     ascii_only = re.sub(r"[^A-Za-z0-9]+", "", key or "").upper()
-    if len(ascii_only) >= 2:
+    if len(ascii_only) >= 2 and ascii_only[0].isalpha():
         return ascii_only[:4]
-    digest = hashlib.sha1((key or "").encode("utf-8")).hexdigest()[:4].upper()
+    digest = hashlib.sha1((key or "").encode("utf-8")).hexdigest()[:6].upper()
     return f"E{digest}"
 
 

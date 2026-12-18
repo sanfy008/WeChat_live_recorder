@@ -962,3 +962,111 @@ def test_aggregate_and_render_removes_orphaned_markdown_and_get_assertion(
     assert got_ov["override"]["note"] == "官网核实一致"
     assert got_ov["override"]["identity"].startswith("ov:")
     assert got_ov["override"]["updated_at"]
+
+
+def test_no_fetch_rebuild_normalizes_evidence_levels_and_respects_override(
+    tmp_path: Path,
+) -> None:
+    sess = "20261217_080230_小林升学_stream"
+    pw_items = [
+        ("定位", "培文外国语占地面积约200亩，校园环境优美"),
+        ("费用", "培文外国语每学期学费3.8万元不含住宿"),
+        ("住宿", "培文外国语提供四人间带独立卫浴宿舍"),
+        ("班型", "培文外国语开设小语种特色实验班"),
+        ("招生动作", "培文外国语今年招收8个初一教学班"),
+    ]
+    lines = "\n".join(f"- {claim}。" for _attr, claim in pw_items) + (
+        "\n- 天河中学第三批2026年录取分数为676分，高于第二梯度线4分。\n"
+    )
+    runner = FakeRunner(tmp_path)
+    _write_transcript(runner.transcripts_dir, sess, f"## 专访\n{lines}")
+    sd = store.scan_transcripts(runner.transcripts_dir)[0]
+    chunks = blocks.chunk_digest_for_full(sd.digest, extract.CHUNK_CHARS)
+    assert len(chunks) == 1
+
+    cached_rows = [
+        {
+            "kind": "school",
+            "entity": "培文外国语",
+            "entity_raw": "培文外国语",
+            "attr": attr,
+            "sub_topic": attr,
+            "section": "## 专访",
+            "claim": claim,
+            "numbers": [],
+            "period": None,
+            "evidence_level": "官方口径",
+            "confidence": "high",
+            "quote": claim,
+        }
+        for attr, claim in pw_items
+    ] + [
+        {
+            "kind": "school",
+            "entity": "天河中学",
+            "entity_raw": "天河中学",
+            "attr": "成绩",
+            "sub_topic": "录取分数线",
+            "section": "## 专访",
+            "claim": "天河中学第三批2026年录取分数为676分，高于第二梯度线4分",
+            "numbers": ["2026", "676", "4"],
+            "period": "2026年",
+            "evidence_level": "官方口径",
+            "confidence": "high",
+            "quote": "天河中学第三批2026年录取分数为676分，高于第二梯度线4分",
+        }
+    ]
+    store.write_chunk_cache(
+        tmp_path,
+        sess,
+        chunks[0]["chunk_sha"],
+        {
+            "session": sess,
+            "chunk_idx": 0,
+            "chunk_sha": chunks[0]["chunk_sha"],
+            "model": "cached-model",
+            "prompt_version": extract.FULL_PROMPT_VERSION,
+            "truncated": False,
+            "parse_error": "",
+            "rows": cached_rows,
+        },
+    )
+
+    from wxlive.insights import profile
+
+    protected_claim = pw_items[0][1]
+    overridden_candidate = {
+        "kind": "school",
+        "entity": "培文外国语",
+        "claim": protected_claim,
+        "anchor": {"session": sess},
+    }
+    store.save_overrides(
+        tmp_path,
+        {
+            profile.row_identity(overridden_candidate): {
+                "status": "confirmed",
+                "note": "人工核实按官方口径保留",
+                "updated_at": "2026-12-18T00:00:00",
+            }
+        },
+    )
+
+    svc = InsightsService(runner)
+    resp = svc.start_build(mode="no_fetch")
+    assert resp["ok"] is True
+    assert resp["run"]["status"] == "completed"
+
+    published = store.read_published_rows(tmp_path)
+    pw_rows = [r for r in published if r["entity"] == "培文外国语"]
+    th_rows = [r for r in published if r["entity"] == "天河中学"]
+    assert len(pw_rows) == 5
+    by_claim = {r["claim"]: r for r in pw_rows}
+    assert by_claim[protected_claim]["evidence_level"] == "官方口径"
+    assert all(
+        r["evidence_level"] == "校方宣讲口播"
+        for c, r in by_claim.items()
+        if c != protected_claim
+    )
+    assert len(th_rows) == 1
+    assert th_rows[0]["evidence_level"] == "官方口径"

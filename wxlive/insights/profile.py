@@ -293,6 +293,79 @@ def assign_ids(rows: list[dict], prefix: str) -> list[dict]:
     return out
 
 
+_PROMO_SPEAKER_RE = re.compile(r"校长|总校长|副校长|招办|专访|宣讲|探校|校方称|校方回应|校方举例|学校称")
+_OFFICIAL_DOC_RE = re.compile(
+    r"教育局|招考办|招考网|招生指南|梯度线|第三批|官方文件|官网|简章"
+)
+
+
+def normalize_evidence_levels(
+    rows: list[dict],
+    *,
+    overrides: dict[str, dict] | None = None,
+) -> int:
+    """将直播间单校宣讲/校长专访误标的「官方口径」降格为「校方宣讲口播」。
+
+    覆盖 ``school`` 与 ``topic`` 两条轴的 ``evidence_level == "官方口径"`` 行（已有人工裁决的行跳过）：
+      1. 同场次合计出现 >= 4 条「官方口径」断言，且该场次的 ``school`` 官方口径集中在单一学校
+         （典型单校宣讲/校长专访直播，避免误伤纯政策解读场），同时本行未引用教育局/招考办等官方文件；或
+      2. claim / quote / anchor.session 含校方宣讲/访谈标识，且未引用教育局/招考办等官方文件标识。
+    返回被降格修改的行数。
+    """
+    session_counts: Counter[str] = Counter()
+    session_school_entities: dict[str, set[str]] = defaultdict(set)
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        if str(row.get("evidence_level") or "").strip() != "官方口径":
+            continue
+        anchor = row.get("anchor") or {}
+        session = str(anchor.get("session") or "").strip()
+        if not session:
+            continue
+        claim = str(row.get("claim") or "")
+        quote = str(anchor.get("quote") or row.get("quote") or "")
+        if _OFFICIAL_DOC_RE.search("\n".join((claim, quote, session))):
+            continue
+        session_counts[session] += 1
+        kind = str(row.get("kind") or "school").strip()
+        if kind == "school":
+            ent = str(row.get("entity") or row.get("entity_raw") or "").strip()
+            if ent:
+                session_school_entities[session].add(ent)
+
+    single_school_promo_sessions = {
+        sess
+        for sess, cnt in session_counts.items()
+        if cnt >= 4 and len(session_school_entities.get(sess, ())) == 1
+    }
+
+    changed = 0
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        if str(row.get("evidence_level") or "").strip() != "官方口径":
+            continue
+        if row.get("override") or (overrides and _match_override(row, overrides) is not None):
+            continue
+
+        anchor = row.get("anchor") or {}
+        session = str(anchor.get("session") or "").strip()
+
+        claim = str(row.get("claim") or "")
+        quote = str(anchor.get("quote") or row.get("quote") or "")
+        probe = "\n".join((claim, quote, session))
+        promo_hit = bool(_PROMO_SPEAKER_RE.search(probe))
+        official_hit = bool(_OFFICIAL_DOC_RE.search(probe))
+
+        if (session in single_school_promo_sessions and not official_hit) or (
+            promo_hit and not official_hit
+        ):
+            row["evidence_level"] = "校方宣讲口播"
+            changed += 1
+    return changed
+
+
 def dedupe_similar(rows: list[dict], floor: float = 0.75,
                    min_bigrams: int = 6) -> tuple[list[dict], list[dict]]:
     """同一场次内的近似重复合并（两阶段：同属性去重 + 跨属性近重复去重）。
