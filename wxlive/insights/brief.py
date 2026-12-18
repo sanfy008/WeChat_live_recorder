@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from .. import postprocess
-from . import extract, schema, store, views
+from . import extract, profile, schema, store, views
 
 # 编号必须以字母开头（如 HF-001 / E4BEF-009 / TXK-676），避免把方括号日期
 # `[12-15]` / `[2026-12]` 误判为非法断言 ID。
@@ -163,7 +163,10 @@ def build_brief_context(
     """构造结构化复盘上下文（纯函数，0 LLM）。"""
     added = [r for r in (diff.get("added_rows") or []) if isinstance(r, dict)]
     new_sessions = list(diff.get("new_sessions") or [])
-    actions = [r for r in (diff.get("new_actions") or []) if isinstance(r, dict)]
+    actions = [
+        r for r in (diff.get("new_actions") or [])
+        if isinstance(r, dict) and not profile.is_meta_chatter(str(r.get("claim") or ""))
+    ]
     conflicts = list(diff.get("new_conflicts") or [])
 
     valid_ids: list[str] = []
@@ -327,7 +330,7 @@ def render_deterministic_brief(
             latest_prev = str(hist.get("latest_prev_claim") or "").strip()
             if latest_prev:
                 pid = str(hist.get("latest_prev_id") or "").strip()
-                pid_s = f" [{pid}]" if pid else ""
+                pid_s = f" (历史快照 {pid})" if pid else ""
                 pdate = str(hist.get("latest_prev_date") or "").strip()
                 when = f"（{pdate}）" if pdate else ""
                 out.append(f"  - 历史最近口径{when}：{latest_prev}{pid_s}")

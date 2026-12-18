@@ -241,3 +241,48 @@ def test_render_index_reports_incomplete_recompute():
     md = views.render_index([], [], health=health)
     assert "重算不完整场次：2" in md
     assert "已保留上次较完整结果" in md
+
+
+def test_render_calendar_excludes_meta_chatter_and_splits_undated_actions():
+    rows = [
+        _row(
+            "培文外国语",
+            "本场直播回应了家长关心的培文外国语招生录取问题。",
+            attr="招生动作",
+            session="20261208_200000_老胡侃升学_stream",
+            date="2026-12-08",
+            rid="PW-001",
+        ),
+        _row(
+            "华附",
+            "华附将于5月10日举办校园开放日。",
+            attr="招生动作",
+            session="20261208_200000_老胡侃升学_stream",
+            date="2026-12-08",
+            channel="老胡侃升学",
+            rid="HF-001",
+        ),
+        _row(
+            "执信",
+            "执信常规接收家长线下面谈咨询。",
+            attr="招生动作",
+            session="20261202_100000_粤知升初_stream",
+            date="2026-12-02",
+            channel="粤知升初",
+            rid="ZX-001",
+        ),
+    ]
+    text = views.render_calendar(rows)
+    # 剔除 meta-chatter 后剩余 2 条
+    assert "（2 条）" in text
+    assert "PW-001" not in text
+    assert "本场直播回应了" not in text
+    # 有明确时间点的在主日历区
+    main_part, ref_part = text.split("## 常规招生动作参考（无明确时间点，1 条）", 1)
+    assert "## 2026-12-08" in main_part
+    assert "[HF-001]" in main_part
+    assert "[ZX-001]" not in main_part
+    # 无明确时间点的归入底部参考区
+    assert "- [2026-12-02] **执信**（招生动作｜粤知升初）：执信常规接收家长线下面谈咨询。 [ZX-001]" in ref_part
+    # 确定性复现
+    assert views.render_calendar(list(reversed(rows))) == text

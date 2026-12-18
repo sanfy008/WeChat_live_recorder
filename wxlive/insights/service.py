@@ -265,6 +265,7 @@ def aggregate_and_render(
     render_overrides = _load_render_overrides(data_dir, all_assigned_rows)
     school_summaries: list[dict] = []
     topic_summaries: list[dict] = []
+    rendered_files: dict[str, set[str]] = {"schools": set(), "topics": set()}
 
     for ent, assigned in entity_rows:
         kind = ent.kind
@@ -284,7 +285,9 @@ def aggregate_and_render(
             ent, assigned, stats, overrides=render_overrides or None
         )
         rel_dir = "topics" if kind == "topic" else "schools"
-        store.write_named_markdown(data_dir, f"{rel_dir}/{ent.filename}.md", md_text)
+        fname = f"{ent.filename}.md"
+        store.write_named_markdown(data_dir, f"{rel_dir}/{fname}", md_text)
+        rendered_files[rel_dir].add(fname)
 
         summary_item = {
             "key": ent.key,
@@ -299,6 +302,18 @@ def aggregate_and_render(
         else:
             school_summaries.append(summary_item)
 
+    # 清理上次渲染遗留但本次已不存在的孤立档案文件
+    for rel_dir, expected_names in rendered_files.items():
+        sub_dir = root_dir / rel_dir
+        if not sub_dir.is_dir():
+            continue
+        for md_path in sub_dir.glob("*.md"):
+            if md_path.is_file() and md_path.name not in expected_names:
+                try:
+                    md_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
     all_assigned_rows.sort(
         key=lambda r: (
             str(r.get("kind") or ""),
@@ -309,7 +324,7 @@ def aggregate_and_render(
     jsonl_body = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in all_assigned_rows)
     store.atomic_write_text(all_assertions_file, jsonl_body)
 
-    cal_rows = [r for r in all_assigned_rows if r.get("attr") in views.ACTION_ATTRS]
+    cal_rows = views.calendar_rows(all_assigned_rows)
     store.write_named_markdown(data_dir, "calendar.md", views.render_calendar(all_assigned_rows))
 
     cur_label = datetime.now().strftime("%Y%m%d")
@@ -1126,6 +1141,60 @@ class InsightsService:
             return True
         except RuntimeError:
             return False
+
+    def get_assertion(self, assertion_id: str) -> dict[str, Any] | None:
+        """按断言编号（大小写不敏感）从 all_assertions.jsonl 查找单条断言并附带裁决状态。"""
+        aid_raw = str(assertion_id or "").strip()
+        if not aid_raw:
+            return None
+        aid_lower = aid_raw.lower()
+        root_dir = store.root(self.data_dir)
+        rows = store._read_jsonl_rows(root_dir / "all_assertions.jsonl")
+        target: dict[str, Any] | None = None
+        for r in rows:
+            if str(r.get("id") or "").strip().lower() == aid_lower:
+                target = dict(r)
+                break
+        if target is None:
+            return None
+
+        ident = profile.row_identity(target)
+        actual_id = str(target.get("id") or "").strip()
+        overrides = store.load_overrides(self.data_dir)
+        matched_ov: dict[str, Any] | None = None
+        if isinstance(overrides, dict):
+            if isinstance(overrides.get(ident), dict):
+                matched_ov = overrides[ident]
+            else:
+                for k, v in overrides.items():
+                    if not isinstance(v, dict):
+                        continue
+                    v_ident = str(v.get("identity") or "").strip()
+                    if v_ident:
+                        if v_ident == ident:
+                            matched_ov = v
+                            break
+                        continue
+                    k_s = str(k or "").strip()
+                    v_aid = str(v.get("assertion_id") or "").strip()
+                    if (
+                        (actual_id and k_s.lower() == actual_id.lower())
+                        or (actual_id and v_aid.lower() == actual_id.lower())
+                        or (k_s and k_s == str(target.get("claim") or "").strip())
+                    ):
+                        matched_ov = v
+                        break
+
+        if matched_ov is not None:
+            target["override"] = {
+                "status": str(matched_ov.get("status") or ""),
+                "note": str(matched_ov.get("note") or ""),
+                "updated_at": str(matched_ov.get("updated_at") or ""),
+                "identity": str(matched_ov.get("identity") or ident),
+            }
+        else:
+            target["override"] = None
+        return target
 
     def list_overrides(self) -> dict[str, Any]:
         overrides = store.load_overrides(self.data_dir)

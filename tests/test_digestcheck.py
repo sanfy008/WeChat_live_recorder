@@ -230,7 +230,7 @@ def test_truncation_in_to_meta():
     """三态必须写进 meta，才能跨场次区分「真截断」与「疑似误报」。"""
     rep = digestcheck.check_digest(
         _COMPLETE_DIGEST + _BODY,
-        digest_stats={"ok": False, "failed_chunks": ["x"]})
+        digest_stats={"ok": False, "failed_chunks": ["第1部分摘要续写 2 次后仍被截断"]})
     assert rep.to_meta()["truncation"] == "soft"
 
 
@@ -238,8 +238,70 @@ def test_truncation_mentioned_in_summary():
     """人读的 summary 要能看出是哪一态。"""
     rep = digestcheck.check_digest(
         _COMPLETE_DIGEST + _BODY,
-        digest_stats={"ok": False, "failed_chunks": ["x"]})
+        digest_stats={"ok": False, "failed_chunks": ["第1部分摘要续写 2 次后仍被截断"]})
     assert "疑似误报" in rep.summary()
+
+
+def test_real_chunk_failure_http_502_with_all_sections_is_hard_failure():
+    """真实分块失败（HTTP 502 等）即使五章节齐全也必须判 hard + ok=False。
+
+    回归案例 `20261216_080927_d04dec`：第2部分摘要 HTTP 502 丢失，
+    第1/3部分仍凑齐五个标题，旧实现误判为 soft 且 ok=True。
+    """
+    err = "第2部分摘要失败: HTTP Error 502: Bad Gateway"
+    rep = digestcheck.check_digest(
+        _COMPLETE_DIGEST + _BODY,
+        digest_stats={"ok": False, "truncated": False, "failed_chunks": [err]})
+    assert rep.truncation == "hard"
+    assert rep.ok is False
+    assert rep.failed_chunks == [err]
+    meta = rep.to_meta()
+    assert meta["ok"] is False
+    assert meta["truncation"] == "hard"
+    assert meta["failed_chunks"] == 1
+    assert "分块摘要失败 1 块" in rep.summary()
+    assert "HTTP Error 502" in rep.summary()
+
+
+def test_pure_continuation_truncation_remains_soft_and_omits_failed_chunks_meta():
+    """纯续写截断在五章节齐全时仍保持 soft + ok=True，不误记 failed_chunks。"""
+    rep = digestcheck.check_digest(
+        _COMPLETE_DIGEST + _BODY,
+        digest_stats={"ok": False, "failed_chunks": ["第1部分摘要续写 2 次后仍被截断"]})
+    assert rep.truncation == "soft"
+    assert rep.ok is True
+    assert rep.failed_chunks == []
+    meta = rep.to_meta()
+    assert meta["truncation"] == "soft"
+    assert "failed_chunks" not in meta
+
+
+def test_mixed_and_ambiguous_chunk_failures_are_hard():
+    """混合列表或「续写失败」不能被续写关键字豁免。"""
+    rep_mixed = digestcheck.check_digest(
+        _COMPLETE_DIGEST + _BODY,
+        digest_stats={
+            "ok": False,
+            "failed_chunks": [
+                "第1部分摘要续写 2 次后仍被截断",
+                "第2部分摘要失败: Read timed out",
+            ],
+        })
+    assert rep_mixed.truncation == "hard"
+    assert rep_mixed.ok is False
+    assert rep_mixed.failed_chunks == ["第2部分摘要失败: Read timed out"]
+
+    rep_cont_err = digestcheck.check_digest(
+        _COMPLETE_DIGEST + _BODY,
+        digest_stats={"ok": False, "failed_chunks": ["第2部分摘要续写失败: HTTP Error 502"]})
+    assert rep_cont_err.truncation == "hard"
+    assert rep_cont_err.ok is False
+
+    rep_unknown = digestcheck.check_digest(
+        _COMPLETE_DIGEST + _BODY,
+        digest_stats={"ok": False, "failed_chunks": ["RemoteDisconnected"]})
+    assert rep_unknown.truncation == "hard"
+    assert rep_unknown.ok is False
 
 
 # ---------------- 数字归一化（2026-12-03 新增）----------------

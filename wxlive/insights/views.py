@@ -10,10 +10,16 @@
 from __future__ import annotations
 
 from collections import defaultdict
+import re
 
 from . import profile, schema
 
 ACTION_ATTRS: tuple[str, ...] = ("招生动作", "时间节点")
+_CALENDAR_TIME_CUE_RE = re.compile(
+    r"\d{1,2}月|\d{1,2}[号日]|本周|下周|这周|周末|明天|次日|周[一二三四五六日天]"
+    r"|寒假|暑假|春季|秋季|开春|明早|早上\d|月底|月初|中旬|下旬|近期|马上"
+    r"|今年|明年|年底|元旦|窗口期|下个月"
+)
 
 
 def _row_key(row: dict) -> tuple[str, str, str, str]:
@@ -62,9 +68,25 @@ def _format_action_line(row: dict, *, include_entity: bool = True) -> str:
     return f"- {claim}{meta}{mark}{id_part}"
 
 
+def _has_explicit_time_cue(row: dict) -> bool:
+    if str(row.get("period") or "").strip() or str(row.get("target_year") or "").strip():
+        return True
+    claim = str(row.get("claim") or "")
+    return bool(_CALENDAR_TIME_CUE_RE.search(claim))
+
+
+def calendar_rows(rows: list[dict]) -> list[dict]:
+    """筛选进入日历视图的 `招生动作` / `时间节点` 断言（剔除纯元叙述废话）。"""
+    return [
+        r for r in rows
+        if r.get("attr") in ACTION_ATTRS
+        and not profile.is_meta_chatter(str(r.get("claim") or ""))
+    ]
+
+
 def render_calendar(rows: list[dict]) -> str:
     """过滤所有学校与专题的 `招生动作` / `时间节点`，按日期倒序渲染日历视图。"""
-    actions = [r for r in rows if r.get("attr") in ACTION_ATTRS]
+    actions = calendar_rows(rows)
     out: list[str] = [
         f"# 招生动作与时间节点日历（{len(actions)} 条）",
         "",
@@ -76,8 +98,16 @@ def render_calendar(rows: list[dict]) -> str:
         out.append("")
         return "\n".join(out)
 
-    grouped: dict[str, list[dict]] = defaultdict(list)
+    primary_actions: list[dict] = []
+    general_actions: list[dict] = []
     for r in actions:
+        if _has_explicit_time_cue(r):
+            primary_actions.append(r)
+        else:
+            general_actions.append(r)
+
+    grouped: dict[str, list[dict]] = defaultdict(list)
+    for r in primary_actions:
         date, _, _ = _row_meta(r)
         grouped[date or "未知日期"].append(r)
 
@@ -102,6 +132,29 @@ def render_calendar(rows: list[dict]) -> str:
         )
         for r in items:
             out.append(_format_action_line(r, include_entity=True))
+        out.append("")
+
+    if general_actions:
+        out.append(f"## 常规招生动作参考（无明确时间点，{len(general_actions)} 条）")
+        out.append("")
+        ordered_general = sorted(
+            general_actions,
+            key=lambda r: (
+                -(1 if _row_meta(r)[0] else 0),
+                "" if not _row_meta(r)[0] else "".join(
+                    chr(255 - ord(c)) for c in _row_meta(r)[0]
+                ),
+                str(r.get("entity") or ""),
+                str(r.get("attr") or ""),
+                str(r.get("claim") or ""),
+                str(r.get("id") or ""),
+            ),
+        )
+        for r in ordered_general:
+            date, _, _ = _row_meta(r)
+            date_tag = date or "未知日期"
+            bullet = _format_action_line(r, include_entity=True)[2:]
+            out.append(f"- [{date_tag}] {bullet}")
         out.append("")
 
     return "\n".join(out)

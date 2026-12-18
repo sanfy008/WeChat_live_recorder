@@ -239,3 +239,30 @@ def test_validate_brief_citations_ignores_bracketed_dates():
     assert check.invalid_ids == ["FAKE-999"]
     assert check.citation_ok is False
 
+
+def test_brief_filters_meta_chatter_actions_and_avoids_cross_snapshot_false_invalid_id():
+    prev = [
+        _row("ES-025", "二苏", "二苏去年重点班均分710", attr="成绩",
+             session="20261201_080000_老胡侃升学_stream", date="2026-12-01"),
+    ]
+    cur = [
+        _row("ES-001", "二苏", "二苏今年重点班均分715", attr="成绩",
+             session="20261210_080000_小林小道_stream", date="2026-12-10"),
+        _row("PW-001", "培文外国语", "本场直播回应了家长关心的培文外国语招生录取问题。", attr="招生动作",
+             session="20261210_080000_小林小道_stream", date="2026-12-10"),
+        _row("HF-001", "华附", "华附5月10日举办开放日", attr="招生动作",
+             session="20261210_080000_小林小道_stream", date="2026-12-10"),
+    ]
+    diff = views.compute_diff(prev, cur)
+    ctx = brief.build_brief_context(diff, cur, prev)
+
+    # meta-chatter 不进入 new_actions
+    assert [r["id"] for r in ctx["new_actions"]] == ["HF-001"]
+    assert "本场直播回应了" not in brief.render_deterministic_brief(ctx).split("## 新增冲突与分歧")[0]
+
+    # ES-025 仅在历史快照 prev 中，确定性简报不得将它标成 invalid_ids
+    res = brief.deterministic_brief_result(ctx, prev_label="20261201", cur_label="20261210")
+    assert "(历史快照 ES-025)" in res.text
+    assert res.invalid_ids == []
+    assert res.citation_ok is True
+

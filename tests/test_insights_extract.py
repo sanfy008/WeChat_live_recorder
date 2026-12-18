@@ -636,3 +636,11 @@ def test_relocate_row_quotes_does_not_mutate_nested_anchor():
     assert fixed == 1
     assert orig_anchor["quote"] == "天河中学23年最高分787且普高率不到70%"
     assert rows[0]["anchor"]["quote"] == "天河中学23年最高787分，普高率不超过70%"
+
+
+def test_prompts_forbid_meta_chatter_table_of_contents():
+    p_single = extract.build_prompt(ENT, "- 华实重点班均分 721。")
+    p_full = extract.build_full_prompt("- 华实重点班均分 721。", "20261208_200113_粤知升初_stream")
+    for p in (p_single, p_full):
+        assert "空洞目录" in p
+        assert "本场直播回应了" in p

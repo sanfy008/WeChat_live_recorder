@@ -906,3 +906,59 @@ def test_entity_review_in_quick_docs_exported_and_cleaned_when_empty(
     assert quick_after["entity_review"]["exists"] is False
     with pytest.raises(FileNotFoundError):
         svc.read_document("quick", "entity_review")
+
+
+def test_aggregate_and_render_removes_orphaned_markdown_and_get_assertion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from wxlive.insights import registry
+    from wxlive.insights.service import aggregate_and_render
+
+    monkeypatch.setattr(extract.time, "sleep", lambda *_: None)
+    sess = "20261208_200113_粤知升初_stream"
+    runner = FakeRunner(tmp_path)
+    _write_transcript(
+        runner.transcripts_dir,
+        sess,
+        "## 华实\n- 天河华实重点班均分721分，管理严格。",
+    )
+    svc = InsightsService(runner)
+
+    store.write_full_session_rows(
+        tmp_path,
+        sess,
+        [_school_row("天河华实重点班均分721分", "成绩", ["721"], "天河华实重点班均分721分")],
+    )
+    # 预先写入孤立的旧学校/专题 md 文件
+    store.write_named_markdown(tmp_path, "schools/过时学校.md", "# 过时学校\n")
+    store.write_named_markdown(tmp_path, "topics/过时专题.md", "# 过时专题\n")
+
+    aggregate_and_render(
+        tmp_path,
+        runner.transcripts_dir,
+        registry.build_resolver(include_lexicon_tail=False),
+    )
+
+    root = store.root(tmp_path)
+    assert (root / "schools" / "华实.md").is_file()
+    assert not (root / "schools" / "过时学校.md").exists()
+    assert not (root / "topics" / "过时专题.md").exists()
+
+    # get_assertion: 大小写不敏感、无裁决时 override=None、有裁决时附带 override、不存在返回 None
+    assert svc.get_assertion("") is None
+    assert svc.get_assertion("HS-999") is None
+
+    got = svc.get_assertion("hs-001")
+    assert got is not None
+    assert got["id"] == "HS-001"
+    assert got["claim"] == "天河华实重点班均分721分"
+    assert got["override"] is None
+
+    svc.set_override("HS-001", "confirmed", "官网核实一致")
+    got_ov = svc.get_assertion("hs-001")
+    assert got_ov is not None
+    assert got_ov["override"] is not None
+    assert got_ov["override"]["status"] == "confirmed"
+    assert got_ov["override"]["note"] == "官网核实一致"
+    assert got_ov["override"]["identity"].startswith("ov:")
+    assert got_ov["override"]["updated_at"]

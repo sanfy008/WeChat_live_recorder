@@ -1,7 +1,7 @@
 ---
-updated: 2026-12-15T22:26:00+08:00
-session: S-20261215
-project_version: v0.6.1
+updated: 2026-12-18T10:15:00+08:00
+session: S-20261218
+project_version: v0.6.2
 status: active
 evidence_level: verified
 ---

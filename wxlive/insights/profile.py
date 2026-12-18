@@ -15,13 +15,64 @@ import hashlib
 import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 
 from . import schema
 from .registry import Entity
 
 ATTR_ORDER = list(schema.SCHOOL_ATTRS)
 _NEG = ("不", "没有", "没", "差", "无", "不如", "低于")
+_NEUTRAL_NEG_PHRASES = (
+    "不一定", "不完全", "不确定", "不清楚",
+    "未说明", "未讲清", "未展开", "未公布",
+    "有无", "是否", "能否", "不管", "不论",
+    "不仅", "不只", "不止", "不错", "不赖",
+    "不差", "不低", "不高", "不少", "不小",
+    "不难", "不易",
+)
+_NEUTRAL_NEG_RE = re.compile("|".join(sorted(_NEUTRAL_NEG_PHRASES, key=len, reverse=True)))
 _PUNCT = re.compile(r"[^0-9A-Za-z一-鿿]+")  # 只保留中英文与数字
+
+_META_PREFIX_RE = re.compile(
+    r"^(?:本场(?:直播)?(?:回应|涉及|主要围绕|重点|讨论|提及)"
+    r"|直播中?(?:回应|提及|讨论|主要围绕))"
+)
+_BARE_YEAR_RE = re.compile(r"(?:20\d{2}(?:\s*[年届级])?|(?<!\d)[1-3]\d\s*[年届级])")
+_CONCRETE_TIME_RE = re.compile(
+    r"寒假|暑假|春季|秋季|本周|下周|这周|周末|明天|次日|近期|月初|月中|月底|元旦|期中|期末"
+)
+_CONCRETE_RULE_RE = re.compile(
+    r"：|取消|停办|新增|改为|全面实行|实行|禁止|要求|必须|只招|不招|免学费|包分配|直升|全寄宿|不提供住宿|有独立卫浴|无分班考|有分班考|不低于|不超过"
+)
+_META_TOPIC_TAIL_RE = re.compile(r"(?:问题|情况|话题|内容|疑问|方面|展开)[。.]?$")
+_VAGUE_ATTRS = frozenset({"风险", "定位", "趋势判断"})
+_NUM_UNIT_RE = re.compile(r"^(\d+(?:\.\d+)?)\s*(万|千|元|块|%|分|人|个|班)?$")
+_UNIT_SCALE: dict[str | None, Decimal] = {
+    None: Decimal("1"),
+    "元": Decimal("1"),
+    "块": Decimal("1"),
+    "千": Decimal("1000"),
+    "万": Decimal("10000"),
+}
+
+
+def is_meta_chatter(claim: str) -> bool:
+    """判断断言是否为空洞目录/元叙述废话（如「本场直播回应了……问题」）。
+
+    保守判定：仅当以元叙述引导语开头，且剥离纯年份（如 2026）后无具体数字、
+    无明确时间节点或实质规则时才返回 True；避免误杀真实比较或含规则/数字的句子。
+    """
+    s = (claim or "").strip()
+    if not s or not _META_PREFIX_RE.match(s):
+        return False
+    stripped_years = _BARE_YEAR_RE.sub("", s)
+    if re.search(r"\d", stripped_years):
+        return False
+    if _CONCRETE_TIME_RE.search(s):
+        return False
+    if _CONCRETE_RULE_RE.search(s) and not _META_TOPIC_TAIL_RE.search(s):
+        return False
+    return True
 
 
 def _bigrams(text: str) -> set[str]:
@@ -49,7 +100,8 @@ def _similar(a: str, b: str, floor: float = 0.25) -> bool:
 
 
 def _has_negation(text: str) -> bool:
-    return any(n in (text or "") for n in _NEG)
+    cleaned = _NEUTRAL_NEG_RE.sub(" ", text or "")
+    return any(n in cleaned for n in _NEG)
 
 
 _ASSERTION_ID_RE = re.compile(r"^[A-Za-z0-9]+-\d+$")
@@ -243,23 +295,42 @@ def assign_ids(rows: list[dict], prefix: str) -> list[dict]:
 
 def dedupe_similar(rows: list[dict], floor: float = 0.75,
                    min_bigrams: int = 6) -> tuple[list[dict], list[dict]]:
-    """同一场次内的近似重复合并。
+    """同一场次内的近似重复合并（两阶段：同属性去重 + 跨属性近重复去重）。
 
-    实测成因：一份要点里同一句话会同时出现在「主要话题」和
-    「提到的学校与评价」两节，抽取时两节都命中，就落了两条
-    （HS-018/019/020 是同一件事的三种措辞）。
+    Pass 1：场次 + attr 相同、且 containment >= floor 时合并。
+    Pass 2：同场次跨 attr，若双方 bigram 数均 >= 8 且 containment >= 0.80，
+    或共享相同非空 `anchor.transcript_ts` 且 containment >= 0.60，则合并。
 
-    只在场次 + attr 都相同、且措辞相似度 >= floor 时才合并，
-    避免把「同校不同方面」的两条真信息并掉。合并保留 confidence 更高的一条。
+    优先级：高置信度 > 非元叙述 > 具体属性（优于 风险/定位/趋势判断）> 更长断言。
     """
     rank = {"high": 0, "mid": 1, "low": 2}
-    kept: list[dict] = []
+
+    def _keep_priority(r: dict) -> tuple:
+        claim = str(r.get("claim") or "")
+        attr = str(r.get("attr") or "")
+        return (
+            rank.get(r.get("confidence"), 9),
+            1 if is_meta_chatter(claim) else 0,
+            1 if attr in _VAGUE_ATTRS else 0,
+            -len(claim),
+            claim,
+        )
+
+    ordered = sorted(
+        rows,
+        key=lambda r: (
+            str((r.get("anchor") or {}).get("session") or ""),
+            _keep_priority(r),
+        ),
+    )
+
+    pass1_kept: list[dict] = []
     merged: list[dict] = []
     buckets: dict[tuple[str, str], list[dict]] = defaultdict(list)
-    for row in sorted(rows, key=lambda r: (r.get("anchor", {}).get("session", ""),
-                                           rank.get(r.get("confidence"), 9),
-                                           r.get("claim", ""))):
-        key = (row.get("anchor", {}).get("session", ""), row.get("attr", ""))
+    for row in ordered:
+        sess = str((row.get("anchor") or {}).get("session") or "")
+        attr = str(row.get("attr") or "")
+        key = (sess, attr)
         dup = next((k for k in buckets[key]
                     if len(_bigrams(k.get("claim", ""))) >= min_bigrams
                     and len(_bigrams(row.get("claim", ""))) >= min_bigrams
@@ -268,6 +339,32 @@ def dedupe_similar(rows: list[dict], floor: float = 0.75,
             merged.append(row)
             continue
         buckets[key].append(row)
+        pass1_kept.append(row)
+
+    kept: list[dict] = []
+    sess_buckets: dict[str, list[dict]] = defaultdict(list)
+    for row in pass1_kept:
+        sess = str((row.get("anchor") or {}).get("session") or "")
+        row_claim = row.get("claim", "")
+        row_bg = _bigrams(row_claim)
+        row_ts = str((row.get("anchor") or {}).get("transcript_ts") or "").strip()
+
+        def _is_cross_dup(k: dict) -> bool:
+            k_claim = k.get("claim", "")
+            k_bg = _bigrams(k_claim)
+            cont = _containment(k_claim, row_claim)
+            if len(k_bg) >= 8 and len(row_bg) >= 8 and cont >= 0.80:
+                return True
+            k_ts = str((k.get("anchor") or {}).get("transcript_ts") or "").strip()
+            if row_ts and k_ts and row_ts == k_ts and cont >= 0.60:
+                return True
+            return False
+
+        dup = next((k for k in sess_buckets[sess] if _is_cross_dup(k)), None)
+        if dup is not None:
+            merged.append(row)
+            continue
+        sess_buckets[sess].append(row)
         kept.append(row)
     return kept, merged
 
@@ -291,10 +388,74 @@ def _row_year(row: dict) -> str | None:
     return None
 
 
+def _to_decimal(text: str) -> Decimal | None:
+    try:
+        return Decimal(text)
+    except InvalidOperation:
+        return None
+
+
+def _norm_num_token(tok: str) -> str:
+    m = _NUM_UNIT_RE.match(tok.strip())
+    if not m:
+        return tok.strip()
+    d = _to_decimal(m.group(1))
+    num_s = format(d.normalize(), "f") if d is not None else m.group(1)
+    if "." in num_s:
+        num_s = num_s.rstrip("0").rstrip(".") or "0"
+    unit = m.group(2) or ""
+    return f"{num_s}{unit}"
+
+
+def _numbers_overlap(na: set[str], nb: set[str], claim_a: str, claim_b: str) -> bool:
+    """判断两组数字字符串是否存在等价重叠（含 `'6万'` vs `'6'` 等单位写法差异）。"""
+    if na & nb:
+        return True
+    norm_a = {_norm_num_token(x) for x in na}
+    norm_b = {_norm_num_token(y) for y in nb}
+    if norm_a & norm_b:
+        return True
+
+    def _unit_bare_match(unit_tok: str, bare_tok: str, unit_claim: str, bare_claim: str) -> bool:
+        mu = _NUM_UNIT_RE.match(unit_tok)
+        mb = _NUM_UNIT_RE.match(bare_tok)
+        if not mu or not mb or not mu.group(2) or mb.group(2):
+            return False
+        du, db = _to_decimal(mu.group(1)), _to_decimal(mb.group(1))
+        if du is None or db is None or du != db:
+            return False
+        # 若带单位形式（如 '6万'）同时出现在另一条 claim 中，必然等价
+        if unit_tok in bare_claim:
+            return True
+        # 否则检查 bare_claim 中该裸数字紧跟的单位是否与 unit 冲突（如 6万 vs 6千）
+        unit = mu.group(2)
+        pat = re.compile(rf"(?<!\d){re.escape(mb.group(1))}\s*([万千百十元块%分人个班岁年届月日号])")
+        for m in pat.finditer(bare_claim):
+            other_u = m.group(1)
+            if other_u != unit:
+                return False
+        return True
+
+    for x in norm_a:
+        for y in norm_b:
+            if _unit_bare_match(x, y, claim_a, claim_b) or _unit_bare_match(y, x, claim_b, claim_a):
+                return True
+            mx, my = _NUM_UNIT_RE.match(x), _NUM_UNIT_RE.match(y)
+            if mx and my:
+                ux, uy = mx.group(2), my.group(2)
+                if (ux in ("万", "千") or uy in ("万", "千")) and ux in _UNIT_SCALE and uy in _UNIT_SCALE:
+                    dx, dy = _to_decimal(mx.group(1)), _to_decimal(my.group(1))
+                    if dx is not None and dy is not None and dx * _UNIT_SCALE[ux] == dy * _UNIT_SCALE[uy]:
+                        return True
+    return False
+
+
 def find_conflicts(rows: list[dict]) -> list[tuple[dict, dict, str]]:
     """启发式冲突检测：同 attr 且话题相近，但数字互斥或正反相反。
 
     降噪与增强：
+    - 同场次内 `_containment >= 0.55` 的近重复断言不判为冲突；
+    - 数字对比前先做单位/裸数等价归一（如 `'6万'` vs `'6'`），避免误报 `数字互斥`；
     - 若两条断言均有非空 `sub_topic` 且归一化后不同，不判为冲突（避免学费 vs 报名费误报）；
     - 若两条断言均有年份（`target_year` 或从 `period` 归一）且年份不同，标注为 `跨届变化 (Y1→Y2)`；
     - 若两条断言均有 `anchor.channel`，附带同主播改口 / 跨主播差异上下文。
@@ -309,16 +470,22 @@ def find_conflicts(rows: list[dict]) -> list[tuple[dict, dict, str]]:
         for i in range(len(group)):
             for j in range(i + 1, len(group)):
                 a, b = group[i], group[j]
+                sess_a = str((a.get("anchor") or {}).get("session") or "").strip()
+                sess_b = str((b.get("anchor") or {}).get("session") or "").strip()
+                claim_a = a.get("claim", "")
+                claim_b = b.get("claim", "")
+                if sess_a and sess_b and sess_a == sess_b and _containment(claim_a, claim_b) >= 0.55:
+                    continue
                 sub_a = _norm_sub_topic(a.get("sub_topic"))
                 sub_b = _norm_sub_topic(b.get("sub_topic"))
                 if sub_a and sub_b and sub_a != sub_b:
                     continue
-                if not _similar(a.get("claim", ""), b.get("claim", "")):
+                if not _similar(claim_a, claim_b):
                     continue
-                na = {str(n) for n in (a.get("numbers") or []) if str(n).strip()}
-                nb = {str(n) for n in (b.get("numbers") or []) if str(n).strip()}
-                disjoint_nums = bool(na and nb and not (na & nb))
-                opp_neg = _has_negation(a.get("claim", "")) != _has_negation(b.get("claim", ""))
+                na = {str(n).strip() for n in (a.get("numbers") or []) if str(n).strip()}
+                nb = {str(n).strip() for n in (b.get("numbers") or []) if str(n).strip()}
+                disjoint_nums = bool(na and nb and not _numbers_overlap(na, nb, claim_a, claim_b))
+                opp_neg = _has_negation(claim_a) != _has_negation(claim_b)
                 if not disjoint_nums and not opp_neg:
                     continue
 
@@ -527,10 +694,17 @@ def render(entity: Entity, rows: list[dict], stats: ProfileStats,
                 out.append(f"- {ld.get('claim', '').strip()} [{ld.get('id')}]")
             out.append("")
     else:
-        # 定位速览：挑最短的高置信「定位」断言，不假装是一句话总结
+        # 定位速览：优先非元叙述、高置信「定位」断言，避免空洞短句抢占首屏
         loc = [r for r in rows if r.get("attr") == "定位"]
-        lead = sorted(loc, key=lambda r: (r.get("confidence") != "high",
-                                          len(r.get("claim", ""))))[:1]
+        lead = sorted(
+            loc,
+            key=lambda r: (
+                is_meta_chatter(str(r.get("claim") or "")),
+                r.get("confidence") != "high",
+                r.get("confidence") == "low",
+                len(str(r.get("claim") or "")),
+            ),
+        )[:1]
         if lead:
             out.append("## 定位速览")
             out.append("")

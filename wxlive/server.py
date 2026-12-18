@@ -598,6 +598,49 @@ _DASHBOARD_HTML = r"""<!DOCTYPE html>
   ::-webkit-scrollbar-track { background: transparent; }
   ::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.12); border-radius: 999px; }
   ::-webkit-scrollbar-thumb:hover { background: rgba(255,255,255,0.22); }
+
+  /* ---------- Citation Pills & Evidence Modal ---------- */
+  .muted { color: var(--muted); font-size: 11.5px; }
+  button.cite-pill, .cite-pill {
+    display: inline-flex; align-items: center; justify-content: center;
+    padding: 0 6px; margin: 0 1px;
+    font-family: var(--font-mono); font-size: 11.5px; font-weight: 600; line-height: 1.5;
+    color: var(--accent); background: var(--accent-dim);
+    border: 1px solid rgba(56, 189, 248, 0.28); border-radius: 999px;
+    vertical-align: baseline; cursor: pointer;
+    transition: all 0.14s ease;
+  }
+  button.cite-pill:hover:not(:disabled), .cite-pill:hover {
+    background: rgba(56, 189, 248, 0.24);
+    border-color: var(--accent); color: #fff;
+  }
+  .ins-filter-bar {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    margin-bottom: 10px; padding: 6px 10px; border-radius: var(--radius-sm);
+    background: var(--surface-1); border: 1px solid var(--border);
+    font-size: 12px; color: var(--text-2);
+  }
+  .ins-filter-bar label {
+    display: inline-flex; align-items: center; gap: 6px; cursor: pointer; user-select: none;
+  }
+  .ins-filter-bar input[type=checkbox] { width: 14px; height: 14px; accent-color: var(--accent); cursor: pointer; }
+  .cite-quote {
+    margin: 10px 0; padding: 10px 14px;
+    border-left: 3px solid var(--accent);
+    background: rgba(56, 189, 248, 0.06);
+    border-radius: 0 8px 8px 0;
+    color: var(--text-2); font-size: 13px; line-height: 1.65;
+  }
+  .cite-ov-box {
+    margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--border);
+    display: flex; flex-direction: column; gap: 8px;
+  }
+  button.confirm-btn {
+    background: rgba(52, 211, 153, 0.14); border-color: rgba(52, 211, 153, 0.38); color: #6ee7b7;
+  }
+  button.confirm-btn:hover:not(:disabled) {
+    background: rgba(52, 211, 153, 0.24); border-color: var(--emerald); color: #fff;
+  }
 </style>
 </head>
 <body>
@@ -911,6 +954,10 @@ _DASHBOARD_HTML = r"""<!DOCTYPE html>
         </div>
         <div style="margin-bottom:10px;">
           <input id="ins-search" type="text" placeholder="按名称或专题搜索…" oninput="renderInsightsDocList()">
+        </div>
+        <div id="ins-school-filter-bar" class="ins-filter-bar" style="display:none;">
+          <label><input id="ins-hide-tail" type="checkbox" checked onchange="renderInsightsDocList()"> 隐藏长尾校（≤2条）</label>
+          <span id="ins-school-count-hint" class="muted"></span>
         </div>
         <div id="ins-doc-list" class="lib-list">
           <div class="empty-stage" style="min-height:220px;">加载中…</div>
@@ -1279,6 +1326,42 @@ _DASHBOARD_HTML = r"""<!DOCTYPE html>
   </div>
 </div>
 
+<!-- Citation Evidence & Quick-Override Modal -->
+<div id="cite-modal" class="modal-bg" onclick="if(event.target===this)closeCitationModal()">
+  <div class="modal" style="max-width:600px;">
+    <div class="row" style="justify-content:space-between;align-items:flex-start;margin-bottom:10px;">
+      <div class="row" style="gap:8px;align-items:center;">
+        <span id="cite-modal-id" class="cite-pill" style="cursor:default;">--</span>
+        <span id="cite-modal-entity" style="font-size:15.5px;font-weight:700;">断言详情</span>
+        <span id="cite-modal-ov-badge" class="badge" style="display:none;"></span>
+      </div>
+      <button class="sm ghost" onclick="closeCitationModal()" title="关闭">✕</button>
+    </div>
+    <div id="cite-modal-meta" class="chips" style="margin-bottom:10px;"></div>
+    <div id="cite-modal-body">
+      <div id="cite-modal-claim" style="font-size:13.5px;line-height:1.65;color:var(--text);"></div>
+      <blockquote id="cite-modal-quote" class="cite-quote" style="display:none;"></blockquote>
+      <div id="cite-modal-ov-info" style="display:none;font-size:12px;color:var(--text-2);margin-top:6px;"></div>
+      <div id="cite-modal-error" class="notice err" style="display:none;"></div>
+    </div>
+    <div class="cite-ov-box">
+      <div class="field">
+        <label>快速人工核实 / 备注（可选）</label>
+        <input id="cite-ov-note" type="text" placeholder="如：官网 2026-12 公告已确认">
+      </div>
+      <div class="row" style="justify-content:space-between;gap:8px;">
+        <button id="cite-open-transcript-btn" class="sm" onclick="openTranscriptFromCite()" style="display:none;">查看原场次逐字稿</button>
+        <div class="row" style="gap:6px;margin-left:auto;">
+          <button id="cite-ov-del-btn" class="sm danger" onclick="deleteQuickOverride()" style="display:none;">撤销裁决</button>
+          <button id="cite-ov-confirm-btn" class="sm confirm-btn" onclick="submitQuickOverride('confirmed')">已证实</button>
+          <button id="cite-ov-refute-btn" class="sm danger" onclick="submitQuickOverride('refuted')">已辟谣</button>
+          <button class="sm" onclick="closeCitationModal()">关闭</button>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
 <div id="toast-wrap" class="toast-wrap"></div>
 
 <script>
@@ -1312,6 +1395,8 @@ let selectedInsDoc = null; // {category, name}
 let insCurrentMd = '';
 let insMdRawMode = false;
 let insPollTimer = null;
+let currentCiteId = '';
+let currentCiteData = null;
 let settingsLoaded = false;
 let clearKeyPending = false;
 let pollTimer = null;
@@ -1530,6 +1615,45 @@ function renderMarkdownSafe(md) {
   return html;
 }
 function renderMarkdown(md) { return renderMarkdownSafe(md); }
+
+function linkifyCitations(html) {
+  if (!html) return '';
+  const tpl = document.createElement('template');
+  tpl.innerHTML = String(html);
+  const re = /\[([A-Za-z][A-Za-z0-9]*-\d+)\]/g;
+  const walk = node => {
+    if (node.nodeType === Node.TEXT_NODE) {
+      const txt = node.nodeValue || '';
+      if (!re.test(txt)) return;
+      re.lastIndex = 0;
+      const frag = document.createDocumentFragment();
+      let last = 0;
+      let m;
+      while ((m = re.exec(txt)) !== null) {
+        if (m.index > last) frag.appendChild(document.createTextNode(txt.slice(last, m.index)));
+        const id = m[1];
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'cite-pill';
+        btn.dataset.citeId = id;
+        btn.title = '点击查看原文证据与核实';
+        btn.textContent = `[${id}]`;
+        frag.appendChild(btn);
+        last = re.lastIndex;
+      }
+      if (last < txt.length) frag.appendChild(document.createTextNode(txt.slice(last)));
+      node.parentNode.replaceChild(frag, node);
+      return;
+    }
+    if (node.nodeType === Node.ELEMENT_NODE || node.nodeType === Node.DOCUMENT_FRAGMENT_NODE) {
+      const tag = node.tagName ? node.tagName.toUpperCase() : '';
+      if (['CODE', 'PRE', 'BUTTON', 'A', 'SCRIPT', 'STYLE'].includes(tag)) return;
+      Array.from(node.childNodes).forEach(walk);
+    }
+  };
+  walk(tpl.content);
+  return tpl.innerHTML;
+}
 
 /* ---------- Top Tab Navigation ---------- */
 function switchTab(tab, pushHash = true) {
@@ -2161,12 +2285,27 @@ function renderInsightsDocList() {
   const box = document.getElementById('ins-doc-list');
   const q = (document.getElementById('ins-search').value || '').trim().toLowerCase();
   const list = insDocs[insCategory] || [];
-  const filtered = q
+  const filterBar = document.getElementById('ins-school-filter-bar');
+  const hideTailEl = document.getElementById('ins-hide-tail');
+  const countHint = document.getElementById('ins-school-count-hint');
+  const isSchools = insCategory === 'schools';
+  const hideTail = !!(hideTailEl && hideTailEl.checked);
+  if (filterBar) filterBar.style.display = isSchools ? 'flex' : 'none';
+
+  let filtered = q
     ? list.filter(d => (d.title || '').toLowerCase().includes(q) || (d.name || '').toLowerCase().includes(q))
     : list;
+  if (isSchools && !q && hideTail) {
+    filtered = filtered.filter(d => (d.rows || 0) >= 3);
+  }
+  if (countHint && isSchools) {
+    countHint.textContent = `显示 ${filtered.length} / ${list.length}`;
+  }
   if (!filtered.length) {
     box.innerHTML = `<div class="empty-stage" style="min-height:220px;">${
-      list.length ? '没有匹配的档案条目。' : '当前分类暂无内容，请先点击「增量分析新场次」。'
+      list.length
+        ? (isSchools && !q && hideTail ? '当前均为长尾校（≤2条），取消勾选上方过滤可查看全部。' : '没有匹配的档案条目。')
+        : '当前分类暂无内容，请先点击「增量分析新场次」。'
     }</div>`;
     return;
   }
@@ -2209,7 +2348,7 @@ async function openInsightsDoc(category, name) {
     const chips = [category, doc.filename || name, fmtKB(doc.size_bytes || 0)];
     if (item && item.conflicts > 0) chips.push(`待核验冲突: ${item.conflicts}`);
     document.getElementById('ins-det-meta').innerHTML = chips.map(c => `<span class="chip">${esc(c)}</span>`).join('');
-    document.getElementById('ins-md-rendered').innerHTML = renderMarkdown(insCurrentMd);
+    document.getElementById('ins-md-rendered').innerHTML = linkifyCitations(renderMarkdown(insCurrentMd));
     document.getElementById('ins-md-raw').textContent = insCurrentMd || '（文件为空）';
   } catch (e) {
     insCurrentMd = '';
@@ -2315,12 +2454,12 @@ async function askInsights() {
     if (r.matched_count) head.push(`<span class="chip">命中 ${r.matched_count} 条</span>`);
     if (r.model) head.push(`<span class="chip mono">${esc(r.model)}</span>`);
     if ((r.invalid_ids || []).length) head.push(`<span class="badge badge-conflict">非法引用 ${r.invalid_ids.length}</span>`);
-    const answerHtml = renderMarkdownSafe(r.answer || '（无回答）');
+    const answerHtml = linkifyCitations(renderMarkdownSafe(r.answer || '（无回答）'));
     const citeHtml = cites.length ? `<details style="margin-top:8px;">
       <summary style="cursor:pointer;font-size:12.5px;color:var(--text-2);">引用证据（${cites.length} 条）</summary>
       <div style="margin-top:6px;display:flex;flex-direction:column;gap:6px;">
         ${cites.map(c => `<div class="job-card" style="cursor:default;">
-          <div class="job-top"><span class="job-title" style="font-size:12.5px;">[${esc(c.id || '')}] ${esc(c.entity || '')}（${esc(c.attr || '')}）</span></div>
+          <div class="job-top"><span class="job-title" style="font-size:12.5px;">${c.id ? `<button type="button" class="cite-pill" data-cite-id="${esc(c.id)}" title="点击查看原文证据与核实">[${esc(c.id)}]</button> ` : ''}${esc(c.entity || '')}（${esc(c.attr || '')}）</span></div>
           <div class="job-meta"><span>${esc(c.date || '')}</span><span>${esc(c.channel || '')}</span></div>
           <div style="font-size:12.5px;margin-top:4px;">${esc(c.claim || '')}</div>
           ${c.quote ? `<div style="font-size:12px;color:var(--muted);margin-top:4px;">原文：${esc(c.quote)}</div>` : ''}
@@ -2328,7 +2467,7 @@ async function askInsights() {
       </div>
     </details>` : '';
     box.innerHTML = `<div class="chips" style="margin-bottom:6px;">${head.join('')}</div>
-      <div class="reader-box" style="padding:10px 12px;">${answerHtml}</div>${citeHtml}`;
+      <div class="reader-box md-prose" style="padding:10px 12px;max-width:none;">${answerHtml}</div>${citeHtml}`;
   } catch (e) {
     box.innerHTML = `<div class="notice err">${esc(e.message)}</div>`;
   } finally {
@@ -2415,6 +2554,192 @@ async function deleteOverride(key, label = '') {
       if (selectedInsDoc) await openInsightsDoc(selectedInsDoc.category, selectedInsDoc.name);
     }
   } catch (e) { toast(e.message, 'err'); }
+}
+
+document.addEventListener('click', e => {
+  const pill = e.target && e.target.closest ? e.target.closest('.cite-pill[data-cite-id]') : null;
+  if (!pill) return;
+  const id = pill.getAttribute('data-cite-id') || '';
+  if (!id) return;
+  e.preventDefault();
+  openCitationModal(id);
+});
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape') {
+    const cm = document.getElementById('cite-modal');
+    if (cm && cm.classList.contains('open')) closeCitationModal();
+  }
+});
+
+async function openCitationModal(id) {
+  currentCiteId = String(id || '').trim();
+  currentCiteData = null;
+  if (!currentCiteId) return;
+  const modal = document.getElementById('cite-modal');
+  const idEl = document.getElementById('cite-modal-id');
+  const entEl = document.getElementById('cite-modal-entity');
+  const ovBadge = document.getElementById('cite-modal-ov-badge');
+  const metaEl = document.getElementById('cite-modal-meta');
+  const claimEl = document.getElementById('cite-modal-claim');
+  const quoteEl = document.getElementById('cite-modal-quote');
+  const ovInfoEl = document.getElementById('cite-modal-ov-info');
+  const errEl = document.getElementById('cite-modal-error');
+  const noteEl = document.getElementById('cite-ov-note');
+  const trBtn = document.getElementById('cite-open-transcript-btn');
+  const delBtn = document.getElementById('cite-ov-del-btn');
+  const confirmBtn = document.getElementById('cite-ov-confirm-btn');
+  const refuteBtn = document.getElementById('cite-ov-refute-btn');
+
+  idEl.textContent = `[${currentCiteId}]`;
+  entEl.textContent = '正在加载断言…';
+  ovBadge.style.display = 'none';
+  metaEl.innerHTML = '';
+  claimEl.textContent = '';
+  quoteEl.style.display = 'none';
+  quoteEl.textContent = '';
+  ovInfoEl.style.display = 'none';
+  ovInfoEl.textContent = '';
+  errEl.style.display = 'none';
+  errEl.textContent = '';
+  noteEl.value = '';
+  trBtn.style.display = 'none';
+  delBtn.style.display = 'none';
+  confirmBtn.disabled = true;
+  refuteBtn.disabled = true;
+  modal.classList.add('open');
+
+  try {
+    const data = await api(`/api/insights/assertions/${encodeURIComponent(currentCiteId)}`);
+    currentCiteData = data;
+    const anc = data.anchor || {};
+    idEl.textContent = `[${data.id || currentCiteId}]`;
+    entEl.textContent = [data.entity, data.attr].filter(Boolean).join(' · ') || '断言详情';
+    const chips = [];
+    if (data.attr) chips.push(`属性: ${data.attr}`);
+    if (anc.date) chips.push(`日期: ${anc.date}`);
+    if (anc.channel) chips.push(`频道: ${anc.channel}`);
+    if (anc.transcript_ts) chips.push(`时间点: ${anc.transcript_ts}`);
+    if (data.confidence) chips.push(`置信度: ${data.confidence}`);
+    if (data.period) chips.push(`周期: ${data.period}`);
+    if (data.target_year) chips.push(`目标年份: ${data.target_year}`);
+    metaEl.innerHTML = chips.map(c => `<span class="chip">${esc(c)}</span>`).join('');
+    claimEl.textContent = data.claim || '（无断言内容）';
+    if (anc.quote) {
+      quoteEl.textContent = anc.quote;
+      quoteEl.style.display = '';
+    }
+    const ov = data.override;
+    if (ov && ov.status) {
+      const isRef = ov.status === 'refuted';
+      ovBadge.className = 'badge ' + (isRef ? 'st-recording' : 'st-completed');
+      ovBadge.textContent = isRef ? '已辟谣' : '已证实';
+      ovBadge.style.display = '';
+      const parts = [];
+      if (ov.note) parts.push(`备注：${ov.note}`);
+      if (ov.updated_at) parts.push(`更新于 ${ov.updated_at}`);
+      if (parts.length) {
+        ovInfoEl.textContent = parts.join(' · ');
+        ovInfoEl.style.display = '';
+      }
+      noteEl.value = ov.note || '';
+      delBtn.style.display = '';
+    }
+    trBtn.style.display = anc.session ? '' : 'none';
+    confirmBtn.disabled = false;
+    refuteBtn.disabled = false;
+  } catch (e) {
+    entEl.textContent = '加载失败';
+    errEl.textContent = e.message || '未找到该断言详情';
+    errEl.style.display = '';
+  }
+}
+
+function closeCitationModal() {
+  document.getElementById('cite-modal').classList.remove('open');
+}
+
+async function openTranscriptFromCite() {
+  const anc = (currentCiteData && currentCiteData.anchor) || {};
+  const session = String(anc.session || '').trim();
+  if (!session) return toast('该断言缺少来源场次信息', 'err');
+  if (!libItems.length) {
+    await refreshLibrary();
+  }
+  let hit = libItems.find(it => it.stem === session);
+  if (!hit) {
+    const jHit = jobs.find(j => {
+      const parts = String(j.md_path || '').split(/[/\\]/).filter(Boolean);
+      const stem = parts.length >= 2 ? parts[parts.length - 2] : '';
+      return stem === session || j.title === session;
+    });
+    if (jHit) {
+      const parts = String(jHit.md_path || '').split(/[/\\]/).filter(Boolean);
+      const jStem = parts.length >= 2 ? parts[parts.length - 2] : '';
+      hit = libItems.find(it => it.stem === jStem) || libItems.find(it => it.title === jHit.title);
+      if (!hit && jHit.id) {
+        closeCitationModal();
+        switchTab('workspace');
+        await selectJob(jHit.id);
+        return;
+      }
+    }
+  }
+  if (!hit) {
+    return toast(`未在文件库中找到对应场次逐字稿：${session}`, 'err');
+  }
+  closeCitationModal();
+  switchTab('library');
+  await openLibItem(hit.stem);
+}
+
+async function submitQuickOverride(status) {
+  if (!currentCiteId) return;
+  const note = (document.getElementById('cite-ov-note').value || '').trim();
+  const confirmBtn = document.getElementById('cite-ov-confirm-btn');
+  const refuteBtn = document.getElementById('cite-ov-refute-btn');
+  const delBtn = document.getElementById('cite-ov-del-btn');
+  confirmBtn.disabled = true; refuteBtn.disabled = true; delBtn.disabled = true;
+  try {
+    await api('/api/insights/overrides', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({id: currentCiteId, status, note}),
+    });
+    toast(`已标记 ${currentCiteId} 为「${status === 'refuted' ? '已辟谣' : '已证实'}」`);
+    await openCitationModal(currentCiteId);
+    await refreshInsights();
+    if (selectedInsDoc) await openInsightsDoc(selectedInsDoc.category, selectedInsDoc.name);
+  } catch (e) {
+    toast(e.message, 'err');
+    confirmBtn.disabled = false; refuteBtn.disabled = false; delBtn.disabled = false;
+  }
+}
+
+async function deleteQuickOverride() {
+  if (!currentCiteId) return;
+  const ov = (currentCiteData && currentCiteData.override) || {};
+  const key = ov.identity || currentCiteId;
+  const confirmBtn = document.getElementById('cite-ov-confirm-btn');
+  const refuteBtn = document.getElementById('cite-ov-refute-btn');
+  const delBtn = document.getElementById('cite-ov-del-btn');
+  confirmBtn.disabled = true; refuteBtn.disabled = true; delBtn.disabled = true;
+  try {
+    const r = await api(`/api/insights/overrides/${encodeURIComponent(key)}`, {method: 'DELETE'});
+    if (r && r.ambiguous) {
+      toast(`匹配到多条同名裁决，未删除：${currentCiteId}`, 'err');
+    } else if (r && r.deleted === false) {
+      toast(`未找到该裁决记录：${currentCiteId}`, 'err');
+    } else {
+      toast(`已撤销裁决：${currentCiteId}`);
+      await openCitationModal(currentCiteId);
+      await refreshInsights();
+      if (selectedInsDoc) await openInsightsDoc(selectedInsDoc.category, selectedInsDoc.name);
+    }
+  } catch (e) {
+    toast(e.message, 'err');
+  } finally {
+    confirmBtn.disabled = false; refuteBtn.disabled = false; delBtn.disabled = false;
+  }
 }
 
 /* ---------- Storage & Cleanup Tab ---------- */
@@ -3178,6 +3503,13 @@ def create_app(
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.get("/api/insights/assertions/{assertion_id}")
+    def api_insights_get_assertion(assertion_id: str):
+        item = insights_svc.get_assertion(assertion_id)
+        if item is None:
+            raise HTTPException(status_code=404, detail=f"未找到断言：{assertion_id}")
+        return item
 
     @app.get("/api/insights/overrides")
     def api_insights_list_overrides():

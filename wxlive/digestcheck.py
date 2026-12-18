@@ -383,9 +383,12 @@ class DigestReport:
     placeholder_digest: bool = False    # 总结是「(要点整理失败…)」占位符
     # LLM 侧报告的截断/失败（来自 `meta.text.digest`）。三态：
     #   ""        —— 没拿到这个信号（老产物）
-    #   "soft"    —— 撞了续写上限，但五个章节齐全、结尾正常 → 疑似误报
-    #   "hard"    —— 续写用尽且章节缺失/占位符 → 真的不完整
+    #   "soft"    —— 仅撞了续写上限，但五个章节齐全、结尾正常 → 疑似误报
+    #   "hard"    —— 续写用尽且章节缺失/占位符，或存在实际分块失败（HTTP/超时/异常等）
     truncation: str = ""
+    # 非纯续写截断的真实分块失败原因（如 HTTP 502 / 超时 / 异常），
+    # 一旦非空即视为硬失败（不可被「五章节齐全」洗白）。
+    failed_chunks: list[str] = field(default_factory=list)
 
     @property
     def ok(self) -> bool:
@@ -394,6 +397,7 @@ class DigestReport:
             or self.missing_sections
             or self.ratio_suspicious == "low"
             or self.truncation == "hard"
+            or self.failed_chunks
             or self.stitched_numbers
         )
 
@@ -417,7 +421,13 @@ class DigestReport:
             parts.append(f"长度比异常（{self.ratio:.0%}）")
         if self.stitched_numbers:
             parts.append("跨段拼接数字：" + "、".join(self.stitched_numbers))
-        if self.truncation == "hard":
+        if self.failed_chunks:
+            head = self.failed_chunks[0]
+            tail = " 等" if len(self.failed_chunks) > 1 else ""
+            parts.append(f"分块摘要失败 {len(self.failed_chunks)} 块（{head}{tail}）")
+        if self.truncation == "hard" and (
+            not self.failed_chunks or self.missing_sections or self.placeholder_digest
+        ):
             parts.append("摘要被截断且章节不全")
         elif self.truncation == "soft":
             parts.append("撞了续写上限但章节齐全（疑似误报）")
@@ -438,7 +448,27 @@ class DigestReport:
             **({"ratio_suspicious": self.ratio_suspicious} if self.ratio_suspicious else {}),
             **({"placeholder_digest": True} if self.placeholder_digest else {}),
             **({"truncation": self.truncation} if self.truncation else {}),
+            **({"failed_chunks": len(self.failed_chunks)} if self.failed_chunks else {}),
         }
+
+
+_TRUNCATION_ONLY_MARKERS = ("续写", "仍被截断", "truncated")
+_CHUNK_FAILURE_MARKERS = (
+    "失败", "异常", "超时", "错误", "http", "error", "timeout",
+    "timed out", "exception", "502", "500", "503", "504", "429",
+    "gateway", "connection", "reset", "refused", "eof", "ssl", "fail",
+)
+
+
+def _is_pure_truncation_notice(msg: str) -> bool:
+    """判断 failed_chunks 条目是否仅为「续写次数用尽仍被截断」提示（无真实报错）。"""
+    s = (msg or "").strip()
+    if not s:
+        return True
+    low = s.lower()
+    if any(marker in low for marker in _CHUNK_FAILURE_MARKERS):
+        return False
+    return any(marker in low for marker in _TRUNCATION_ONLY_MARKERS)
 
 
 def _section_texts(digest: str) -> dict[str, str]:
@@ -547,13 +577,25 @@ def check_digest(md_text: str, *, max_numbers: int = 8,
     rep.derived_numbers = derived[:max_numbers]
     rep.unverified_numbers = [n for n in missing if n not in derived_set][:max_numbers]
 
-    # ---- LLM 侧截断信号（见函数注释的三态说明）----
+    # ---- LLM 侧截断/分块失败信号（见函数注释的三态说明）----
     if digest_stats:
+        raw_chunks = [
+            str(item).strip()
+            for item in (digest_stats.get("failed_chunks") or [])
+            if str(item).strip()
+        ]
+        rep.failed_chunks = [
+            item for item in raw_chunks if not _is_pure_truncation_notice(item)
+        ]
         flagged = (digest_stats.get("ok") is False
-                   or bool(digest_stats.get("failed_chunks"))
+                   or bool(raw_chunks)
                    or bool(digest_stats.get("truncated")))
-        if flagged:
-            # 章节缺失 / 占位符 → 真的不完整；否则只是撞了续写上限
+        if rep.failed_chunks:
+            # 真实分块失败（HTTP 502 / 超时 / 异常等）导致片段丢失，
+            # 即使其余分块拼出了五个标题，也不能被「章节齐全」洗白成 soft。
+            rep.truncation = "hard"
+        elif flagged:
+            # 仅续写截断信号：章节缺失/占位符 → hard；否则视为撞续写上限的 soft
             incomplete = bool(rep.missing_sections or rep.placeholder_digest)
             rep.truncation = "hard" if incomplete else "soft"
     return rep

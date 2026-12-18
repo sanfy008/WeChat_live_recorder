@@ -28,8 +28,8 @@ def test_assign_ids_is_stable_under_input_order():
 
 
 def test_conflict_detected_on_disjoint_numbers():
-    rows = [_row("华实学费每学期4.2万", attr="费用", numbers=["4.2"]),
-            _row("华实学费每学期6万", attr="费用", numbers=["6"])]
+    rows = [_row("华实学费每学期4.2万", attr="费用", numbers=["4.2"], session="s1"),
+            _row("华实学费每学期6万", attr="费用", numbers=["6"], session="s2")]
     pairs = profile.find_conflicts(rows)
     assert pairs and "数字互斥" in pairs[0][2]
 
@@ -147,19 +147,19 @@ def test_enriched_line_displays_year_channel_ts_and_override():
 
 
 def test_sub_topic_suppresses_false_conflict_but_keeps_same_sub_topic():
-    r1 = {**_row("华实费用每学期4.2万", attr="费用", numbers=["4.2"]), "sub_topic": "学费"}
-    r2 = {**_row("华实费用每学期0.3万", attr="费用", numbers=["0.3"]), "sub_topic": " 报名费 "}
+    r1 = {**_row("华实费用每学期4.2万", attr="费用", numbers=["4.2"], session="s1"), "sub_topic": "学费"}
+    r2 = {**_row("华实费用每学期0.3万", attr="费用", numbers=["0.3"], session="s2"), "sub_topic": " 报名费 "}
     assert profile.find_conflicts([r1, r2]) == []
 
-    r3 = {**_row("华实费用每学期4.5万", attr="费用", numbers=["4.5"]), "sub_topic": " 学费 "}
+    r3 = {**_row("华实费用每学期4.5万", attr="费用", numbers=["4.5"], session="s2"), "sub_topic": " 学费 "}
     pairs = profile.find_conflicts([r1, r3])
     assert len(pairs) == 1
     assert "数字互斥" in pairs[0][2]
 
 
 def test_cross_year_conflict_labeled_as_cross_cohort_change():
-    r1 = {**_row("华实学费每学期4.2万", attr="费用", numbers=["4.2"]), "target_year": "2025"}
-    r2 = {**_row("华实学费每学期4.8万", attr="费用", numbers=["4.8"]), "target_year": "2026"}
+    r1 = {**_row("华实学费每学期4.2万", attr="费用", numbers=["4.2"], session="s1"), "target_year": "2025"}
+    r2 = {**_row("华实学费每学期4.8万", attr="费用", numbers=["4.8"], session="s2"), "target_year": "2026"}
     pairs = profile.find_conflicts([r1, r2])
     assert len(pairs) == 1
     reason = pairs[0][2]
@@ -167,8 +167,8 @@ def test_cross_year_conflict_labeled_as_cross_cohort_change():
     assert "数字互斥" not in reason
 
     # Also works when normalized from period
-    p1 = {**_row("华实学费每学期4.2万", attr="费用", numbers=["4.2"]), "period": "25年"}
-    p2 = {**_row("华实学费每学期4.8万", attr="费用", numbers=["4.8"]), "period": "26届"}
+    p1 = {**_row("华实学费每学期4.2万", attr="费用", numbers=["4.2"], session="s1"), "period": "25年"}
+    p2 = {**_row("华实学费每学期4.8万", attr="费用", numbers=["4.8"], session="s2"), "period": "26届"}
     pairs2 = profile.find_conflicts([p1, p2])
     assert len(pairs2) == 1
     assert "跨届变化 (2025→2026)" in pairs2[0][2]
@@ -347,3 +347,101 @@ def test_suspect_entities_flags_dynamic_resolved_school_not_in_curated_catalog()
     assert len(out) == 1
     assert out[0]["key"] == "从化六中"
     assert any("目录外·仅 1 条" in reason for reason in out[0]["reasons"])
+
+
+def test_is_meta_chatter_identifies_filler_but_preserves_facts():
+    assert profile.is_meta_chatter("本场直播回应了家长关心的培文外国语招生录取问题。") is True
+    assert profile.is_meta_chatter("本场主要围绕广州实验中学2026招生数据展开。") is True
+    assert profile.is_meta_chatter("本场涉及广州实验中学2026自招数据。") is True
+    assert profile.is_meta_chatter("直播回应了广附招生录取相关问题。") is True
+
+    assert profile.is_meta_chatter("直播中拿华附作师资比较，称师资强于天省。") is False
+    assert profile.is_meta_chatter("本场直播回应了培文外国语学费4.5万的问题。") is False
+    assert profile.is_meta_chatter("本场提及华附3月15日开放日安排。") is False
+    assert profile.is_meta_chatter("本场讨论了华附今年取消密考、全面实行摇号。") is False
+    assert profile.is_meta_chatter("华附今年学费4.5万，不含住宿费。") is False
+
+
+def test_dedupe_similar_cross_attr_and_priority():
+    # Pass 2: 同场跨 attr 近重复（>=8 bigrams 且 containment >= 0.80），优先保留非 meta-chatter 与具体 attr
+    r_vague = _row("华实学费每学期4.2万元，包含部分杂费", attr="风险", session="s1", conf="high")
+    r_concrete = _row("华实学费每学期4.2万元，包含部分杂费与学杂", attr="费用", session="s1", conf="high")
+    kept, merged = profile.dedupe_similar([r_vague, r_concrete])
+    assert len(kept) == 1 and len(merged) == 1
+    assert kept[0]["attr"] == "费用"
+
+    # 同场共享非空 transcript_ts 且 containment >= 0.60 合并
+    r_ts1 = {
+        **_row("培文今年学费4.5万且走读可选", attr="费用", session="s1", conf="mid"),
+        "anchor": {"session": "s1", "transcript_ts": "10:00-10:30", "quote": "q1"},
+    }
+    r_ts2 = {
+        **_row("培文今年学费4.5万且走读可选，整体定位偏中上", attr="定位", session="s1", conf="high"),
+        "anchor": {"session": "s1", "transcript_ts": "10:00-10:30", "quote": "q2"},
+    }
+    kept2, merged2 = profile.dedupe_similar([r_ts1, r_ts2])
+    assert len(kept2) == 1 and len(merged2) == 1
+    assert kept2[0]["confidence"] == "high"
+
+
+def test_find_conflicts_suppresses_same_session_unit_mismatch_and_neutral_negation():
+    # 1. 同场次近重复（containment >= 0.55）不判冲突
+    same_sess = [
+        _row("华实今年招生计划稳定，不提供跨区补录名额", attr="门槛", session="s1"),
+        _row("华实今年招生计划稳定，提供跨区摇号机会", attr="门槛", session="s1"),
+    ]
+    assert profile.find_conflicts(same_sess) == []
+
+    # 2. '6万' vs '6' 不触发数字互斥，但 '6万' vs '6千' 仍报冲突
+    unit_equiv = [
+        _row("培文外国语每年学费6万左右", attr="费用", numbers=["6万"], session="s1"),
+        _row("培文外国语每年学费6万元", attr="费用", numbers=["6"], session="s2"),
+    ]
+    assert profile.find_conflicts(unit_equiv) == []
+
+    unit_bare_equiv = [
+        _row("培文外国语每年学费6万", attr="费用", numbers=["6万"], session="s1"),
+        _row("培文外国语每年学费约6w", attr="费用", numbers=["6"], session="s2"),
+    ]
+    assert profile.find_conflicts(unit_bare_equiv) == []
+
+    unit_real_diff = [
+        _row("培文外国语每年学费6万", attr="费用", numbers=["6万"], session="s1"),
+        _row("培文外国语每年学费6千", attr="费用", numbers=["6千"], session="s2"),
+    ]
+    pairs_diff = profile.find_conflicts(unit_real_diff)
+    assert len(pairs_diff) == 1 and "数字互斥" in pairs_diff[0][2]
+
+    # 3. 中性复合词（有无/是否/不错/不确定等）不误触「一正一反」
+    neutral_pairs = [
+        _row("广附今年有无门槛密考还在观望", attr="门槛", session="s1"),
+        _row("广附今年门槛密考具体看杯赛证书", attr="门槛", session="s2"),
+    ]
+    assert profile.find_conflicts(neutral_pairs) == []
+
+    real_opp = [
+        _row("广附今年无门槛密考", attr="门槛", session="s1"),
+        _row("广附今年有门槛密考", attr="门槛", session="s2"),
+    ]
+    opp_pairs = profile.find_conflicts(real_opp)
+    assert len(opp_pairs) == 1 and "一正一反" in opp_pairs[0][2]
+
+
+def test_render_location_summary_skips_meta_chatter_and_low_conf():
+    rows = profile.assign_ids([
+        _row("本场涉及华实2026招生。", attr="定位", conf="high", session="s1"),
+        _row("华实走读管理偏宽松。", attr="定位", conf="low", session="s2"),
+        _row("华实是天河区头部民办初中，管理偏鸡娃型。", attr="定位", conf="high", session="s3"),
+    ], "HS")
+    text = profile.render(ENT, rows, profile.ProfileStats(3, 3, 0, {}))
+    loc_section = text.split("## 定位速览", 1)[1].split("## ", 1)[0]
+    assert "天河区头部民办初中" in loc_section
+    assert "本场涉及" not in loc_section
+
+    # 全为低质量/元叙述时仍正常兜底
+    fallback_rows = profile.assign_ids([
+        _row("本场涉及华实2026招生。", attr="定位", conf="low", session="s1"),
+    ], "HS")
+    text_fb = profile.render(ENT, fallback_rows, profile.ProfileStats(1, 1, 0, {}))
+    assert "## 定位速览" in text_fb
+    assert "本场涉及华实2026招生" in text_fb.split("## 定位速览", 1)[1].split("## ", 1)[0]

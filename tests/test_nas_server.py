@@ -2167,3 +2167,60 @@ def test_insights_ui_delete_override_uses_identity_and_handles_responses(tmp_pat
     finally:
         runner.shutdown()
 
+
+def test_insights_assertion_detail_route_and_ui_ux(tmp_path: Path, monkeypatch):
+    """GET /api/insights/assertions/{id} 返回详情或 404；首页包含引用胶囊、证据弹窗与长尾校过滤。"""
+    runner = _mk_runner(tmp_path)
+    try:
+        app = create_app(runner=runner)
+        svc = app.state.insights_service
+
+        sample = {
+            "id": "HF-107",
+            "kind": "school",
+            "entity": "华附",
+            "attr": "定位",
+            "claim": "华附今年继续面向全省招生。",
+            "confidence": "high",
+            "numbers": [],
+            "period": None,
+            "target_year": 2026,
+            "anchor": {
+                "session": "20261217_190000_华附专场_stream",
+                "date": "2026-12-17",
+                "channel": "小林升学",
+                "quote": "华附今年还是面向全省招生。",
+                "transcript_ts": "1:22:15-1:22:21",
+            },
+            "override": None,
+        }
+
+        monkeypatch.setattr(
+            svc,
+            "get_assertion",
+            lambda aid: sample if aid == "HF-107" else None,
+            raising=False,
+        )
+
+        with TestClient(app) as client:
+            r_ok = client.get("/api/insights/assertions/HF-107")
+            assert r_ok.status_code == 200, r_ok.text
+            j_ok = r_ok.json()
+            assert j_ok["id"] == "HF-107"
+            assert j_ok["entity"] == "华附"
+            assert j_ok["anchor"]["transcript_ts"] == "1:22:15-1:22:21"
+
+            r_404 = client.get("/api/insights/assertions/HF-999")
+            assert r_404.status_code == 404
+            assert "HF-999" in r_404.json()["detail"]
+
+            html = client.get("/").text
+            assert "cite-pill" in html
+            assert "cite-modal" in html
+            assert "ins-hide-tail" in html
+            assert "openCitationModal" in html
+            assert "linkifyCitations" in html
+            assert "ins-school-filter-bar" in html
+    finally:
+        runner.shutdown()
+

@@ -1,0 +1,444 @@
+"""`scripts/export_review_pack.py` 单元测试。"""
+
+from __future__ import annotations
+
+import io
+import json
+import sys
+import zipfile
+from datetime import date, timedelta
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "scripts"))
+
+import export_review_pack as E  # noqa: E402
+
+
+def _make_row(
+    rid: str,
+    entity: str,
+    claim: str,
+    *,
+    kind: str = "school",
+    attr: str = "定位",
+    session: str = "20261210_200000_小林小道_stream",
+    date_str: str = "2026-12-10",
+    channel: str = "小林小道",
+    confidence: str = "mid",
+    period: str = "",
+    target_year: str = "",
+) -> dict:
+    row: dict = {
+        "id": rid,
+        "kind": kind,
+        "entity": entity,
+        "attr": attr,
+        "claim": claim,
+        "confidence": confidence,
+        "anchor": {
+            "session": session,
+            "date": date_str,
+            "channel": channel,
+        },
+    }
+    if period:
+        row["period"] = period
+    if target_year:
+        row["target_year"] = target_year
+    return row
+
+
+def test_is_meta_chatter_filters_only_empty_chatter():
+    assert E.is_meta_chatter("本场直播主要围绕小升初择校展开讨论")
+    assert E.is_meta_chatter("本场回应了家长关心的民办学校摇号问题")
+    assert E.is_meta_chatter("本场涉及华附、省实等多所重点校")
+    assert E.is_meta_chatter("本场直播提及了2026年小升初相关话题")
+    assert E.is_meta_chatter("本场讨论了英语与简历规划")
+
+    # 含具体数字或事实结论的不得误杀
+    assert not E.is_meta_chatter("本场提及华附民办方向学费每年约3.8万元")
+    assert not E.is_meta_chatter("本场直播回应广附今年扩招至500人，710分以上可投简历")
+    assert not E.is_meta_chatter("本场提及华附今年取消住宿名额")
+    assert not E.is_meta_chatter("华附奥校面向全市招生，今年拟招约200人")
+
+
+def test_dedupe_claims_same_entity_session_and_cross_session():
+    rows = [
+        _make_row("HF-001", "华附", "华附今年学费预计每学期三点八万左右", confidence="low"),
+        _make_row("HF-002", "华附", "华附今年学费预计每学期三点八万", confidence="high"),
+        _make_row("HF-003", "华附", "华附学校整体加工能力非常强，出口稳居第一梯队", confidence="mid"),
+        # 不同场次，相同断言不应合并
+        _make_row(
+            "HF-004",
+            "华附",
+            "华附今年学费预计每学期三点八万",
+            session="20261215_200000_粤知升初_stream",
+            date_str="2026-12-15",
+            channel="粤知升初",
+            confidence="high",
+        ),
+        # 不同学校，相同表述不应合并
+        _make_row("SS-001", "省实", "华附今年学费预计每学期三点八万", confidence="high"),
+    ]
+    kept, merged = E.dedupe_claims(rows, threshold=0.65)
+    assert merged == 1
+    kept_ids = {r["id"] for r in kept}
+    # HF-002 (high) 胜出 HF-001 (low)
+    assert "HF-002" in kept_ids
+    assert "HF-001" not in kept_ids
+    assert {"HF-003", "HF-004", "SS-001"}.issubset(kept_ids)
+
+
+def test_extract_digest_only_strips_raw_transcripts():
+    # 新布局：AI 要点在前，逐字稿在后
+    new_layout = (
+        "# AI 整理要点\n\n"
+        "## 一句话概括\n本场聚焦华附与白省招生动态。\n\n"
+        "---\n\n"
+        "# 微信直播逐字稿\n\n"
+        "[00:01] 大家好我是主播，这里是很长的原始口语逐字稿SECRET_RAW_1。\n"
+    )
+    dig1 = E.extract_digest_only(new_layout)
+    assert "本场聚焦华附与白省招生动态" in dig1
+    assert "SECRET_RAW_1" not in dig1
+    assert "微信直播逐字稿" not in dig1
+
+    # 旧布局：逐字稿在前，AI 要点在后
+    old_layout = (
+        "# 微信直播逐字稿\n\n"
+        "00:01-00:40 原始逐字稿内容 SECRET_RAW_2\n\n"
+        "---\n\n"
+        "# AI 整理要点\n\n"
+        "## 一句话概括\n旧布局提炼要点。\n"
+    )
+    dig2 = E.extract_digest_only(old_layout)
+    assert "旧布局提炼要点" in dig2
+    assert "SECRET_RAW_2" not in dig2
+
+    # 简版标题布局：## 逐字稿 / ## 原文
+    alt_layout = (
+        "## 一句话概括\n白省宿位充足。\n\n"
+        "## 逐字稿\n这里是逐字稿 SECRET_RAW_3\n"
+    )
+    dig3 = E.extract_digest_only(alt_layout)
+    assert "白省宿位充足" in dig3
+    assert "SECRET_RAW_3" not in dig3
+
+    alt_layout2 = "## 主要话题\n寒假营安排。\n\n## 原文\n这里是原文 SECRET_RAW_4\n"
+    dig4 = E.extract_digest_only(alt_layout2)
+    assert "寒假营安排" in dig4
+    assert "SECRET_RAW_4" not in dig4
+
+    # 纯逐字稿无要点：必须返回空串
+    raw_only = "[00:01] 第一句\n[00:10] 第二句\n[00:20] 第三句\n[00:30] 第四句\n"
+    assert E.extract_digest_only(raw_only) == ""
+
+
+def test_is_actionable_calendar_filter():
+    # 有 period 或 target_year 或显式时间词 -> 保留
+    assert E.is_actionable_calendar(
+        _make_row("A-1", "华附", "开放简历投递", attr="招生动作", period="12月中旬")
+    )
+    assert E.is_actionable_calendar(
+        _make_row("A-2", "白省", "开始线上登记", attr="时间节点", target_year="2026")
+    )
+    assert E.is_actionable_calendar(
+        _make_row("A-3", "云城培英", "预计寒假组织研学活动", attr="招生动作")
+    )
+    assert E.is_actionable_calendar(
+        _make_row("A-4", "华实", "下周六上午举办校园开放日", attr="时间节点")
+    )
+
+    # 无时间/窗口/届别线索 -> 过滤
+    assert not E.is_actionable_calendar(
+        _make_row("A-5", "某校", "该校每年都会通过多渠道进行招生", attr="招生动作")
+    )
+    # 纯元话术 -> 过滤
+    assert not E.is_actionable_calendar(
+        _make_row("A-6", "密考与点招", "本场直播提及了寒假招生时间节点", attr="时间节点")
+    )
+    # 非日历 attr -> 过滤
+    assert not E.is_actionable_calendar(
+        _make_row("A-7", "华附", "2026年学费约4万元", attr="费用", target_year="2026")
+    )
+
+
+def test_local_nas_data_dir_export_end_to_end(tmp_path: Path):
+    ref_today = date(2026, 12, 18)
+    data_dir = tmp_path / "data"
+    insights_dir = data_dir / "insights"
+    briefs_dir = insights_dir / "briefs"
+    transcripts_dir = data_dir / "transcripts"
+    briefs_dir.mkdir(parents=True)
+    transcripts_dir.mkdir(parents=True)
+
+    # 7 份简报：6 份在 30 天内，1 份超期；应只选近 30 天最新的 5 份
+    for idx, delta in enumerate([1, 3, 6, 10, 15, 22, 45]):
+        d = (ref_today - timedelta(days=delta)).isoformat()
+        (briefs_dir / f"{d}.md").write_text(f"# 简报 {d}\n\n关键情报 #{idx} [HF-001]", encoding="utf-8")
+
+    # 2 场近期转录 + 1 场超期转录
+    d_new = (ref_today - timedelta(days=2)).strftime("%Y%m%d")
+    d_mid = (ref_today - timedelta(days=10)).strftime("%Y%m%d")
+    d_old = (ref_today - timedelta(days=45)).strftime("%Y%m%d")
+
+    s_new = f"{d_new}_200000_小林小道_stream"
+    (transcripts_dir / s_new).mkdir()
+    (transcripts_dir / s_new / f"{ref_today - timedelta(days=2)} 小林小道 - 冬令营观察.md").write_text(
+        "# AI 整理要点\n\n## 一句话概括\n最新场次纯要点。\n\n---\n\n# 微信直播逐字稿\n\nLEAK_NEW_RAW\n",
+        encoding="utf-8",
+    )
+
+    s_mid = f"{d_mid}_190000_粤知升初_stream"
+    (transcripts_dir / s_mid).mkdir()
+    (transcripts_dir / s_mid / f"{ref_today - timedelta(days=10)} 粤知升初 - 摇号解析.md").write_text(
+        "## 一句话概括\n次新场次要点。\n\n## 逐字稿\nLEAK_MID_RAW\n",
+        encoding="utf-8",
+    )
+
+    s_old = f"{d_old}_190000_老场次_stream"
+    (transcripts_dir / s_old).mkdir()
+    (transcripts_dir / s_old / f"{ref_today - timedelta(days=45)} 老场次.md").write_text(
+        "# AI 整理要点\n\n## 一句话概括\n超期场次不应出现。\n",
+        encoding="utf-8",
+    )
+
+    # 构造断言（含优先校、高频校、长尾校、元话术、近似重复、7 大专题、90 条日历以验 80 条上限）
+    rows: list[dict] = [
+        # 优先校：华附（2 条 < min_rows=3，但因 --schools 必须置顶收录）
+        _make_row("HF-001", "华附", "华附奥校面向全市拔尖生", attr="定位", date_str="2026-12-10", session="20261210_200000_小林_stream", channel="小林"),
+        _make_row("HF-002", "华附", "华附据传本周五开放密考简历投递", attr="招生动作", confidence="low", date_str="2026-12-16", session="20261216_200000_粤知_stream", channel="粤知"),
+        # 优先校：云城培英（1 条，且有 1 条近似重复应被去重 + 1 条元话术应被过滤）
+        _make_row("YCPY-001", "云城培英", "云城培英提供全寄宿管理，收费约3.6万/学期", attr="费用", date_str="2026-12-12", session="20261212_190000_小林_stream", channel="小林"),
+        _make_row("YCPY-002", "云城培英", "云城培英提供全寄宿管理，收费约3.6万", attr="费用", confidence="low", date_str="2026-12-12", session="20261212_190000_小林_stream", channel="小林"),
+        _make_row("YCPY-003", "云城培英", "本场直播主要围绕云城培英展开讨论", attr="定位", date_str="2026-12-12", session="20261212_190000_小林_stream", channel="小林"),
+        # 高频校：省实（3 条 >= min_rows=3，应自动收录）
+        _make_row("SS-001", "省实", "省实越秀本部走读为主", attr="住宿", date_str="2026-12-09", session="20261209_200000_小林_stream", channel="小林"),
+        _make_row("SS-002", "省实", "省实南山班数学竞赛生占比高", attr="班型", date_str="2026-12-11", session="20261211_200000_小林_stream", channel="小林"),
+        _make_row("SS-003", "省实", "省实中考高保率稳定在越秀前列", attr="成绩", date_str="2026-12-14", session="20261214_200000_粤知_stream", channel="粤知"),
+        # 高频校：广附（4 条 >= min_rows=3，但若 --top-schools 1 且省实只有 3 条，广附排在省实前，省实被截断）
+        _make_row("GF-001", "广附", "广附大学城住宿条件较好", attr="住宿", date_str="2026-12-05", session="20261205_200000_A_stream", channel="A"),
+        _make_row("GF-002", "广附", "广附国防班体测要求严格", attr="班型", date_str="2026-12-06", session="20261206_200000_A_stream", channel="A"),
+        _make_row("GF-003", "广附", "广附数学重拔尖竞赛", attr="门槛", date_str="2026-12-07", session="20261207_200000_B_stream", channel="B"),
+        _make_row("GF-004", "广附", "广附一模平均分表现亮眼", attr="成绩", date_str="2026-12-08", session="20261208_200000_B_stream", channel="B"),
+        # 长尾校：仅 2 条 < min_rows=3 且不在 --schools，应被过滤
+        _make_row("TAIL-001", "长尾某校", "长尾某校只有走读", attr="住宿"),
+        _make_row("TAIL-002", "长尾某校", "长尾某校学费2万", attr="费用"),
+        # 专题断言
+        _make_row("TMK-001", "密考与点招", "今年12月密考节奏比往年提前一周", kind="topic", attr="趋势判断", date_str="2026-12-15", session="20261215_200000_粤知_stream", channel="粤知"),
+        _make_row("TYH-001", "摇号与对口政策", "白云区民办摇号中签率约35%", kind="topic", attr="数据指标", date_str="2026-12-11", session="20261211_200000_小林_stream", channel="小林"),
+    ]
+
+    # 追加 85 条含时间线索的日历断言，验证 80 条上限
+    for i in range(85):
+        day = 1 + (i % 28)
+        rows.append(
+            _make_row(
+                f"CAL-{i:03d}",
+                "省实" if i % 2 == 0 else "广附",
+                f"2026年1月{day}日第{i}批开放日预约窗口开启",
+                attr="招生动作",
+                date_str=f"2026-12-{(i % 15) + 1:02d}",
+                session=f"202612{(i % 15) + 1:02d}_200000_测试{i}_stream",
+                channel="测试",
+                period="2026年1月",
+            )
+        )
+
+    (insights_dir / "all_assertions.jsonl").write_text(
+        "\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n",
+        encoding="utf-8",
+    )
+
+    out_dir = tmp_path / "pack"
+    stats = E.export_review_pack(
+        data_dir=data_dir,
+        days=30,
+        top_schools=1,
+        priority_schools=["华附", "白省", "云城培英", "华实"],
+        min_rows=3,
+        out_dir=out_dir,
+        max_digest_chars=120_000,
+        ref_date=ref_today,
+    )
+
+    assert len(stats) == 5
+    for fname in (
+        "01_overview_and_briefs.md",
+        "02_schools_pack.md",
+        "03_topics_pack.md",
+        "04_recent_digests.md",
+        "PROMPT_FOR_LLM.md",
+    ):
+        assert (out_dir / fname).is_file()
+
+    ov = (out_dir / "01_overview_and_briefs.md").read_text(encoding="utf-8")
+    assert "剔除纯元话术 1 条" in ov
+    assert "合并近重复 1 条" in ov
+    # 最新 5 份简报，第 6/7 份不应在内
+    assert "关键情报 #0" in ov
+    assert "关键情报 #4" in ov
+    assert "关键情报 #5" not in ov
+    assert "关键情报 #6" not in ov
+    # 日历最多 80 条
+    assert "最新 80 条" in ov
+    assert ov.count("[CAL-") + ov.count("[HF-002]") == 80
+
+    sc = (out_dir / "02_schools_pack.md").read_text(encoding="utf-8")
+    # 优先校全部出现且置顶（即便华附只有 2 条，白省/华实 0 条，云城培英 1 条）
+    p_hf = sc.index("## 华附（2 场 / 2 条）")
+    p_bs = sc.index("## 白省（0 场 / 0 条）")
+    p_yc = sc.index("## 云城培英（1 场 / 1 条）")
+    p_hs = sc.index("## 华实（0 场 / 0 条）")
+    assert p_hf < p_bs < p_yc < p_hs
+    # 广附 + 省实共 2 所，top_schools=1 只自动收录断言数最多的广附
+    assert "## 广附（" in sc
+    assert "## 省实（" not in sc
+    assert "## 长尾某校" not in sc
+    # 紧凑格式 & 低置信度 ⚠ & 元话术/重复已清洗
+    assert "- [HF-002] (2026-12-16｜粤知｜招生动作) 华附据传本周五开放密考简历投递 ⚠" in sc
+    assert sc.index("[HF-002]") < sc.index("[HF-001]")  # 日期倒序
+    assert "本场直播主要围绕云城培英展开讨论" not in sc
+    assert "[YCPY-002]" not in sc  # 与 YCPY-001 重复且长度更短/置信度更低被合并
+
+    tp = (out_dir / "03_topics_pack.md").read_text(encoding="utf-8")
+    for topic in E.DEFAULT_TOPIC_ORDER:
+        assert f"## {topic}（" in tp
+    assert "- [TMK-001] (2026-12-15｜粤知｜趋势判断) 今年12月密考节奏比往年提前一周" in tp
+
+    dg = (out_dir / "04_recent_digests.md").read_text(encoding="utf-8")
+    assert "最新场次纯要点" in dg
+    assert "次新场次要点" in dg
+    assert "超期场次不应出现" not in dg
+    assert "LEAK_NEW_RAW" not in dg
+    assert "LEAK_MID_RAW" not in dg
+    assert dg.index("2026-12-16") < dg.index("2026-12-08")
+
+    pr = (out_dir / "PROMPT_FOR_LLM.md").read_text(encoding="utf-8")
+    for kw in (
+        "【家庭与孩子画像（粘贴前请填）】",
+        "学籍/户籍区",
+        "年级",
+        "校内成绩",
+        "数学/英语竞赛证书",
+        "住宿接受度",
+        "民办预算",
+        "意向目标校",
+        "跨主播语义冲突终审",
+        "主播立场与商业带货滤镜",
+        "目标校横向对比矩阵",
+        "冲 / 稳 / 保",
+        "未来 30 天高优先级行动清单",
+        "严禁脱离给定材料编造数据",
+        "[ID]",
+    ):
+        assert kw in pr
+
+
+def test_unpacked_dir_and_max_digest_chars_cap(tmp_path: Path):
+    ref_today = date(2026, 12, 18)
+    unpacked = tmp_path / "unpacked_insights"
+    (unpacked / "transcripts").mkdir(parents=True)
+
+    rows = [
+        _make_row("HS-001", "华实", "华实今年小升初稳居天河民办第一梯队", attr="定位"),
+    ]
+    (unpacked / "all_assertions.jsonl").write_text(
+        json.dumps(rows[0], ensure_ascii=False) + "\n", encoding="utf-8"
+    )
+
+    # 3 份单场要点，每份 ~260 字，限制 max_digest_chars=350，应只保留最新 1 场
+    for delta, tag in [(1, "NEWEST"), (2, "MIDDLE"), (3, "OLDEST")]:
+        d_s = (ref_today - timedelta(days=delta)).strftime("%Y%m%d")
+        d_dash = (ref_today - timedelta(days=delta)).isoformat()
+        (unpacked / "transcripts" / f"{d_s}_200000_频道_{tag}.md").write_text(
+            f"## 一句话概括\n{tag}:" + ("测试内容" * 60) + "\n\n## 原文\nRAW_" + tag,
+            encoding="utf-8",
+        )
+        assert d_dash  # sanity
+
+    out_dir = tmp_path / "out_unpacked"
+    E.export_review_pack(
+        data_dir=unpacked,
+        days=30,
+        priority_schools=["华实"],
+        out_dir=out_dir,
+        max_digest_chars=350,
+        ref_date=ref_today,
+    )
+
+    dg = (out_dir / "04_recent_digests.md").read_text(encoding="utf-8")
+    assert "NEWEST:" in dg
+    assert "MIDDLE:" not in dg
+    assert "OLDEST:" not in dg
+    assert "RAW_NEWEST" not in dg
+
+
+def test_nas_mode_mocked_http_and_cli_summary(tmp_path: Path, monkeypatch, capsys):
+    today_str = date.today().strftime("%Y%m%d")
+    today_iso = date.today().isoformat()
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        row = _make_row(
+            "HF-001",
+            "华附",
+            "华附奥校招生计划稳定",
+            date_str=today_iso,
+            session=f"{today_str}_200000_小林_stream",
+            channel="小林",
+        )
+        zf.writestr("all_assertions.jsonl", json.dumps(row, ensure_ascii=False) + "\n")
+        zf.writestr(f"briefs/{today_iso}.md", "# 今日简报\n\n重点关注华附 [HF-001]\n")
+
+    zip_payload = buf.getvalue()
+    seen_tokens: list[str] = []
+
+    def fake_get_bytes(url: str, *, token: str = "", timeout: int = 60) -> bytes:
+        seen_tokens.append(token)
+        assert url.endswith("/api/insights/export")
+        return zip_payload
+
+    def fake_get_json(url: str, *, token: str = "", timeout: int = 30):
+        seen_tokens.append(token)
+        if url.endswith("/api/jobs"):
+            return {
+                "jobs": [
+                    {"id": f"{today_str}_200000_小林", "status": "completed", "title": f"{today_iso} 小林专场"},
+                    {"id": "20200101_100000_太旧", "status": "completed", "title": "太旧场次"},
+                    {"id": f"{today_str}_210000_未完成", "status": "recording", "title": "录制中"},
+                ]
+            }
+        if f"/api/jobs/{today_str}_200000_小林/transcript" in url:
+            return {
+                "md_text": "# AI 整理要点\n\n## 一句话概括\nNAS 直拉纯要点。\n\n# 微信直播逐字稿\n\nSHOULD_STRIP_RAW\n"
+            }
+        raise AssertionError(f"unexpected url: {url}")
+
+    monkeypatch.setattr(E, "_http_get_bytes", fake_get_bytes)
+    monkeypatch.setattr(E, "_http_get_json", fake_get_json)
+
+    out_dir = tmp_path / "nas_out"
+    rc = E.main([
+        "--base-url", "http://127.0.0.1:8910",
+        "--token", "secret-tok",
+        "--schools", "华附",
+        "--out", str(out_dir),
+    ])
+    assert rc == 0
+    assert seen_tokens and all(t == "secret-tok" for t in seen_tokens)
+
+    dg = (out_dir / "04_recent_digests.md").read_text(encoding="utf-8")
+    assert "NAS 直拉纯要点" in dg
+    assert "SHOULD_STRIP_RAW" not in dg
+    assert "太旧场次" not in dg
+
+    stdout = capsys.readouterr().out
+    assert "01_overview_and_briefs.md" in stdout
+    assert "PROMPT_FOR_LLM.md" in stdout
+    assert "预估Tokens" in stdout
+    assert "Gemini (1M):" in stdout
+    assert "DeepSeek (64K-128K):" in stdout

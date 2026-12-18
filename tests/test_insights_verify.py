@@ -587,3 +587,72 @@ def test_raw_alias_fallback_ignores_dynamically_registered_shorthand():
     res = verify.check_full_row(row, "- 暨大附考浅奥，WMO题居多。\n", r)
     assert res.ok, res.reason
     assert "raw_alias_in_quote" in res.flags
+
+
+def test_curated_schools_cross_campus_excludes_block_contamination():
+    """华附、省实、执信、广附、二中、六中、广雅、铁一、广外的分校/倒装别名不得污染本部。"""
+    r = _resolver()
+
+    hf_branches = [
+        "黄埔华附", "华附知识城", "知识城华附", "华附知识城校区",
+        "华附南沙", "南沙华附", "华附番禺", "番禺华附",
+        "天河华附", "华附京师", "华附博学", "华附春华",
+        "华附南山", "华附新世界", "太和华附", "海珠华附",
+    ]
+    for branch in hf_branches:
+        quote = f"{branch}今年新开两个实验班。"
+        res = verify.check_full_row(
+            _full_row("华附", quote, claim=f"{branch}新开实验班", attr="班型"),
+            f"- {quote}\n",
+            r,
+        )
+        assert not res.ok and res.reason == "excluded_alias", f"{branch} 误归入华附"
+
+    branch_cases = [
+        ("省实", "省实花都今年首年招生。"),
+        ("省实", "花都省实宿舍条件不错。"),
+        ("执信", "执信增城今年招收4个班。"),
+        ("执信", "增城执信属于民办还是公办。"),
+        ("广附", "广附南沙今年摇号人数较多。"),
+        ("广附", "南沙广附住宿环境较好。"),
+        ("广附", "广附荔湾今年整体稳定。"),
+        ("广附", "荔湾广附加工能力不错。"),
+        ("二中", "苏元二中今年出口成绩稳定。"),
+        ("二中", "天元二中位于南沙区。"),
+        ("六中", "六中花都今年开始招生。"),
+        ("六中", "花都六中宿舍条件不错。"),
+        ("六中", "六中万胜围今年热度较高。"),
+        ("广雅", "广雅花都今年整体不错。"),
+        ("广雅", "花都广雅今年分数线稳中有升。"),
+        ("铁一", "铁一白云今年宿舍管理严格。"),
+        ("铁一", "铁一番禺今年招生计划稳定。"),
+        ("广外", "广外增城今年开设外语特色班。"),
+        ("广外", "增城广外今年学费有所调整。"),
+    ]
+    for parent_key, quote in branch_cases:
+        res = verify.check_full_row(
+            _full_row(parent_key, quote, claim=quote[:-1], attr="定位"),
+            f"- {quote}\n",
+            r,
+        )
+        assert not res.ok and res.reason == "excluded_alias", f"{quote} 误归入 {parent_key}"
+
+    # 本部正向样本仍正常归属
+    positive_cases = [
+        ("华附", "华附奥校今年继续面向全省招生。"),
+        ("省实", "省实本部今年高分人数稳定。"),
+        ("执信", "执信本部在区庄附近。"),
+        ("广附", "大学城广附今年出口不错。"),
+        ("二中", "二中本部今年重高率稳定。"),
+        ("六中", "六中本部今年住宿生较多。"),
+        ("广雅", "荔湾广雅今年生源质量高。"),
+        ("铁一", "越秀铁一今年管理严格。"),
+        ("广外", "广州外国语今年招生计划稳定。"),
+    ]
+    for parent_key, quote in positive_cases:
+        res = verify.check_full_row(
+            _full_row(parent_key, quote, claim=quote[:-1], attr="定位"),
+            f"- {quote}\n",
+            r,
+        )
+        assert res.ok and res.entity_key == parent_key, f"{parent_key} 本部被误杀: {res.reason}"
