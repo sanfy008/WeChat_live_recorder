@@ -46,9 +46,11 @@ except Exception:  # noqa: BLE001
     _mdview = None
 
 try:
+    from wxlive.insights import profile as _profile
     from wxlive.insights import registry as _registry
     from wxlive.insights import schema as _schema
 except Exception:  # noqa: BLE001
+    _profile = None
     _registry = None
     _schema = None
 
@@ -218,11 +220,22 @@ def strip_citation_ids(text: str) -> str:
 
 def normalize_promo_evidence_level(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """导出侧兜底重标：防止单校宣讲/校长专访（含其衍生 topic 断言）被误标为 `官方口径`。"""
-    session_official_counts: dict[str, int] = defaultdict(int)
-    session_school_entities: dict[str, set[str]] = defaultdict(set)
+    out: list[dict[str, Any]] = []
     for row in rows:
         if not isinstance(row, dict):
             continue
+        copied = dict(row)
+        if isinstance(copied.get("anchor"), dict):
+            copied["anchor"] = dict(copied["anchor"])
+        out.append(copied)
+
+    if _profile is not None:
+        _profile.normalize_evidence_levels(out)
+        return out
+
+    session_official_counts: dict[str, int] = defaultdict(int)
+    session_school_entities: dict[str, set[str]] = defaultdict(set)
+    for row in out:
         ev = str(row.get("evidence_level") or "").strip()
         if ev != "官方口径":
             continue
@@ -245,11 +258,7 @@ def normalize_promo_evidence_level(rows: list[dict[str, Any]]) -> list[dict[str,
         if cnt >= 4 and len(session_school_entities.get(sess, ())) == 1
     }
 
-    out: list[dict[str, Any]] = []
-    for row in rows:
-        if not isinstance(row, dict):
-            continue
-        copied = dict(row)
+    for copied in out:
         ev = str(copied.get("evidence_level") or "").strip()
         if ev == "官方口径":
             sess = str((copied.get("anchor") or {}).get("session") or "").strip()
@@ -258,7 +267,6 @@ def normalize_promo_evidence_level(rows: list[dict[str, Any]]) -> list[dict[str,
             promo_hit = bool(_PROMO_CUES_RE.search(probe)) and not official_hit
             if (sess in single_school_promo_sessions and not official_hit) or promo_hit:
                 copied["evidence_level"] = "校方宣讲口播"
-        out.append(copied)
     return out
 
 
@@ -290,8 +298,11 @@ def _strip_session_suffix(session: str) -> str:
 def filter_off_topic_sessions(
     rows: list[dict[str, Any]],
     digests: list[SessionDigestItem] | None = None,
-) -> tuple[list[dict[str, Any]], list[SessionDigestItem], int]:
-    """复合过滤非广州升学/偏题场次，并同步剔除对应单场要点。"""
+) -> tuple[list[dict[str, Any]], list[SessionDigestItem], int, int]:
+    """复合过滤非广州升学/偏题场次，并同步剔除对应单场要点。
+
+    返回 `(kept_rows, kept_digests, off_topic_sessions_count, dropped_rows_count)`。
+    """
     valid_rows = [r for r in rows if isinstance(r, dict)]
     known_gz_schools = _build_known_gz_schools()
 
@@ -334,9 +345,10 @@ def filter_off_topic_sessions(
         r for r in valid_rows
         if str((r.get("anchor") or {}).get("session") or "").strip() not in off_topic_sessions
     ]
+    dropped_rows_count = len(valid_rows) - len(kept_rows)
 
     if digests is None:
-        return kept_rows, [], len(off_topic_sessions)
+        return kept_rows, [], len(off_topic_sessions), dropped_rows_count
 
     off_topic_stripped = {_strip_session_suffix(s) for s in off_topic_sessions}
     off_topic_meta: list[tuple[str, str, str]] = []
@@ -372,7 +384,7 @@ def filter_off_topic_sessions(
             continue
         kept_digests.append(d)
 
-    return kept_rows, kept_digests, len(off_topic_sessions)
+    return kept_rows, kept_digests, len(off_topic_sessions), dropped_rows_count
 
 
 def is_meta_chatter(claim: str) -> bool:
@@ -380,6 +392,8 @@ def is_meta_chatter(claim: str) -> bool:
     text = " ".join((claim or "").split())
     if not text:
         return True
+    if _profile is not None:
+        return bool(_profile.is_meta_chatter(text))
     if not _META_CHATTER_RE.match(text):
         return False
     without_year = _BARE_YEAR_RE.sub("", text)
@@ -998,7 +1012,8 @@ def _render_overview_and_briefs(
     raw_count: int,
     meta_filtered: int,
     dedup_merged: int,
-    off_topic_filtered: int = 0,
+    off_topic_sessions: int = 0,
+    off_topic_rows: int = 0,
     cleaned_rows: list[dict[str, Any]],
     selected_schools_count: int,
     total_schools_count: int,
@@ -1017,7 +1032,7 @@ def _render_overview_and_briefs(
         "## 语料统计",
         "",
         f"- 覆盖场次：{all_sessions} 场",
-        f"- 原始断言：{raw_count} 条 → 清洗去重后：{len(cleaned_rows)} 条（剔除纯元话术 {meta_filtered} 条，合并近重复 {dedup_merged} 条，剔除偏题/非广州场次 {off_topic_filtered} 条）",
+        f"- 原始断言：{raw_count} 条 → 清洗去重后：{len(cleaned_rows)} 条（剔除纯元话术 {meta_filtered} 条，合并近重复 {dedup_merged} 条，剔除偏题/非广州场次 {off_topic_sessions} 场 / {off_topic_rows} 条）",
         f"- 涉及学校：{total_schools_count} 所（本包精选入档 {selected_schools_count} 所）",
         f"- 政策/专题：{topic_count} 个",
         f"- 可行动招生时间节点：{len(calendar_rows)} 条",
@@ -1448,8 +1463,10 @@ def export_review_pack(
         raw_rows, briefs, digests = load_from_nas(eff_url, eff_tok, days=days, ref_date=today)
         source_label = f"NAS ({eff_url})"
 
+    valid_raw_count = sum(1 for r in raw_rows if isinstance(r, dict))
+
     # 偏题/非广州场次复合过滤
-    filtered_rows, digests, off_topic_filtered = filter_off_topic_sessions(raw_rows, digests)
+    filtered_rows, digests, off_topic_sessions, off_topic_rows = filter_off_topic_sessions(raw_rows, digests)
 
     # 清洗：过滤纯元话术
     non_meta_rows: list[dict[str, Any]] = []
@@ -1504,10 +1521,11 @@ def export_review_pack(
         now_str=now_str,
         source_label=source_label,
         days=days,
-        raw_count=len(raw_rows),
+        raw_count=valid_raw_count,
         meta_filtered=meta_filtered,
         dedup_merged=dedup_merged,
-        off_topic_filtered=off_topic_filtered,
+        off_topic_sessions=off_topic_sessions,
+        off_topic_rows=off_topic_rows,
         cleaned_rows=cleaned_rows,
         selected_schools_count=len(selected_schools),
         total_schools_count=len(school_groups),

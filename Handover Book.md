@@ -26,6 +26,12 @@
 
 **✅ Milestones Achieved（已达成）**
 
+- **[S-20261218] 周期深度复盘全链路（v0.6.2→v0.6.4：`ffd3322`、`f975c90` + Alma 7 项审查全量收口，NAS 镜像 `v0.6.4` 已三层验收）**：
+  ① **v0.6.2 数据净化 + Web 交互升级 + 本地复盘打包器（`ffd3322`）**：`digestcheck` 区分 502 真实丢块（`truncation="hard"`）与纯续写截断；`insights` 扩充排除表、过滤空洞元话术、修复假冲突、拆分可行动日历；Web 端新增可点击 `.cite-pill` 证据弹窗（支持一键确认/证伪与跳回逐字稿）及低频尾校折叠；新增 `scripts/export_review_pack.py`。
+  ② **v0.6.3 上游零碰撞收口 + 4 阶段 Hydrogen 深度复盘 v3（`f975c90`）**：`天执` 前缀 `TZX→TZ`、`stable_prefix` 强制字母首字符 + 6 位 SHA-1 消除 `E067C` 与数字前缀盲区；`check_full_row` 增加 `claim` 级 `exclude` 拦截并校正 `白省/省实永平`、`广外/广外外校`、`白雅/云雅`、`执信/执信智慧城` 边界；新增 `校方宣讲口播` 层级与单校专访自动降格；新增 `scripts/run_deep_review.py`（4 阶段 Map-Reduce、历史简报/`--baseline` 剥离旧 `[ID]`、Stage 2 逐批归属校验、Stage 4 默认 `medium` 推理与 P0/P1 商业隔离+公历锚定）及经官网核验的 `config/ground_truth_gz.md`。
+  ③ **v0.6.4 响应独立红队审查（Alma 7 项全收口）**：修复总览剔除偏题统计口径为 `场 / 条` 双计并加恒等式单测；导出侧直接复用 `profile.py` 单一真相源消除双写漂移；`run_deep_review.py` 引入输入包 `input_fingerprint` 校验防同日静默命中旧缓存；Stage 3 升级为真实场次日期溯源校验（`DATE-OK`）；`service.py` 孤立 `.md` 清理改为带空渲染守卫的安全归档至 `insights/_archived/`（且不入导出 ZIP）；`config/ground_truth_gz.md` 补齐 `穗教规字〔2025〕1号`、发布日、直达入口与强制复核周期。
+  ④ **真库验收**：本地全量 **1,060 passed**；NAS `v0.6.4` 三层验收全绿（**60/60 场完整、4,313 条断言、`verify-all` 0 问题、19 条 `校方宣讲口播`、0 重复/数字前缀、`_archived` 零泄漏**）。复盘：`docs/daily__pipeline_reviews/2026-12-18-retro.md`。
+
 - **[S-20261215] 文稿整理闭环（实体净化/时间戳/复盘简报/Ask问答）+ v6 词表同步 + 失败批补跑（`2936089..68c39d1` + `09@3dd34c3`，已推 `main` 并上线 NAS 镜像 `c74e09550116`）**：
   ① **单场整理与防误报（`2936089`、`c5e3564`）**：`build_digest` 约束实体口径并加确定性清洗（别名归一/合并重复/拆 `vs`/词表外标 `转写待核`/存疑点 ≤10 条），要求关键条目带 `[MM:SS]` 溯源与结论-条件-依据结构；`digestcheck` 支持中文数字/万单位比对、算式推导单列 `derived_numbers`、剥离时间戳防误报，12-07/10/11 三场假阳性归零且 12-02 `700.12` 拼接硬失败仍在；`fix_errors`/`suggest_title_parts` 切 SSE 流式 + 失败写 job log（顺手补齐 12-15 老胡场缺日期标题）。
   ② **红队纠偏 + 复盘简报与 Ask 闭环（`c5e3564`、`0980315`）**：否决「历史档案回注 `build_digest`（回环污染）」与「`superseded_by` 自动覆盖（违背多主播口径分歧现实）」；升级 `profile.py` 顶部「近期动态」与倒序含频道/内容时间线；新增 `insights/brief.py`（0 LLM 骨架保底 + AI 综合 + `BRIEF_MAX_TOKENS=16000` + `[ID]` 强校验且不误判 `[12-15]` 日期 + 四点闭环接入 Web/ZIP/CLI）与 `insights/ask.py`（零向量库两阶段检索 + `max_tokens=12000` + `[ID]` 校验 + 降级证据清单）。
@@ -1045,6 +1051,24 @@
   - 💡 Lesson: 可为空的 JSON 字段判真值不靠 `setdefault`；局部补跑必须按全量重算累计指标；全局子串替换词表必须过自动化门禁，绝不靠肉眼放行。
   - 📌 Evidence: 提交 `09@3dd34c3`、`14@861dbe4`；Gate3 实时拦截日志与 66 passed 回归用例。
 
+- **[FAIL-042] 单校专访降格规则漏扫 `topic` 轴，且同逻辑在服务端与导出脚本双写漂移** | Session: S-20261218 | 2026-12-18
+  - 🔧 Approach: 初版 `normalize_evidence_levels()` 仅统计 `kind == "school"` 且按 `(session, entity)` 计数，同时在 `scripts/export_review_pack.py` 复制了一份 `normalize_promo_evidence_level` 与 `is_meta_chatter`。
+  - 💥 Failure Reason: 培文总校长专访（`20261217` 小林升学）的 19 条误标 `官方口径` 中有 17 条落在 `topic` 轴、仅 2 条落在 `school` 轴，导致初版在真库中命中 0 条；随后修补时因双写被迫同步修改两处文件，还险些误伤同场引用官方梯度线的他校条目。
+  - 💡 Lesson: 涉及整场属性（如单校专访）的归一化必须按场次覆盖 `school + topic` 双轴并先排除明确引用官方文件词的条目；跨脚本共用规则必须统一 import `wxlive.insights.profile` 作为单一真相源，禁止复制粘贴。
+  - 📌 Evidence: NAS 实测 `校方宣讲口播` `0 → 19`、`培文外国语` `官方口径 2 → 0`；`tests/test_insights_service.py::test_no_fetch_rebuild_normalizes_evidence_levels_and_respects_override`。
+
+- **[FAIL-043] 复盘包统计口径混用“场/条”、缓存未校输入指纹且 Stage 3 空保护误显 `PASS`** | Session: S-20261218 | 2026-12-18
+  - 🔧 Approach: `filter_off_topic_sessions()` 返回被剔除场次数（5）直接格式化为“剔除 5 条”；`run_deep_review.py` 续跑仅判目标文件非空；Stage 3 因不要求 `[ID]` 导致 `citation_ok=True` 直接显示 `PASS`。
+  - 💥 Failure Reason: 被独立红队审查（Alma）抓出总览算式 `4201 - 4 - 0 - 5 ≠ 4057`（实为 5 场 140 条）；同日重导新包不带 `--force` 会静默复用旧报告；Stage 3 4815 字无任何溯源检验却挂绿灯。
+  - 💡 Lesson: ①凡输出过滤前后统计必配算术恒等式单测；②任何断点缓存必绑定输入文件 SHA-256 指纹；③不适用 `[ID]` 校验的阶段必须替换为真实可证伪的 `DATE-OK` 场次日期校验，严禁空保护显示 `PASS`。
+  - 📌 Evidence: `tests/test_export_review_pack.py::test_export_stats_accounting_identity`、`tests/test_run_deep_review.py::test_pack_fingerprint_invalidation_on_pack_change_and_missing_meta` 与 `test_stage3_date_grounding_gate_valid_hallucinated_and_zero_dates`。
+
+- **[FAIL-044] `TZX` 前缀冲突、16-bit 哈希碰撞与历史简报 `[ID]` 漂移穿透引用闸门** | Session: S-20261218 | 2026-12-18
+  - 🔧 Approach: `registry.py` 给 `天执` 与专题 `择校策略与家庭决策` 同时分配了 `TZX`；`stable_prefix()` 截 4 位 SHA-1 且允许数字首字符；`01_overview_and_briefs.md` 保留 3 期历史简报的旧 `[ID]` 并被 `extract_pack_ids()` 收进合法集。
+  - 💥 Failure Reason: 产生 34 条 `TZX` 跨轴撞号、`广州实验中学`/`南外实验` 撞 `E067C`、21 条数字前缀 ID 逃逸 `_CITE_RE`；历史简报 84% 旧编号已漂移却仍放行，引发 v2 报告错引 `[EE392-025]`。
+  - 💡 Lesson: 全目录前缀唯一性与字母首字符必须写进单测门禁；历史简报与 `--baseline` 输入下游前必须剥离旧 `[ID]`；分批聚合必须加逐批归属校验。
+  - 📌 Evidence: 提交 `f975c90`；220 实体目录唯一性单测 + NAS 全库 0 重复/0 数字前缀 + v3/v4 0 跨批越界。
+
 ### B4. 🏗️ Technical Debt Register
 
 见 Zone A3 的台账（DEBT-001 ~ DEBT-012）。此处不重复，保持单一事实来源。
@@ -1052,6 +1076,18 @@
 ---
 
 ## Zone C — Session Archive（冻结区，新快照在最上方）
+
+---
+
+### 📸 Session Snapshot: S-20261218 | v0.6.4 | 2026-12-18 23:50
+
+**Session Summary**: 围绕「NAS 近一个月直播解析质量评估 + 本地周期性深度复盘闭环」，全天完成四波演进并吸纳独立红队（Alma）7 项审查意见全量收口：
+
+1. **v0.6.2 数据净化、Web 交互升级与本地复盘打包器（`ffd3322`）**：修复 `digestcheck` 502 真丢块判据；上游 `insights` 扩充排除项/过滤元话术/修假冲突/拆可行动日历；Web 端上线 `.cite-pill` 证据弹窗与尾校过滤；新增 `scripts/export_review_pack.py`。
+2. **v0.6.3 上游零碰撞与 Hydrogen 4 阶段深度复盘 v3（`f975c90`）**：修复 `TZX` 碰撞（`天执→TZ`）、`stable_prefix` 字母首字符 + 6 位哈希、`check_full_row` `claim` 级排除拦截、易混校边界及 `校方宣讲口播` 单校专访降格；落地 `scripts/run_deep_review.py` 与 `config/ground_truth_gz.md`。
+3. **v0.6.4 响应 Alma 7 项审查全量收口**：① 统计口径改 `场 / 条` 双计并加恒等式单测；② 回写 `Handover Book.md`、`TODO.md`、`RESUME.md` 与 `2026-12-18-retro.md` 四件套；③ 复盘缓存绑定 `input_fingerprint` 防同日静默命中旧报告；④ 导出侧复用 `profile.py` 单一真相源；⑤ `ground_truth_gz.md` 补齐 `穗教规字〔2025〕1号`、发布日、直链与复核周期；⑥ `service.py` 孤立档案清理改带空渲染守卫的安全归档至 `_archived/`；⑦ Stage 3 空保护升级为真实 `DATE-OK` 场次日期校验。
+
+**终态验收**：本地全量 **1,060 passed**；NAS `v0.6.4` 三层验收全绿（**60/60 场完整、4,313 条断言、`verify-all` 0 问题、`_archived` 零泄漏**）；已基于最新 60 场数据重跑 v4 深度复盘。复盘：`docs/daily__pipeline_reviews/2026-12-18-retro.md`。
 
 ---
 

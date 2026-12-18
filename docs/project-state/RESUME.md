@@ -1,7 +1,7 @@
 ---
-updated: 2026-12-18T16:40:00+08:00
+updated: 2026-12-18T23:45:00+08:00
 session: S-20261218
-project_version: v0.6.3
+project_version: v0.6.4
 status: active
 evidence_level: verified
 ---
@@ -12,10 +12,10 @@ evidence_level: verified
 
 ## Current Contract
 
-- **本轮补充（S-20261218 晚，`v0.6.3`，NAS 镜像已重建并通过三层验收）**：
-  ① **上游 `wxlive/insights/` 零碰撞与边界收口**：`天执` 前缀 `TZX→TZ`（消除与专题 `择校策略与家庭决策` 的 34 条 ID 碰撞）；`stable_prefix()` 改为首字母强制校验 + 6 位 SHA-1（消除 `广州实验中学`/`南外实验` `E067C` 碰撞与 `41`/`113` 等数字前缀盲区）；`check_full_row()` 增加 `claim` 级 `exclude` 拦截；校正 `白省`/`省实永平`、`广外`/`广外外校`、`白雅`/`云雅`、`执信`/`执信智慧城` 边界；新增 `校方宣讲口播` 证据层级，并通过 `normalize_evidence_levels()` 按整场单一学校判定在零 LLM `no_fetch` 重算中自动将单校校长专访（19 条，覆盖 `school + topic` 双轴）从 `官方口径` 降格；
-  ② **本地 Hydrogen 4 阶段深度复盘流水线 v3 闭环**（`scripts/export_review_pack.py` + `scripts/run_deep_review.py` + `config/ground_truth_gz.md`）：历史简报与 `--baseline` 剥离旧 `[ID]` 防漂移、Stage 2 增加逐批引用归属校验、默认 `synthesis-effort=medium` 并强制 Stage 3↔1/2 交叉回注与 P0/P1 商业活动隔离及相对日期公历锚定；识别客座机构频道（`初心教育`/`崔老师`）并折叠 `深度探校VOD`，复合过滤 5 场 11-23 非广州偏题噪音同时完整保留 `粤哥讲升学` 98 条断言；落盘经核验的外部官方锚点 `config/ground_truth_gz.md` 并默认自动注入；
-  ③ **真库与全量测试验收**：本地全量 `1,056 passed`；NAS `v0.6.3` 8 文件 SHA-256 100% 匹配、`58/58` 场 `no_fetch` 重算 + `verify ok=True, bad=0`（4,201 条断言、0 重复/数字前缀、19 条 `校方宣讲口播`）；v3 Hydrogen 4 阶段实跑 4m18s 全部 `PASS`（1,024 `[ID]` 引用、0 非法 ID、0 跨批越界）。
+- **本轮补充（S-20261218，`v0.6.2→v0.6.4`，提交 `ffd3322`、`f975c90` + Alma 7 项审查全收口，NAS `v0.6.4` 已三层验收）**：
+  ① **上游 `wxlive/insights/` 零碰撞、边界收口与安全归档**：`天执` 前缀 `TZX→TZ`、`stable_prefix()` 强制字母开头 + 6 位 SHA-1（消除 `E067C` 碰撞与数字前缀盲区）；`check_full_row()` 增加 `claim` 级 `exclude` 拦截并校正 `白省/省实永平`、`广外/广外外校`、`白雅/云雅`、`执信/执信智慧城` 边界；新增 `校方宣讲口播` 层级，在零 LLM `no_fetch` 中按整场单一未命中官方词学校自动覆盖 `school + topic` 双轴降格；`service.py` 孤立 `.md` 清理改为带空渲染守卫的安全归档至 `insights/_archived/`（不入导出 ZIP）；
+  ② **本地 Hydrogen 4 阶段深度复盘流水线与 SSOT 加固**（`scripts/export_review_pack.py` + `scripts/run_deep_review.py` + `config/ground_truth_gz.md`）：总览偏题过滤按 `场 / 条` 双计并配算术恒等式单测；导出侧直接复用 `profile.py` 消除双写漂移；历史简报与 `--baseline` 剥离旧 `[ID]`；断点续跑绑定 `input_fingerprint` SHA-256 防同日静默复用旧结果；Stage 2 增加逐批归属校验、Stage 3 升级为真实 `DATE-OK` 场次日期校验、Stage 4 默认 `medium` 推理并强约束 P0/P1 商业隔离与公历锚定；`config/ground_truth_gz.md` 补齐 `穗教规字〔2025〕1号`、发布日、官方直达入口与强制复核周期；
+  ③ **真库与全量测试验收**：本地全量 `1,060 passed`；NAS `v0.6.4` 三层验收全绿（`60/60` 场零成本 `no_fetch` 重算、`verify ok=True, bad=0`、4,313 条断言、19 条 `校方宣讲口播`、0 重复/数字前缀、`_archived` 零泄漏）；四件套文档同步完毕（复盘：`docs/daily__pipeline_reviews/2026-12-18-retro.md`）。
 
 - **本轮补充（S-20261215 晚，主表 `09-WeChat_analysis@3dd34c3` + 14 仓 `861dbe4` / `4b35af3`，NAS 镜像 `c74e09550116`）**：
   ① **词表升至 v6 并单向同步**：基于 52 场全库 56,964 句零误伤核验，在 `09-WeChat_analysis/lexicon/xsc.json` 新增 **24 条**校名同音错形（`黄华路`/`白省`/`南沙朝阳`/`白云华新`/`京师`/`番雅`/`执鸿`/`天河华实`/`万胜围`/`军纪` 家族，门禁 Gate3 拦下与 `花广金狮` 撞子串的 `金狮` 并移入 `_待确认`）、**7 处**单校区合法简称（`荔广`/`名德`/`明德`/`绿翠`/`云英`/`军校`/`军纪`/`万胜围`）与 **7 项**待确认隔离；通过 `sync_lexicon.py` 4 项门禁（09 仓 34 passed、14 仓 224 passed）后单向同步并上线；

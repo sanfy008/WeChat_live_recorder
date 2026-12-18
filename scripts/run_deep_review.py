@@ -19,6 +19,7 @@ Magpie 网关（Hydrogen 路由）顺序执行 4 个阶段，并对每阶段产�
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import re
@@ -584,6 +585,72 @@ def _apply_citation_gate(
     return final_text, list(check.cited_ids), list(check.invalid_ids), bool(check.citation_ok)
 
 
+def compute_input_fingerprint(
+    pack_dir: Path,
+    *,
+    profile_text: str = "",
+    ground_truth_text: str = "",
+    baseline_text: str = "",
+    model: str = "",
+    effort: str = "",
+    synthesis_effort: str = "",
+    schools_per_batch: int = 13,
+) -> tuple[str, dict[str, str]]:
+    """计算输入复盘包与运行配置的 SHA-256 指纹，用于缓存失效检测。"""
+    pack_files_sha256: dict[str, str] = {}
+    pack_path = Path(pack_dir)
+    for fname in (*PACK_FILENAMES, *OPTIONAL_PACK_FILENAMES):
+        fpath = pack_path / fname
+        if fpath.is_file():
+            pack_files_sha256[fname] = hashlib.sha256(fpath.read_bytes()).hexdigest()
+
+    payload = {
+        "pack_files_sha256": pack_files_sha256,
+        "profile_sha256": hashlib.sha256(profile_text.encode("utf-8")).hexdigest(),
+        "ground_truth_sha256": hashlib.sha256(ground_truth_text.encode("utf-8")).hexdigest(),
+        "baseline_sha256": hashlib.sha256(baseline_text.encode("utf-8")).hexdigest(),
+        "model": model,
+        "effort": effort,
+        "synthesis_effort": synthesis_effort,
+        "schools_per_batch": int(schools_per_batch),
+    }
+    raw = json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest(), pack_files_sha256
+
+
+def validate_stage3_dates(text: str, digests_text: str) -> dict[str, Any]:
+    """校验 Stage 3 输出中引用的场次日期是否真实存在于 `04_recent_digests.md`。"""
+    valid_dates = set(re.findall(r"^##\s*(\d{4}-\d{2}-\d{2})\b", digests_text or "", flags=re.MULTILINE))
+    cited_dates = list(dict.fromkeys(re.findall(r"\b(20\d{2}-\d{2}-\d{2})\b", text or "")))
+    invalid_dates = [d for d in cited_dates if valid_dates and d not in valid_dates]
+    if valid_dates:
+        date_check_ok = len(cited_dates) > 0 and not invalid_dates
+    else:
+        date_check_ok = True
+    return {
+        "cited_dates": cited_dates,
+        "invalid_dates": invalid_dates,
+        "valid_dates_count": len(valid_dates),
+        "date_check_ok": date_check_ok,
+    }
+
+
+def _append_stage3_date_warning(text: str, invalid_dates: list[str], valid_dates_count: int) -> str:
+    if invalid_dates:
+        detail = (
+            f"以下引用日期未出现在输入单场要点标题中（共 {valid_dates_count} 场）："
+            + "、".join(invalid_dates)
+        )
+    else:
+        detail = f"未引用任何输入材料中的场次日期（共 {valid_dates_count} 场），无法核验场次溯源。"
+    return (
+        (text or "").rstrip()
+        + "\n\n---\n\n"
+        + "### ⚠ 场次日期溯源校验警示\n\n"
+        + f"{detail}\n"
+    )
+
+
 def _run_llm_stage(
     *,
     stage_key: str,
@@ -922,14 +989,21 @@ def _print_summary_table(stages_meta: dict[str, dict[str, Any]], out_dir: Path) 
     print(f"Deep review outputs -> {out_dir}")
     print(
         f"{'File':<34} {'Status':<8} {'Cached':<7} {'Chars':>8} "
-        f"{'Elapsed':>8} {'Cited':>6} {'Gate':<10} {'Model'}"
+        f"{'Elapsed':>8} {'Cited':>6} {'Gate':<13} {'Model'}"
     )
-    print("-" * 106)
+    print("-" * 109)
     for key in ("stage1", "stage2", "stage3", "stage4"):
         info = stages_meta.get(key) or {}
-        gate = "PASS" if info.get("citation_ok") else f"WARN({len(info.get('invalid_ids') or [])})"
         if info.get("status") != "ok":
             gate = "FAIL"
+        elif info.get("gate_type") == "date_check":
+            gate = (
+                f"DATE-OK({info.get('cited_dates_count', 0)})"
+                if info.get("citation_ok")
+                else f"DATE-WARN({len(info.get('invalid_dates') or [])})"
+            )
+        else:
+            gate = "PASS" if info.get("citation_ok") else f"WARN({len(info.get('invalid_ids') or [])})"
         print(
             f"{str(info.get('file') or STAGE_OUTPUT_FILES[key]):<34} "
             f"{str(info.get('status') or 'missing'):<8} "
@@ -937,7 +1011,7 @@ def _print_summary_table(stages_meta: dict[str, dict[str, Any]], out_dir: Path) 
             f"{int(info.get('chars') or 0):>8,} "
             f"{float(info.get('elapsed_seconds') or 0.0):>7.1f}s "
             f"{int(info.get('cited_count') or 0):>6} "
-            f"{gate:<10} "
+            f"{gate:<13} "
             f"{str(info.get('model') or '')}"
         )
 
@@ -1087,6 +1161,36 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     out_dir.mkdir(parents=True, exist_ok=True)
+    input_fingerprint, pack_files_sha256 = compute_input_fingerprint(
+        pack_dir,
+        profile_text=profile_text,
+        ground_truth_text=ground_truth_text,
+        baseline_text=baseline_text,
+        model=args.model,
+        effort=args.effort,
+        synthesis_effort=args.synthesis_effort,
+        schools_per_batch=args.schools_per_batch,
+    )
+
+    effective_force = bool(args.force)
+    if not effective_force:
+        has_stage_outputs = any((out_dir / fname).is_file() for fname in STAGE_OUTPUT_FILES.values()) or any(
+            out_dir.glob("_stage2_batch*.md")
+        )
+        if has_stage_outputs:
+            meta_path = out_dir / "audit_meta.json"
+            old_fp = ""
+            if meta_path.is_file():
+                try:
+                    old_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                    if isinstance(old_meta, dict):
+                        old_fp = str(old_meta.get("input_fingerprint") or "")
+                except (OSError, json.JSONDecodeError):
+                    old_fp = ""
+            if old_fp != input_fingerprint:
+                effective_force = True
+                print("[INFO] Input pack or config fingerprint changed; invalidating stale cache and re-running.")
+
     pacer = _CallPacer(args.gap_seconds)
     stages_meta: dict[str, dict[str, Any]] = {}
 
@@ -1097,7 +1201,7 @@ def main(argv: list[str] | None = None) -> int:
         cfg=cfg_pass13,
         max_tokens=args.max_tokens,
         valid_ids=valid_ids,
-        force=args.force,
+        force=effective_force,
         pacer=pacer,
     )
     stages_meta["stage1"] = s1_meta
@@ -1109,7 +1213,7 @@ def main(argv: list[str] | None = None) -> int:
         cfg=cfg_pass13,
         max_tokens=args.max_tokens,
         valid_ids=valid_ids,
-        force=args.force,
+        force=effective_force,
         pacer=pacer,
         ground_truth_text=ground_truth_text,
     )
@@ -1122,9 +1226,24 @@ def main(argv: list[str] | None = None) -> int:
         cfg=cfg_pass13,
         max_tokens=args.max_tokens,
         valid_ids=valid_ids,
-        force=args.force,
+        force=effective_force,
         pacer=pacer,
     )
+    if s3_meta.get("status") == "ok" and s3_text:
+        date_info = validate_stage3_dates(s3_text, digests_text)
+        if not date_info["date_check_ok"] and "场次日期溯源校验警示" not in s3_text:
+            s3_text = _append_stage3_date_warning(
+                s3_text,
+                date_info["invalid_dates"],
+                date_info["valid_dates_count"],
+            )
+            _atomic_write_text(out_dir / STAGE_OUTPUT_FILES["stage3"], s3_text + "\n")
+            s3_meta["chars"] = len(s3_text)
+        s3_meta["gate_type"] = "date_check"
+        s3_meta["cited_dates_count"] = len(date_info["cited_dates"])
+        s3_meta["invalid_dates"] = list(date_info["invalid_dates"])
+        s3_meta["date_check_ok"] = bool(date_info["date_check_ok"])
+        s3_meta["citation_ok"] = bool(s3_meta.get("citation_ok") and date_info["date_check_ok"])
     stages_meta["stage3"] = s3_meta
 
     if s1_text and s2_text and s3_text:
@@ -1143,7 +1262,7 @@ def main(argv: list[str] | None = None) -> int:
             cfg=cfg_pass4,
             max_tokens=args.max_tokens,
             valid_ids=valid_ids,
-            force=args.force,
+            force=effective_force,
             pacer=pacer,
         )
         stages_meta["stage4"] = s4_meta
@@ -1167,6 +1286,8 @@ def main(argv: list[str] | None = None) -> int:
         "timestamp": datetime.now().isoformat(timespec="seconds"),
         "pack_dir": str(pack_dir),
         "out_dir": str(out_dir),
+        "input_fingerprint": input_fingerprint,
+        "pack_files_sha256": pack_files_sha256,
         "profile": profile_path_str,
         "ground_truth": ground_truth_path_str,
         "baseline": baseline_path_str,

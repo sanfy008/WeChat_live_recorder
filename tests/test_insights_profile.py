@@ -354,12 +354,33 @@ def test_is_meta_chatter_identifies_filler_but_preserves_facts():
     assert profile.is_meta_chatter("本场主要围绕广州实验中学2026招生数据展开。") is True
     assert profile.is_meta_chatter("本场涉及广州实验中学2026自招数据。") is True
     assert profile.is_meta_chatter("直播回应了广附招生录取相关问题。") is True
+    assert profile.is_meta_chatter("本场直播主要围绕小升初择校展开讨论") is True
+    assert profile.is_meta_chatter("这场直播主要聊到民办学校摇号情况") is True
+    assert profile.is_meta_chatter("本场谈到了2026年小升初相关话题") is True
+    assert profile.is_meta_chatter("这场讲解了英语与简历规划") is True
+    assert profile.is_meta_chatter("本场介绍了多所重点校") is True
+    assert profile.is_meta_chatter("本场总结了家长关心的问题。") is True
+    assert profile.is_meta_chatter("这场主要聚焦民办初中小升初方向") is True
 
     assert profile.is_meta_chatter("直播中拿华附作师资比较，称师资强于天省。") is False
     assert profile.is_meta_chatter("本场直播回应了培文外国语学费4.5万的问题。") is False
     assert profile.is_meta_chatter("本场提及华附3月15日开放日安排。") is False
     assert profile.is_meta_chatter("本场讨论了华附今年取消密考、全面实行摇号。") is False
     assert profile.is_meta_chatter("华附今年学费4.5万，不含住宿费。") is False
+    assert profile.is_meta_chatter("本场直播回应广附今年扩招至500人，710分以上可投简历") is False
+    assert profile.is_meta_chatter("这场聊到华附今年缩招") is False
+    assert profile.is_meta_chatter("本场谈到某民办校今年涨价") is False
+    assert profile.is_meta_chatter("本场提及某校校车费降价") is False
+    assert profile.is_meta_chatter("本场讲解了该校提供免费午餐") is False
+    assert profile.is_meta_chatter("本场介绍了该校困难生学费全免") is False
+    assert profile.is_meta_chatter("这场围绕华附奥校面向全市招生") is False
+    assert profile.is_meta_chatter("本场提及该校今年面向全区摇号") is False
+    assert profile.is_meta_chatter("本场总结了网报即将截止") is False
+    assert profile.is_meta_chatter("本场聊到学校已开启报名") is False
+    assert profile.is_meta_chatter("本场提及招生平台正式启动") is False
+    assert profile.is_meta_chatter("本场谈到该校已开始提前签约") is False
+    assert profile.is_meta_chatter("本场聚焦该校已完成首批录取") is False
+    assert profile.is_meta_chatter("这场提及天河中学今年停招") is False
 
 
 def test_dedupe_similar_cross_attr_and_priority():

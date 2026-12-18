@@ -158,7 +158,7 @@ def test_is_actionable_calendar_filter():
     )
     # 纯元话术 -> 过滤
     assert not E.is_actionable_calendar(
-        _make_row("A-6", "密考与点招", "本场直播提及了寒假招生时间节点", attr="时间节点")
+        _make_row("A-6", "密考与点招", "本场直播提及了2026年招生时间节点", attr="时间节点")
     )
     # 非日历 attr -> 过滤
     assert not E.is_actionable_calendar(
@@ -744,7 +744,8 @@ def test_strip_citation_ids_and_historical_brief_drift_guard():
         raw_count=1,
         meta_filtered=0,
         dedup_merged=0,
-        off_topic_filtered=2,
+        off_topic_sessions=2,
+        off_topic_rows=15,
         cleaned_rows=[],
         selected_schools_count=0,
         total_schools_count=0,
@@ -752,7 +753,7 @@ def test_strip_citation_ids_and_historical_brief_drift_guard():
         briefs=briefs,
         calendar_rows=[],
     )
-    assert "剔除偏题/非广州场次 2 条" in ov
+    assert "剔除偏题/非广州场次 2 场 / 15 条" in ov
     assert "最新结论 [HF-001]。" in ov
     assert "[OLD-123]" not in ov
     assert "旧期结论。" in ov
@@ -973,8 +974,9 @@ def test_filter_off_topic_sessions_composite_edges():
         E.SessionDigestItem("20261210_100000_匿名家长_stream", "2026-12-10", "匿名家长", "保留2", channel="匿名家长"),
     ]
 
-    kept_rows, kept_digests, filtered_count = E.filter_off_topic_sessions(rows, digests)
-    assert filtered_count == 5
+    kept_rows, kept_digests, filtered_sessions, filtered_rows = E.filter_off_topic_sessions(rows, digests)
+    assert filtered_sessions == 5
+    assert filtered_rows == 7
     assert {r["id"] for r in kept_rows} == {"YG-1", "GZ-1", "KW-1", "KW-2"}
     assert {d.digest for d in kept_digests} == {"保留1", "保留2"}
 
@@ -996,3 +998,50 @@ def test_cli_ground_truth_auto_detect_and_no_ground_truth_flag(tmp_path: Path):
     out_no_gt = tmp_path / "out_no_gt"
     assert E.main(["--data-dir", str(data_dir), "--out", str(out_no_gt), "--no-ground-truth"]) == 0
     assert not (out_no_gt / "05_ground_truth.md").exists()
+
+
+def test_export_stats_accounting_identity(tmp_path: Path):
+    import re
+
+    ref_today = date(2026, 12, 18)
+    data_dir = tmp_path / "data"
+    (data_dir / "insights").mkdir(parents=True)
+
+    rows = [
+        # 2 场偏题/非广州场次，共 5 条断言
+        _make_row("OT-1", "北大附中", "海淀走读体验", session="20261210_100000_orig_1_stream", date_str="2026-12-10", channel="orig_1"),
+        _make_row("OT-2", "北大附小", "海淀小学课程", session="20261210_100000_orig_1_stream", date_str="2026-12-10", channel="orig_1"),
+        _make_row("OT-3", "北大幼儿园", "海淀早教", session="20261210_100000_orig_1_stream", date_str="2026-12-10", channel="orig_1"),
+        _make_row("OT-4", "英语机构", "背单词大招分享", session="20261211_100000_英语技巧_stream", date_str="2026-12-11", channel="英语技巧"),
+        _make_row("OT-5", "思维机构", "五天思维训练课", session="20261211_100000_英语技巧_stream", date_str="2026-12-11", channel="英语技巧"),
+        # 2 条纯元话术
+        _make_row("MC-1", "华附", "本场直播主要围绕华附展开讨论", session="20261212_200000_小林小道_stream", date_str="2026-12-12", channel="小林小道"),
+        _make_row("MC-2", "省实", "本场回应了省实相关问题", session="20261212_200000_小林小道_stream", date_str="2026-12-12", channel="小林小道"),
+        # 2 条近重复（合并 1 条）
+        _make_row("HF-1", "华附", "华附今年学费预计每学期三点八万元", attr="费用", confidence="high", session="20261212_200000_小林小道_stream", date_str="2026-12-12", channel="小林小道"),
+        _make_row("HF-2", "华附", "华附今年学费预计每学期三点八万", attr="费用", confidence="low", session="20261212_200000_小林小道_stream", date_str="2026-12-12", channel="小林小道"),
+        # 1 条有效保留
+        _make_row("SS-1", "省实", "省实越秀本部以走读为主", attr="住宿", session="20261213_200000_老胡侃升学_stream", date_str="2026-12-13", channel="老胡侃升学"),
+    ]
+    (data_dir / "insights" / "all_assertions.jsonl").write_text(
+        "\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n",
+        encoding="utf-8",
+    )
+
+    out_dir = tmp_path / "pack"
+    E.export_review_pack(
+        data_dir=data_dir,
+        days=30,
+        priority_schools=["华附", "省实"],
+        out_dir=out_dir,
+        ref_date=ref_today,
+    )
+    ov = (out_dir / "01_overview_and_briefs.md").read_text(encoding="utf-8")
+    m = re.search(
+        r"原始断言：(\d+) 条 → 清洗去重后：(\d+) 条（剔除纯元话术 (\d+) 条，合并近重复 (\d+) 条，剔除偏题/非广州场次 (\d+) 场 / (\d+) 条）",
+        ov,
+    )
+    assert m is not None, f"overview line missing: {ov}"
+    raw_c, cleaned_c, meta_c, dedup_c, ot_sess_c, ot_rows_c = map(int, m.groups())
+    assert (raw_c, meta_c, dedup_c, ot_sess_c, ot_rows_c, cleaned_c) == (10, 2, 1, 2, 5, 2)
+    assert raw_c - meta_c - dedup_c - ot_rows_c == cleaned_c

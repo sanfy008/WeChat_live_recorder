@@ -579,3 +579,138 @@ def test_prompts_contain_v3_rules() -> None:
     assert "严禁抹平 Stage 2 办学性质或收费冲突" in s4
     assert "核心数字 `[ID]` 零脱落" in s4
     assert "行动路线图公私隔离与日期锚定" in s4
+
+
+def test_pack_fingerprint_invalidation_on_pack_change_and_missing_meta(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    pack_dir = _create_synthetic_pack(tmp_path / "pack", school_count=2)
+    out_dir = tmp_path / "out_fp"
+    calls: list[str] = []
+
+    def _fake_stream(prompt: str, cfg, *, label: str, max_tokens: int = 24000):
+        calls.append(label)
+        if label == "stage3":
+            return "## 频道画像\n\n- 2026-12-18 老胡侃升学稳定输出。", "group/hydrogen", [], ""
+        return f"## {label}\n\n- 结论 [HF-001]。", "group/hydrogen", [], ""
+
+    monkeypatch.setattr(R, "_stream_complete", _fake_stream)
+
+    # 1. 首次运行写入各阶段产出与 audit_meta.json（含 input_fingerprint）
+    assert R.main(["--pack-dir", str(pack_dir), "--out", str(out_dir), "--gap-seconds", "0"]) == 0
+    assert len(calls) == 4
+    meta1 = json.loads((out_dir / "audit_meta.json").read_text(encoding="utf-8"))
+    fp1 = meta1["input_fingerprint"]
+    assert len(fp1) == 64
+    assert "02_schools_pack.md" in meta1["pack_files_sha256"]
+
+    # 2. 相同输入 + 匹配 audit_meta.json -> 命中缓存（0 LLM 调用）
+    calls.clear()
+    assert R.main(["--pack-dir", str(pack_dir), "--out", str(out_dir), "--gap-seconds", "0"]) == 0
+    assert calls == []
+
+    # 3. 修改 02_schools_pack.md（同 out_dir，不传 --force）-> 自动失效陈旧缓存并全量重跑
+    schools_file = pack_dir / "02_schools_pack.md"
+    schools_file.write_text(
+        schools_file.read_text(encoding="utf-8") + "\n- [SCH01-003] (2026-12-18｜老胡侃升学｜费用) 新增条目。\n",
+        encoding="utf-8",
+    )
+    calls.clear()
+    capsys.readouterr()
+    assert R.main(["--pack-dir", str(pack_dir), "--out", str(out_dir), "--gap-seconds", "0"]) == 0
+    out_log = capsys.readouterr().out
+    assert "Input pack or config fingerprint changed; invalidating stale cache and re-running." in out_log
+    assert calls == ["stage1", "stage2_batch1", "stage3", "stage4"]
+    meta2 = json.loads((out_dir / "audit_meta.json").read_text(encoding="utf-8"))
+    assert meta2["input_fingerprint"] != fp1
+    for key in ("stage1", "stage2", "stage3", "stage4"):
+        assert meta2["stages"][key]["cached"] is False
+
+    # 4. 删除 audit_meta.json 但保留阶段产物 -> 也必须触发缓存失效并重跑
+    (out_dir / "audit_meta.json").unlink()
+    calls.clear()
+    assert R.main(["--pack-dir", str(pack_dir), "--out", str(out_dir), "--gap-seconds", "0"]) == 0
+    assert calls == ["stage1", "stage2_batch1", "stage3", "stage4"]
+
+
+def test_stage3_date_grounding_gate_valid_hallucinated_and_zero_dates(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    pack_dir = _create_synthetic_pack(tmp_path / "pack", school_count=2)
+
+    # 1. 合法日期引用 -> DATE-OK(1)，citation_ok=True，无警示尾注
+    out_ok = tmp_path / "out_ok"
+
+    def _stream_valid(prompt: str, cfg, *, label: str, max_tokens: int = 24000):
+        if label == "stage3":
+            return "## 频道画像\n\n- 2026-12-18 老胡侃升学判断客观。", "group/hydrogen", [], ""
+        return f"## {label}\n\n- [HF-001]", "group/hydrogen", [], ""
+
+    monkeypatch.setattr(R, "_stream_complete", _stream_valid)
+    capsys.readouterr()
+    assert R.main(["--pack-dir", str(pack_dir), "--out", str(out_ok), "--gap-seconds", "0"]) == 0
+    stdout_ok = capsys.readouterr().out
+    assert "DATE-OK(1)" in stdout_ok
+    meta_ok = json.loads((out_ok / "audit_meta.json").read_text(encoding="utf-8"))
+    s3_ok = meta_ok["stages"]["stage3"]
+    assert s3_ok["gate_type"] == "date_check"
+    assert s3_ok["cited_dates_count"] == 1
+    assert s3_ok["invalid_dates"] == []
+    assert s3_ok["date_check_ok"] is True
+    assert s3_ok["citation_ok"] is True
+    assert "场次日期溯源校验警示" not in (out_ok / R.STAGE_OUTPUT_FILES["stage3"]).read_text(encoding="utf-8")
+
+    # 2. 幻觉日期 2026-11-01 -> DATE-WARN(1)，附加警示尾注，且缓存重加载不重复叠加尾注
+    out_bad = tmp_path / "out_bad"
+
+    def _stream_bad_date(prompt: str, cfg, *, label: str, max_tokens: int = 24000):
+        if label == "stage3":
+            return "## 频道画像\n\n- 2026-12-18 与幻觉日期 2026-11-01 对比。", "group/hydrogen", [], ""
+        return f"## {label}\n\n- [HF-001]", "group/hydrogen", [], ""
+
+    monkeypatch.setattr(R, "_stream_complete", _stream_bad_date)
+    capsys.readouterr()
+    assert R.main(["--pack-dir", str(pack_dir), "--out", str(out_bad), "--gap-seconds", "0"]) == 0
+    stdout_bad = capsys.readouterr().out
+    assert "DATE-WARN(1)" in stdout_bad
+    meta_bad = json.loads((out_bad / "audit_meta.json").read_text(encoding="utf-8"))
+    s3_bad = meta_bad["stages"]["stage3"]
+    assert s3_bad["gate_type"] == "date_check"
+    assert s3_bad["cited_dates_count"] == 2
+    assert s3_bad["invalid_dates"] == ["2026-11-01"]
+    assert s3_bad["date_check_ok"] is False
+    assert s3_bad["citation_ok"] is False
+    s3_bad_text = (out_bad / R.STAGE_OUTPUT_FILES["stage3"]).read_text(encoding="utf-8")
+    assert "### ⚠ 场次日期溯源校验警示" in s3_bad_text
+    assert "2026-11-01" in s3_bad_text
+
+    # 缓存重加载仍维持 DATE-WARN(1) 且不重复追加警示块
+    assert R.main(["--pack-dir", str(pack_dir), "--out", str(out_bad), "--gap-seconds", "0"]) == 0
+    s3_bad_reloaded = (out_bad / R.STAGE_OUTPUT_FILES["stage3"]).read_text(encoding="utf-8")
+    assert s3_bad_reloaded.count("场次日期溯源校验警示") == 1
+
+    # 3. 零日期引用 -> DATE-WARN(0)，附加警示尾注，不输出误导性 PASS
+    out_zero = tmp_path / "out_zero"
+
+    def _stream_zero_date(prompt: str, cfg, *, label: str, max_tokens: int = 24000):
+        if label == "stage3":
+            return "## 频道画像\n\n- 老胡侃升学总体风格偏稳健。", "group/hydrogen", [], ""
+        return f"## {label}\n\n- [HF-001]", "group/hydrogen", [], ""
+
+    monkeypatch.setattr(R, "_stream_complete", _stream_zero_date)
+    capsys.readouterr()
+    assert R.main(["--pack-dir", str(pack_dir), "--out", str(out_zero), "--gap-seconds", "0"]) == 0
+    stdout_zero = capsys.readouterr().out
+    assert "DATE-WARN(0)" in stdout_zero
+    meta_zero = json.loads((out_zero / "audit_meta.json").read_text(encoding="utf-8"))
+    s3_zero = meta_zero["stages"]["stage3"]
+    assert s3_zero["gate_type"] == "date_check"
+    assert s3_zero["cited_dates_count"] == 0
+    assert s3_zero["invalid_dates"] == []
+    assert s3_zero["date_check_ok"] is False
+    assert s3_zero["citation_ok"] is False
+    assert "### ⚠ 场次日期溯源校验警示" in (out_zero / R.STAGE_OUTPUT_FILES["stage3"]).read_text(encoding="utf-8")

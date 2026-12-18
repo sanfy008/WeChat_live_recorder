@@ -303,17 +303,25 @@ def aggregate_and_render(
         else:
             school_summaries.append(summary_item)
 
-    # 清理上次渲染遗留但本次已不存在的孤立档案文件
-    for rel_dir, expected_names in rendered_files.items():
-        sub_dir = root_dir / rel_dir
-        if not sub_dir.is_dir():
-            continue
-        for md_path in sub_dir.glob("*.md"):
-            if md_path.is_file() and md_path.name not in expected_names:
-                try:
-                    md_path.unlink(missing_ok=True)
-                except OSError:
-                    pass
+    # 安全归档上次渲染遗留但本次已不存在的孤立档案文件（空渲染或无断言时绝不清理）
+    archived_orphans: list[str] = []
+    if all_assigned_rows:
+        for rel_dir, expected_names in rendered_files.items():
+            if not expected_names:
+                continue
+            sub_dir = root_dir / rel_dir
+            if not sub_dir.is_dir():
+                continue
+            for md_path in sorted(sub_dir.glob("*.md")):
+                if md_path.is_file() and md_path.name not in expected_names:
+                    archive_dir = root_dir / "_archived" / rel_dir
+                    try:
+                        archive_dir.mkdir(parents=True, exist_ok=True)
+                        dst = archive_dir / md_path.name
+                        md_path.replace(dst)
+                        archived_orphans.append(f"{rel_dir}/{md_path.name}")
+                    except OSError:
+                        pass
 
     all_assigned_rows.sort(
         key=lambda r: (
@@ -425,6 +433,7 @@ def aggregate_and_render(
         "health": health,
         "schools": sorted(school_summaries, key=lambda x: (-x["sessions"], -x["rows"], x["key"])),
         "topics": sorted(topic_summaries, key=lambda x: (-x["rows"], x["key"])),
+        "archived_orphans": archived_orphans,
     }
     store.atomic_write_json(root_dir / "full_report.json", report_payload)
 
@@ -437,6 +446,7 @@ def aggregate_and_render(
         "report": report_payload,
         "index_path": index_path,
         "brief": brief_meta,
+        "archived_orphans": archived_orphans,
     }
 
 
@@ -986,9 +996,20 @@ class InsightsService:
 
             cancelled = self._cancel_event.is_set()
             brief_meta = (agg_result or {}).get("brief") or {}
+            archived_orphans = list((agg_result or {}).get("archived_orphans") or [])
             with self._lock:
                 self._state["current_session"] = ""
                 self._state["finished_at"] = _now_iso()
+                if archived_orphans:
+                    preview = "、".join(archived_orphans[:5])
+                    suffix = (
+                        f" 等共 {len(archived_orphans)} 个"
+                        if len(archived_orphans) > 5
+                        else f"（共 {len(archived_orphans)} 个）"
+                    )
+                    self._append_log_locked(
+                        f"已将孤立档案安全归档至 _archived：{preview}{suffix}"
+                    )
                 if brief_meta:
                     self._append_log_locked(
                         f"复盘简报已生成（mode={brief_meta.get('mode', '')}，"

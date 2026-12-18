@@ -924,16 +924,35 @@ def test_aggregate_and_render_removes_orphaned_markdown_and_get_assertion(
     )
     svc = InsightsService(runner)
 
+    topic_row = {
+        "kind": "topic",
+        "entity": "密考与点招",
+        "entity_raw": "密考与点招",
+        "attr": "趋势判断",
+        "sub_topic": "密考趋势",
+        "section": "## 密考与点招",
+        "claim": "密考节奏今年明显提前",
+        "numbers": [],
+        "period": "今年",
+        "evidence_level": "主播自述",
+        "confidence": "high",
+        "quote": "密考节奏今年明显提前",
+        "anchor": {"session": sess, "quote": "密考节奏今年明显提前"},
+    }
     store.write_full_session_rows(
         tmp_path,
         sess,
-        [_school_row("天河华实重点班均分721分", "成绩", ["721"], "天河华实重点班均分721分")],
+        [
+            _school_row("天河华实重点班均分721分", "成绩", ["721"], "天河华实重点班均分721分"),
+            topic_row,
+        ],
     )
-    # 预先写入孤立的旧学校/专题 md 文件
+    # 预先写入孤立的旧学校/专题 md 文件及同名旧归档，验证原子覆盖归档
     store.write_named_markdown(tmp_path, "schools/过时学校.md", "# 过时学校\n")
     store.write_named_markdown(tmp_path, "topics/过时专题.md", "# 过时专题\n")
+    store.write_named_markdown(tmp_path, "_archived/schools/过时学校.md", "# 更早的旧归档\n")
 
-    aggregate_and_render(
+    agg_res = aggregate_and_render(
         tmp_path,
         runner.transcripts_dir,
         registry.build_resolver(include_lexicon_tail=False),
@@ -941,8 +960,23 @@ def test_aggregate_and_render_removes_orphaned_markdown_and_get_assertion(
 
     root = store.root(tmp_path)
     assert (root / "schools" / "华实.md").is_file()
+    assert (root / "topics" / "密考与点招.md").is_file()
     assert not (root / "schools" / "过时学校.md").exists()
     assert not (root / "topics" / "过时专题.md").exists()
+    assert (root / "_archived" / "schools" / "过时学校.md").read_text(encoding="utf-8") == "# 过时学校\n"
+    assert (root / "_archived" / "topics" / "过时专题.md").read_text(encoding="utf-8") == "# 过时专题\n"
+    assert sorted(agg_res["archived_orphans"]) == ["schools/过时学校.md", "topics/过时专题.md"]
+
+    report_json = json.loads((root / "full_report.json").read_text(encoding="utf-8"))
+    assert sorted(report_json["archived_orphans"]) == ["schools/过时学校.md", "topics/过时专题.md"]
+
+    zip_bytes, _ = svc.export_zip()
+    with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
+        names = set(zf.namelist())
+        assert "schools/华实.md" in names
+        assert not any(n.startswith("_archived/") for n in names)
+        assert "schools/过时学校.md" not in names
+        assert "topics/过时专题.md" not in names
 
     # get_assertion: 大小写不敏感、无裁决时 override=None、有裁决时附带 override、不存在返回 None
     assert svc.get_assertion("") is None
@@ -962,6 +996,73 @@ def test_aggregate_and_render_removes_orphaned_markdown_and_get_assertion(
     assert got_ov["override"]["note"] == "官网核实一致"
     assert got_ov["override"]["identity"].startswith("ov:")
     assert got_ov["override"]["updated_at"]
+
+
+def test_aggregate_and_render_skips_orphan_archiving_on_empty_render(
+    tmp_path: Path,
+) -> None:
+    from wxlive.insights import registry
+    from wxlive.insights.service import aggregate_and_render
+
+    runner = FakeRunner(tmp_path)
+    root = store.root(tmp_path)
+    store.write_named_markdown(tmp_path, "schools/华实.md", "# 华实旧档案\n")
+    store.write_named_markdown(tmp_path, "topics/旧专题.md", "# 旧专题\n")
+
+    # 1. 完全空渲染（all_assigned_rows 为空）：不得归档或删除任何现有学校/专题档案
+    res_empty = aggregate_and_render(
+        tmp_path,
+        runner.transcripts_dir,
+        registry.build_resolver(include_lexicon_tail=False),
+    )
+    assert res_empty["archived_orphans"] == []
+    assert (root / "schools" / "华实.md").read_text(encoding="utf-8") == "# 华实旧档案\n"
+    assert (root / "topics" / "旧专题.md").read_text(encoding="utf-8") == "# 旧专题\n"
+    assert not (root / "_archived").exists()
+
+    # 2. 单侧空渲染（仅有专题断言，schools expected_names 为空）：不得误删 schools/*.md
+    sess = "20261208_200113_粤知升初_stream"
+    _write_transcript(runner.transcripts_dir, sess, "## 密考\n- 密考节奏今年明显提前。")
+    sd = store.scan_transcripts(runner.transcripts_dir)[0]
+    chunks = blocks.chunk_digest_for_full(sd.digest, extract.CHUNK_CHARS)
+    assert len(chunks) == 1
+    store.write_chunk_cache(
+        tmp_path,
+        sess,
+        chunks[0]["chunk_sha"],
+        {
+            "session": sess,
+            "chunk_idx": 0,
+            "chunk_sha": chunks[0]["chunk_sha"],
+            "model": "cached-model",
+            "prompt_version": extract.FULL_PROMPT_VERSION,
+            "truncated": False,
+            "parse_error": "",
+            "rows": [
+                {
+                    "kind": "topic",
+                    "entity": "密考与点招",
+                    "entity_raw": "密考与点招",
+                    "attr": "趋势判断",
+                    "sub_topic": "密考趋势",
+                    "section": "## 密考",
+                    "claim": "密考节奏今年明显提前",
+                    "numbers": [],
+                    "period": "今年",
+                    "evidence_level": "主播自述",
+                    "confidence": "high",
+                    "quote": "密考节奏今年明显提前",
+                }
+            ],
+        },
+    )
+    svc = InsightsService(runner)
+    build_res = svc.start_build(mode="no_fetch")
+    assert build_res["run"]["status"] == "completed"
+    assert (root / "schools" / "华实.md").read_text(encoding="utf-8") == "# 华实旧档案\n"
+    assert not (root / "topics" / "旧专题.md").exists()
+    assert (root / "_archived" / "topics" / "旧专题.md").read_text(encoding="utf-8") == "# 旧专题\n"
+    assert any("已将孤立档案安全归档至 _archived" in ln for ln in build_res["run"]["logs"])
 
 
 def test_no_fetch_rebuild_normalizes_evidence_levels_and_respects_override(
